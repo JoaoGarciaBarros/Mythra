@@ -1,0 +1,368 @@
+{
+  "id": "niche-books-comics",
+  "name": "Livros & HQs",
+  "version": "1.0.0",
+  "author": "Mythra",
+  "description": "Nicho Livros & Quadrinhos PT-BR/EN: busca e leitura via Open Library, Internet Archive (busca JSON e PDF direto), Gutendex, Standard Ebooks (HTML/CSS) e Google Books mantido desativado por quota/HTTP 429.",
+  "capabilities": [
+    "metadata",
+    "reading"
+  ],
+  "default_media_type": "book",
+  "media_types": [
+    "book"
+  ],
+  "base_url": "https://standardebooks.org",
+  "mirrors": [
+    {
+      "id": "openlibrary",
+      "name": "openlibrary",
+      "enabled": true,
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-16T18:40:11.275Z",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://openlibrary.org/search.json?q={query}&limit=20",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://openlibrary.org/search.json?q={query}&limit=20",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/docs",
+                "fields": {
+                  "title": "title",
+                  "poster_url": "https://covers.openlibrary.org/b/id/{cover_i}-L.jpg",
+                  "synopsis": "first_sentence.0",
+                  "id": "key",
+                  "external_ids.openlibrary": "key",
+                  "external_ids.ia": "ia.0"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://openlibrary.org/search.json?q={id}&limit=1",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/docs",
+                "fields": {
+                  "title": "title",
+                  "external_ids.ia": "ia.0",
+                  "id": "key",
+                  "synopsis": "first_sentence.0",
+                  "poster_url": "https://covers.openlibrary.org/b/id/{cover_i}-L.jpg",
+                  "external_ids.openlibrary": "key"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "archive",
+      "name": "archive",
+      "enabled": true,
+      "validation_status": "pending",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://archive.org/advancedsearch.php?q={query}&output=json",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://archive.org/advancedsearch.php?q={query}&output=json",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/response/docs",
+                "fields": {
+                  "external_ids.ia": "identifier",
+                  "id": "identifier",
+                  "poster_url": "https://archive.org/services/img/{identifier}",
+                  "title": "title"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://archive.org/metadata/{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "synopsis": "metadata.description",
+                  "id": "metadata.identifier",
+                  "poster_url": "https://archive.org/services/img/{metadata.identifier}",
+                  "external_ids.ia": "metadata.identifier",
+                  "title": "metadata.title"
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://archive.org/metadata/{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/files",
+                "fields": {
+                  "id": "name",
+                  "title": "name",
+                  "download_url": "https://archive.org/download/{metadata.identifier}/{name}"
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://archive.org/download/{ia_id}/{ia_id}.pdf",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "(?s)(?P<content>%PDF-.{0,2048})",
+                "fields": {
+                  "content": "content"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "gutendex",
+      "name": "gutendex",
+      "enabled": true,
+      "validation_status": "pending",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://gutendex.com/books?search={query}",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://gutendex.com/books?search={query}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/results",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "poster_url": "/formats/image~1jpeg",
+                  "synopsis": "subjects.0",
+                  "external_ids.gutendex": "id"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://gutendex.com/books/{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "poster_url": "/formats/image~1jpeg",
+                  "synopsis": "subjects.0",
+                  "external_ids.gutendex": "id"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "standardebooks",
+      "name": "standardebooks",
+      "enabled": true,
+      "validation_status": "pending",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://standardebooks.org/ebooks?query={query}",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://standardebooks.org/ebooks?query={query}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "ol.ebooks-list > li",
+                "fields": {
+                  "id": {
+                    "selector": "a[property='schema:url']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "span[property='schema:name']"
+                  },
+                  "poster_url": {
+                    "selector": "img",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://standardebooks.org{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "h1"
+                  },
+                  "poster_url": {
+                    "selector": "img",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "h1"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "main",
+                "fields": {
+                  "content": {
+                    "selector": "main",
+                    "attribute": "html"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "google-books",
+      "name": "google-books",
+      "enabled": false,
+      "validation_status": "pending",
+      "note": "Desativado: API pública retorna HTTP 429 (quota) com frequência; habilite manualmente se possuir chave.",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://www.googleapis.com/books/v1/volumes?q={query}",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://www.googleapis.com/books/v1/volumes?q={query}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/items",
+                "fields": {
+                  "poster_url": "volumeInfo.imageLinks.thumbnail",
+                  "synopsis": "volumeInfo.description",
+                  "external_ids.google": "id",
+                  "title": "volumeInfo.title",
+                  "id": "id"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://www.googleapis.com/books/v1/volumes/{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "poster_url": "volumeInfo.imageLinks.thumbnail",
+                  "synopsis": "volumeInfo.description",
+                  "title": "volumeInfo.title",
+                  "external_ids.google": "id",
+                  "id": "id"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

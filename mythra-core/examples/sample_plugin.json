@@ -1,0 +1,44 @@
+{
+  "id": "sample-gutendex",
+  "name": "Gutendex Alternativo (Exemplo)",
+  "version": "1.0.0",
+  "author": "Mythra",
+  "description": "Plugin de exemplo somente de metadados que consulta a API pública do Gutendex via JSONPath. Instale-o pela tela Extensões, busque por 'alice' e desinstale-o depois.",
+  "capabilities": ["metadata"],
+  "default_media_type": "book",
+  "default_headers": {
+    "Accept": "application/json"
+  },
+  "endpoints": {
+    "search": {
+      "url_template": "https://gutendex.com/books/?search={query}",
+      "method": "GET",
+      "extractor": {
+        "type": "json_path",
+        "root_path": "/results",
+        "fields": {
+          "id": "id",
+          "title": "title",
+          "synopsis": "summaries.0",
+          "poster_url": "/formats/image~1jpeg",
+          "external_ids.gutendex": "id"
+        }
+      }
+    },
+    "details": {
+      "url_template": "https://gutendex.com/books/{id}/",
+      "method": "GET",
+      "extractor": {
+        "type": "json_path",
+        "root_path": "",
+        "fields": {
+          "id": "id",
+          "title": "title",
+          "synopsis": "summaries.0",
+          "poster_url": "/formats/image~1jpeg",
+          "external_ids.gutendex": "id"
+        }
+      }
+    }
+  }
+}

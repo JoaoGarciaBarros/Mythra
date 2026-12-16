@@ -1,0 +1,514 @@
+{
+  "id": "niche-movies-series-en",
+  "name": "Filmes & Séries EN",
+  "version": "1.0.0",
+  "author": "Mythra",
+  "description": "Nicho Filmes & Séries EN/Global (Catalog-First): recebe tmdb_id/imdb_id do catálogo e resolve sob demanda via Torrentio (Stremio/magnet) e players embed oficiais (VidLink, 111Movies, VidFast, VidSrc com espelhos vidsrc.me/.pro/.cc/.xyz e EmbedWave). BingeAPI e AutoEmbed ficam desativados/pendentes.",
+  "capabilities": [
+    "video"
+  ],
+  "default_media_type": "movie",
+  "media_types": [
+    "movie",
+    "series",
+    "anime"
+  ],
+  "requires_ids": [
+    "tmdb_id",
+    "imdb_id"
+  ],
+  "default_headers": {
+    "Accept": "text/html, application/xhtml+xml, application/json;q=0.9, */*;q=0.8"
+  },
+  "mirrors": [
+    {
+      "id": "torrentio",
+      "name": "torrentio",
+      "enabled": true,
+      "mode": "stremio",
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-16T18:40:20.095Z",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://torrentio.strem.fun/stream/movie/{imdb_id}.json",
+      "stream_url_template": "https://torrentio.strem.fun/stream/movie/{imdb_id}.json",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://torrentio.strem.fun/stream/movie/{imdb_id}.json",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/streams",
+                "fields": {
+                  "url": "url",
+                  "quality": "title"
+                }
+              }
+            },
+            {
+              "url_template": "https://torrentio.strem.fun/stream/series/{imdb_id}:{season}:{episode}.json",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/streams",
+                "fields": {
+                  "url": "url",
+                  "quality": "title"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "vidlink",
+      "name": "vidlink",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "pending",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://vidlink.pro/movie/{tmdb_id}",
+      "stream_url_template": "https://vidlink.pro/movie/{tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://vidlink.pro/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidlink.pro/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "111movies",
+      "name": "111movies",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "pending",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://111movies.net/movie/{tmdb_id}",
+      "stream_url_template": "https://111movies.net/movie/{tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://111movies.net/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://111movies.net/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "vidfast",
+      "name": "vidfast",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "pending",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://vidfast.pro/movie/{tmdb_id}?autoPlay=true",
+      "stream_url_template": "https://vidfast.pro/movie/{tmdb_id}?autoPlay=true",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://vidfast.pro/movie/{tmdb_id}?autoPlay=true",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidfast.pro/tv/{tmdb_id}/{season}/{episode}?autoPlay=true",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "vidsrc",
+      "name": "vidsrc",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "pending",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://vidsrc.me/embed/movie?tmdb={tmdb_id}",
+      "stream_url_template": "https://vidsrc.me/embed/movie?tmdb={tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://vidsrc.me/embed/movie?tmdb={tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.me/embed/tv?tmdb={tmdb_id}&season={season}&episode={episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.pro/embed/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.pro/embed/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.cc/v2/embed/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.cc/v2/embed/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.xyz/embed/movie?tmdb={tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.xyz/embed/tv?tmdb={tmdb_id}&season={season}&episode={episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "embedwave",
+      "name": "embedwave",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "pending",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://embedwave.cc/embed/movie/{tmdb_id}",
+      "stream_url_template": "https://embedwave.cc/embed/movie/{tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://embedwave.cc/embed/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://embedwave.cc/embed/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "bingeapi",
+      "name": "bingeapi",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "pending",
+      "note": "Desativado/pendente: rota embed sem validação real concluída.",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://bingeapi.com/embed/movie/{tmdb_id}",
+      "stream_url_template": "https://bingeapi.com/embed/movie/{tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://bingeapi.com/embed/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://bingeapi.com/embed/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "autoembed",
+      "name": "autoembed",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "pending",
+      "note": "Desativado/pendente: rota embed sem validação real concluída.",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://autoembed.co/movie/tmdb/{tmdb_id}",
+      "stream_url_template": "https://autoembed.co/movie/tmdb/{tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://autoembed.co/movie/tmdb/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://autoembed.co/tv/tmdb/{tmdb_id}-{season}-{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

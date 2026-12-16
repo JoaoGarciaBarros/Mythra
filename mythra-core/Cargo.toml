@@ -1,0 +1,52 @@
+[package]
+name = "mythra-core"
+version = "0.1.0"
+edition = "2021"
+description = "Núcleo extensível do Mythra: agregador local-first de mídia para vídeo e leitura."
+publish = false
+
+[lib]
+name = "mythra_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mythra_server"
+path = "src/bin/mythra_server.rs"
+
+[dependencies]
+# HTTP / servidor
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+futures-util = "0.3"
+# 0.12 + rustls-tls usa rustls com o provedor `ring` e raízes webpki: sem OpenSSL
+# nem ferramentas nativas (cmake/NASM), facilitando builds Windows/Linux/Android.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "fs", "time"] }
+
+# Serialização e erros
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# Utilidades
+regex = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+
+# Leitura: sanitização de HTML de livros e extração de blocos para paginação.
+ammonia = "4.2"
+ego-tree = "0.11"
+scraper = "0.29"
+
+# Persistência local: SQLite embutido (zero-config em Desktop e Android).
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,426 @@
+{
+  "id": "niche-manga-manhwa",
+  "name": "Mangá & Manhwa",
+  "version": "1.0.0",
+  "author": "Mythra",
+  "description": "Nicho Mangá, Manhwa & Manhua PT-BR/EN: busca, detalhes, capítulos e páginas via Comick (JSON em api.comick.io), Mangapill e WeebCentral (HTML/CSS), com MangaDex (JSON) desativado por proteção PoW/Anubis.",
+  "capabilities": [
+    "metadata",
+    "reading"
+  ],
+  "default_media_type": "manga",
+  "media_types": [
+    "manga",
+    "manhwa"
+  ],
+  "base_url": "https://mangapill.com",
+  "mirrors": [
+    {
+      "id": "comick",
+      "name": "comick",
+      "enabled": true,
+      "validation_status": "pending",
+      "media_types": [
+        "manga",
+        "manhwa"
+      ],
+      "url_template": "https://api.comick.io/v1.0/search?q={query}&limit=20",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.comick.io/v1.0/search?q={query}&limit=20",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "id": "hid",
+                  "title": "title",
+                  "synopsis": "desc",
+                  "poster_url": "https://meo.comick.pictures/{md_covers.0.b2key}",
+                  "external_ids.comick": "hid"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.comick.io/comic/{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/comic",
+                "fields": {
+                  "id": "hid",
+                  "title": "title",
+                  "synopsis": "desc",
+                  "poster_url": "https://meo.comick.pictures/{md_covers.0.b2key}",
+                  "external_ids.comick": "hid"
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.comick.io/comic/{id}/chapters?lang=en&limit=100",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/chapters",
+                "fields": {
+                  "id": "hid",
+                  "number": "chap",
+                  "title": "title"
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.comick.io/chapter/{unit_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/chapter/md_images",
+                "fields": {
+                  "image_url": "https://meo.comick.pictures/{b2key}"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "mangapill",
+      "name": "mangapill",
+      "enabled": true,
+      "validation_status": "pending",
+      "media_types": [
+        "manga",
+        "manhwa"
+      ],
+      "url_template": "https://mangapill.com/search?q={query}&type=&status",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://mangapill.com/search?q={query}&type=&status",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "div.my-3.grid > div",
+                "fields": {
+                  "id": {
+                    "selector": "a[href^='/manga/']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "div.font-black"
+                  },
+                  "poster_url": {
+                    "selector": "img",
+                    "attribute": "data-src"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://mangapill.com{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "h1"
+                  },
+                  "synopsis": {
+                    "selector": "p.text-sm"
+                  },
+                  "poster_url": {
+                    "selector": "img",
+                    "attribute": "data-src"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "#chapters a",
+                "fields": {
+                  "id": {
+                    "selector": "#chapters a",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "#chapters a"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://mangapill.com{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "img.js-page",
+                "fields": {
+                  "image_url": {
+                    "selector": "img.js-page",
+                    "attribute": "data-src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "weebcentral",
+      "name": "weebcentral",
+      "enabled": true,
+      "validation_status": "pending",
+      "media_types": [
+        "manga",
+        "manhwa"
+      ],
+      "url_template": "https://weebcentral.com/search/data?author=&text={query}&sort=Best+Match&order=Ascending&official=Any&anime=Any&adult=Any&display_mode=Full+Display",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://weebcentral.com/search/data?author=&text={query}&sort=Best+Match&order=Ascending&official=Any&anime=Any&adult=Any&display_mode=Full+Display",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "article.bg-base-300",
+                "fields": {
+                  "id": {
+                    "selector": "a[href^='https://weebcentral.com/series/']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "a.line-clamp-1"
+                  },
+                  "poster_url": {
+                    "selector": "img",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "h1"
+                  },
+                  "synopsis": {
+                    "selector": "p.whitespace-pre-wrap"
+                  },
+                  "poster_url": {
+                    "selector": "img",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "#chapter-list a[href^='/chapters/']",
+                "fields": {
+                  "id": {
+                    "selector": "#chapter-list a[href^='/chapters/']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "span.grow"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://weebcentral.com{id}/images?is_prev=False&current_page=1&reading_style=long_strip",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "#chapter-images img",
+                "fields": {
+                  "image_url": {
+                    "selector": "#chapter-images img",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "mangadex",
+      "name": "mangadex",
+      "enabled": false,
+      "validation_status": "pending",
+      "note": "Desativado: API protegida por desafio PoW/Anubis (HTTP 401/403); requer navegador real para obter cookie de sessão.",
+      "media_types": [
+        "manga",
+        "manhwa"
+      ],
+      "url_template": "https://api.mangadex.org/manga?title={query}&availableTranslatedLanguage[]=pt-br&availableTranslatedLanguage[]=en&includes[]=cover_art&limit=20",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.mangadex.org/manga?title={query}&availableTranslatedLanguage[]=pt-br&availableTranslatedLanguage[]=en&includes[]=cover_art&limit=20",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/data",
+                "fields": {
+                  "poster_url": "https://uploads.mangadex.org/covers/{id}/{relationships.0.attributes.fileName}",
+                  "id": "id",
+                  "title": "attributes.title.en",
+                  "external_ids.mangadex": "id",
+                  "synopsis": "attributes.description.en",
+                  "media_type": "attributes.originalLanguage"
+                },
+                "value_maps": {
+                  "media_type": {
+                    "ko": "manhwa",
+                    "*": "manga"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.mangadex.org/manga/{id}?includes[]=cover_art",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/data",
+                "fields": {
+                  "title": "attributes.title.en",
+                  "id": "id",
+                  "poster_url": "https://uploads.mangadex.org/covers/{id}/{relationships.0.attributes.fileName}",
+                  "media_type": "attributes.originalLanguage",
+                  "synopsis": "attributes.description.en",
+                  "external_ids.mangadex": "id"
+                },
+                "value_maps": {
+                  "media_type": {
+                    "*": "manga",
+                    "ko": "manhwa"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.mangadex.org/manga/{id}/feed?translatedLanguage[]=pt-br&translatedLanguage[]=en&order[chapter]=asc&limit=100",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/data",
+                "fields": {
+                  "title": "attributes.title",
+                  "volume": "attributes.volume",
+                  "id": "id",
+                  "number": "attributes.chapter"
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.mangadex.org/at-home/server/{unit_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/chapter/data",
+                "fields": {},
+                "image_url_template": "{baseUrl}/data/{chapter.hash}/{item}"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

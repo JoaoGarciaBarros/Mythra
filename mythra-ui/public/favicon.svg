@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Mythra">
+  <rect width="64" height="64" rx="12" fill="#000000"/>
+  <g transform="translate(1.6 -5.2) scale(0.63)">
+    <g fill="none" stroke="#ffffff" stroke-width="4.6" stroke-linecap="butt" stroke-linejoin="miter">
+      <path d="M14.7 36.6 V97.6"/>
+      <path d="M22.3 32.6 V91.4"/>
+      <path d="M29.9 30 V40"/>
+      <path d="M29.9 59.7 V85.2 L14.7 97.6"/>
+      <path d="M14.7 36.6 L50 74"/>
+      <path d="M14.7 36.6 L50 59.3"/>
+      <path d="M22.3 32.6 L50 59.3"/>
+      <path d="M29.9 30 L50 59.3"/>
+      <path d="M50 59.3 L39.1 73.6"/>
+      <path d="M29.9 59.7 L50 91"/>
+      <path d="M85.3 36.6 V97.6"/>
+      <path d="M77.7 32.6 V91.4"/>
+      <path d="M70.1 30 V40"/>
+      <path d="M70.1 59.7 V85.2 L85.3 97.6"/>
+      <path d="M85.3 36.6 L50 74"/>
+      <path d="M85.3 36.6 L50 59.3"/>
+      <path d="M77.7 32.6 L50 59.3"/>
+      <path d="M70.1 30 L50 59.3"/>
+      <path d="M50 59.3 L60.9 73.6"/>
+      <path d="M70.1 59.7 L50 91"/>
+    </g>
+    <g fill="#ffffff" stroke="none">
+      <path d="M0 -1 C0.14 -0.38 0.38 -0.14 1 0 C0.38 0.14 0.14 0.38 0 1 C-0.14 0.38 -0.38 0.14 -1 0 C-0.38 -0.14 -0.14 -0.38 0 -1 Z" transform="translate(50 33.8) scale(10.9 10.8)"/>
+    </g>
+  </g>
+</svg>

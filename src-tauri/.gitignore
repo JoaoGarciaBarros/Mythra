@@ -1,0 +1,7 @@
+/target
+/gen/schemas
+/gen/apple
+
+# O projeto Android em gen/android contém customizações versionadas
+# (AndroidManifest.xml, network_security_config.xml, build.gradle.kts).
+# Artefatos gerados são ignorados pelos .gitignore internos.

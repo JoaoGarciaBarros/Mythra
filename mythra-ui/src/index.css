@@ -1,0 +1,468 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  /* Safe areas (Android edge-to-edge / iOS notch). Em WebViews Android sem
+     suporte a env(safe-area-inset-*), MainActivity aplica padding nativo
+     equivalente; aqui o fallback 0px mantém tudo consistente. */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --header-safe-top: max(var(--safe-top), 12px);
+  /* 4rem (linha do header) + 1px (border-b) para o conteúdo começar exatamente
+     abaixo do cabeçalho fixo. */
+  --header-offset: calc(var(--header-safe-top) + 4rem + 1px);
+}
+
+html {
+  background-color: #000000;
+  -webkit-tap-highlight-color: transparent;
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+html,
+body {
+  width: 100%;
+  max-width: 100%;
+}
+
+body {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background-color: #000000;
+  margin: 0;
+  @apply bg-black font-sans text-white antialiased;
+  /* `clip` evita barra horizontal sem criar um scroll container - preservando
+     `position: sticky` (barra do leitor e sidebar) em navegadores modernos. */
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+#root {
+  width: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+.app-shell {
+  position: relative;
+  width: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+/* Cabeçalho fixo respeitando status bar/câmera/notch e laterais em paisagem. */
+.app-header {
+  padding-top: var(--header-safe-top);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+/* Área principal: compensa o header (safe-top + 4rem) e a navegação inferior
+   mobile (4rem + safe-bottom) sem nunca cortar conteúdo. */
+.app-main {
+  width: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding-top: var(--header-offset);
+  padding-bottom: calc(4rem + var(--safe-bottom) + 1rem);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+@media (min-width: 768px) {
+  .app-main {
+    padding-bottom: calc(var(--safe-bottom) + 1rem);
+  }
+}
+
+.app-bottom-nav {
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+.below-header {
+  top: var(--header-offset);
+}
+
+.aside-sticky-top {
+  top: calc(var(--header-offset) + 1rem);
+}
+
+::selection {
+  background: #ffffff;
+  color: #000000;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.45) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.45);
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.9);
+  outline-offset: 2px;
+}
+
+button,
+a,
+input,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Esconde a barra de rolagem em carrosséis horizontais, mantendo o scroll. */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* -------------------------------------------------------------------------
+ * Controles do player (range de seek e volume)
+ * ------------------------------------------------------------------------- */
+
+input[type="range"].mythra-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+}
+
+input[type="range"].mythra-range:focus-visible {
+  outline: none;
+}
+
+input[type="range"].mythra-range::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    #ffffff 0%,
+    #ffffff var(--range-progress, 0%),
+    rgba(255, 255, 255, 0.22) var(--range-progress, 0%),
+    rgba(255, 255, 255, 0.22) 100%
+  );
+}
+
+input[type="range"].mythra-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -4.5px;
+  border: 0;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.22);
+  transition: transform 120ms ease;
+}
+
+input[type="range"].mythra-range:hover::-webkit-slider-thumb,
+input[type="range"].mythra-range:active::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+
+input[type="range"].mythra-range::-moz-range-track {
+  height: 5px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+input[type="range"].mythra-range::-moz-range-progress {
+  height: 5px;
+  border-radius: 2px;
+  background: #ffffff;
+}
+
+input[type="range"].mythra-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.22);
+}
+
+input[type="range"].mythra-range:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 4px rgba(255, 255, 255, 0.35),
+    0 0 0 6px rgba(255, 255, 255, 0.85);
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex h-11 items-center justify-center gap-2 rounded bg-white px-4 text-sm font-semibold text-black shadow-glow-sm transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex h-11 items-center justify-center gap-2 rounded border border-white/80 bg-black px-4 text-sm font-semibold text-white transition hover:border-white hover:bg-white hover:text-black disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .icon-button {
+    @apply inline-flex h-11 w-11 shrink-0 items-center justify-center rounded border border-white/80 bg-black/80 text-white/80 backdrop-blur-sm transition hover:border-white hover:bg-white hover:text-black disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .panel {
+    @apply rounded-md border border-white/80 bg-black/80 backdrop-blur-sm;
+  }
+
+  .eyebrow {
+    @apply text-[11px] font-bold uppercase tracking-[0.22em] text-white/60;
+  }
+}
+
+/* Player em tela cheia: ocupa toda a viewport dinâmica, respeitando notch e
+   barras do sistema; o deck de controles fica dentro da área segura. */
+.player-shell:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  box-sizing: border-box;
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+  background: #000;
+}
+
+/* -------------------------------------------------------------------------
+ * Tipografia do leitor (HTML sanitizado dos livros)
+ * O tamanho base vem inline via `style={{ fontSize }}` no contêiner; os
+ * elementos abaixo usam unidades relativas para acompanhar o A−/A+.
+ * ------------------------------------------------------------------------- */
+
+.reader-prose {
+  color: #ffffff;
+  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Book Antiqua", "Times New Roman", serif;
+  line-height: 1.82;
+  overflow-wrap: anywhere;
+  text-rendering: optimizeLegibility;
+}
+
+.reader-prose > :first-child {
+  margin-top: 0;
+}
+
+.reader-prose > :last-child {
+  margin-bottom: 0;
+}
+
+.reader-prose p {
+  margin: 0 0 1.05em;
+}
+
+.reader-prose h1,
+.reader-prose h2,
+.reader-prose h3,
+.reader-prose h4,
+.reader-prose h5,
+.reader-prose h6 {
+  color: #ffffff;
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  font-weight: 700;
+  line-height: 1.22;
+  letter-spacing: -0.02em;
+  margin: 1.45em 0 0.7em;
+}
+
+.reader-prose h1 {
+  font-size: 1.8em;
+}
+
+.reader-prose h2 {
+  font-size: 1.45em;
+}
+
+.reader-prose h3 {
+  font-size: 1.22em;
+}
+
+.reader-prose h4,
+.reader-prose h5,
+.reader-prose h6 {
+  font-size: 1.05em;
+}
+
+.reader-prose a {
+  color: #ffffff;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.55);
+  text-underline-offset: 3px;
+  transition: color 120ms ease;
+}
+
+.reader-prose a:hover {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.reader-prose strong,
+.reader-prose b {
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.reader-prose em,
+.reader-prose i {
+  font-style: italic;
+}
+
+.reader-prose blockquote {
+  margin: 1.3em 0;
+  border-left: 3px solid rgba(255, 255, 255, 0.6);
+  padding: 0.15em 0 0.15em 1.1em;
+  color: rgba(255, 255, 255, 0.8);
+  font-style: italic;
+}
+
+.reader-prose pre {
+  margin: 1.25em 0;
+  overflow-x: auto;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  padding: 1em 1.1em;
+  font-size: 0.82em;
+  line-height: 1.65;
+}
+
+.reader-prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+}
+
+.reader-prose ul,
+.reader-prose ol {
+  margin: 1em 0;
+  padding-left: 1.6em;
+}
+
+.reader-prose ul {
+  list-style: disc;
+}
+
+.reader-prose ol {
+  list-style: decimal;
+}
+
+.reader-prose li {
+  margin: 0.3em 0;
+}
+
+.reader-prose hr {
+  width: 38%;
+  margin: 2.2em auto;
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.4);
+}
+
+.reader-prose table {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin: 1.3em 0;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  font-size: 0.8em;
+  line-height: 1.5;
+}
+
+.reader-prose th,
+.reader-prose td {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.4);
+  padding: 0.5em 0.7em;
+  text-align: left;
+  vertical-align: top;
+}
+
+.reader-prose th {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.reader-prose img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 1.2em auto;
+  border-radius: 4px;
+}
+
+.reader-prose caption {
+  margin-bottom: 0.6em;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 0.85em;
+  text-align: left;
+}
+
+/* Área segura para a navegação inferior em WebViews/Android. */
+.pb-safe {
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+/* Overlay de modais/drawers respeitando as áreas seguras em todas as bordas. */
+.modal-safe {
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+/* Fundo com grade sutil para heros e estados vazios. */
+.bg-grid-fade {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, #000 30%, transparent 78%);
+  mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, #000 30%, transparent 78%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}

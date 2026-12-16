@@ -1,0 +1,6 @@
+/target
+/plugins
+*.db
+*.db-shm
+*.db-wal
+.env

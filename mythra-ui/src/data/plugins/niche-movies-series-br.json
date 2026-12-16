@@ -1,0 +1,174 @@
+{
+  "id": "niche-movies-series-br",
+  "name": "Filmes & Séries BR",
+  "version": "1.0.0",
+  "author": "Mythra",
+  "description": "Nicho Filmes & Séries PT-BR (Catalog-First): recebe tmdb_id/imdb_id do catálogo TMDB e resolve reprodução sob demanda via SuperFlixAPI e Pomfy em modo embed (iframe controlado), com fallback SuperFlixAPI .lat mantido desativado até validação real.",
+  "capabilities": [
+    "video"
+  ],
+  "default_media_type": "movie",
+  "media_types": [
+    "movie",
+    "series",
+    "anime"
+  ],
+  "requires_ids": [
+    "tmdb_id",
+    "imdb_id"
+  ],
+  "default_headers": {
+    "Accept": "text/html, application/xhtml+xml, application/json;q=0.9, */*;q=0.8"
+  },
+  "mirrors": [
+    {
+      "id": "superflixapi",
+      "name": "superflixapi",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "pending",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://superflixapi.boats/filme/{tmdb_id}",
+      "stream_url_template": "https://superflixapi.boats/filme/{tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://superflixapi.boats/filme/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://superflixapi.boats/serie/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pomfy",
+      "name": "pomfy",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "pending",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://api.pomfy.stream/filme/{tmdb_id}?formato=json",
+      "stream_url_template": "https://api.pomfy.stream/filme/{tmdb_id}?formato=json",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.pomfy.stream/filme/{tmdb_id}?formato=json",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "url": "url",
+                  "quality": "quality",
+                  "format": "format"
+                }
+              }
+            },
+            {
+              "url_template": "https://api.pomfy.stream/serie/{tmdb_id}/{season}/{episode}?formato=json",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "url": "url",
+                  "quality": "quality",
+                  "format": "format"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "superflixapi-lat",
+      "name": "superflixapi-lat",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "pending",
+      "note": "Espelho alternativo .lat desativado até validação real.",
+      "media_types": [
+        "movie",
+        "series",
+        "anime"
+      ],
+      "url_template": "https://superflixapi.lat/filme/{tmdb_id}",
+      "stream_url_template": "https://superflixapi.lat/filme/{tmdb_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://superflixapi.lat/filme/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://superflixapi.lat/serie/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
