@@ -14,7 +14,10 @@ use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MythraError, Result};
-use crate::models::{ContentUnit, MediaItem, MediaType, PageSource, StreamSource};
+use crate::models::{
+    ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource, StreamSource,
+};
+use crate::plugins::runtime::{action_mirror_state, diagnostics_for};
 use crate::traits::{DirectUnitContext, MetadataProvider, ReadingProvider, VideoProvider};
 
 /// Timeout individual padrão de cada provedor de catálogo em uma busca global.
@@ -92,6 +95,14 @@ pub struct SourceCandidate {
     pub provider_id: String,
     pub provider_name: String,
     pub capabilities: Vec<ProviderCapability>,
+    /// Espelho/sub-provedor de origem dentro da extensão (quando aplicável).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_name: Option<String>,
+    /// `validated` | `pending` | `failed` (quando o provedor é um plugin com espelhos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_status: Option<String>,
     /// Item já normalizado no provedor de stream/leitura (id a usar em
     /// `/api/episodes`, `/api/streams`, `/api/chapters` e `/api/pages`).
     pub media: MediaItem,
@@ -105,11 +116,35 @@ pub struct SourceResolution {
     /// `true` quando o provedor original não oferece stream/reader para o item.
     pub catalog_only: bool,
     /// Fontes reproduzíveis/legíveis encontradas, já ordenadas (preferida
-    /// primeiro, depois por relevância de título/ano e id do provedor).
+    /// primeiro, confiabilidade e relevância de título/ano).
     pub sources: Vec<SourceCandidate>,
     /// Mensagem de diagnóstico quando `sources` está vazio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Diagnóstico por espelho (consultados, ignorados OFF e motivos de falha).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<MirrorDiagnostic>,
+}
+
+fn upsert_diagnostic(list: &mut Vec<MirrorDiagnostic>, diagnostic: MirrorDiagnostic) {
+    if let Some(existing) = list.iter_mut().find(|item| {
+        item.plugin_id == diagnostic.plugin_id
+            && item.mirror_id == diagnostic.mirror_id
+            && item.action == diagnostic.action
+    }) {
+        *existing = diagnostic;
+    } else {
+        list.push(diagnostic);
+    }
+}
+
+fn validation_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("validated") => 0,
+        Some("pending") | None => 1,
+        Some("failed") => 2,
+        Some(_) => 1,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -255,6 +290,11 @@ impl ProviderRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+    }
+
+    /// `true` quando o provedor veio de uma extensão/plugin externo.
+    pub fn is_external_provider(&self, provider_id: &str) -> bool {
+        self.external.contains(provider_id)
     }
 
     /// Registra (ou substitui) um provedor nativo de metadados/catálogo.
@@ -822,14 +862,38 @@ impl ProviderRegistry {
         preferred_provider: Option<&str>,
     ) -> Result<SourceResolution> {
         let item = self.get_details(provider_id, id).await?;
+        self.resolve_sources_for_item(provider_id, item, preferred_provider)
+            .await
+    }
+
+    /// Mesma ponte Catálogo → Stream/Reader, mas usando um item já obtido
+    /// (ex.: cache local quando o provedor de catálogo está temporariamente
+    /// indisponível em rede móvel).
+    pub async fn resolve_sources_for_item(
+        &self,
+        provider_id: &str,
+        item: MediaItem,
+        preferred_provider: Option<&str>,
+    ) -> Result<SourceResolution> {
         let self_playable = self.provider_is_playable(provider_id, item.media_type);
         let catalog_is_video = item.media_type.is_video();
 
         let mut best_by_provider: HashMap<String, (i32, SourceCandidate)> = HashMap::new();
+        let mut diagnostics: Vec<MirrorDiagnostic> = Vec::new();
+        let mut all_mirrors_off = false;
+        let action = if catalog_is_video { "streams" } else { "pages" };
 
         if self_playable {
-            let candidate = self.make_source_candidate(provider_id, item.clone());
-            best_by_provider.insert(provider_id.to_owned(), (0, candidate));
+            let mirror_state = action_mirror_state(provider_id, action, Some(item.media_type));
+            for diagnostic in &mirror_state.diagnostics {
+                upsert_diagnostic(&mut diagnostics, diagnostic.clone());
+            }
+            if mirror_state.has_mirrors && mirror_state.enabled_mirror.is_none() {
+                all_mirrors_off = true;
+            } else {
+                let candidate = self.make_source_candidate(provider_id, item.clone());
+                best_by_provider.insert(provider_id.to_owned(), (0, candidate));
+            }
         }
 
         let mut search_ids: Vec<String> = Vec::new();
@@ -849,6 +913,15 @@ impl ProviderRegistry {
                 if !video.supports(Some(item.media_type)) {
                     continue;
                 }
+                let mirror_state =
+                    action_mirror_state(&candidate_id, action, Some(item.media_type));
+                for diagnostic in &mirror_state.diagnostics {
+                    upsert_diagnostic(&mut diagnostics, diagnostic.clone());
+                }
+                if mirror_state.has_mirrors && mirror_state.enabled_mirror.is_none() {
+                    all_mirrors_off = true;
+                    continue;
+                }
                 let direct_possible = video.supports_direct_resolution(&item)
                     && (item.media_type == MediaType::Movie || catalog_has_episodes);
                 if direct_possible {
@@ -865,6 +938,15 @@ impl ProviderRegistry {
                     continue;
                 };
                 if !reading.supports(Some(item.media_type)) {
+                    continue;
+                }
+                let mirror_state =
+                    action_mirror_state(&candidate_id, action, Some(item.media_type));
+                for diagnostic in &mirror_state.diagnostics {
+                    upsert_diagnostic(&mut diagnostics, diagnostic.clone());
+                }
+                if mirror_state.has_mirrors && mirror_state.enabled_mirror.is_none() {
+                    all_mirrors_off = true;
                     continue;
                 }
                 if reading.supports_direct_resolution(&item) {
@@ -947,8 +1029,33 @@ impl ProviderRegistry {
                                 .is_none_or(|(best_score, _)| score < *best_score);
                             if should_replace {
                                 let candidate_provider_id = media.provider_id.clone();
-                                let candidate =
+                                let mut candidate =
                                     self.make_source_candidate(&candidate_provider_id, media);
+                                // Em buscas textuais, mostra o espelho que
+                                // realmente respondeu quando ele também é
+                                // compatível com a ação final (streams/páginas).
+                                if let Some(origin) = diagnostics_for(
+                                    &candidate_provider_id,
+                                    "search",
+                                    Some(item.media_type),
+                                )
+                                .into_iter()
+                                .find(|diagnostic| diagnostic.status == "ok")
+                                {
+                                    let supports_final_action = action_mirror_state(
+                                        &candidate_provider_id,
+                                        action,
+                                        Some(item.media_type),
+                                    )
+                                    .diagnostics
+                                    .iter()
+                                    .any(|diagnostic| diagnostic.mirror_id == origin.mirror_id);
+                                    if supports_final_action {
+                                        candidate.mirror_id = Some(origin.mirror_id);
+                                        candidate.mirror_name = Some(origin.mirror_name);
+                                        candidate.validation_status = origin.validation_status;
+                                    }
+                                }
                                 best_by_provider.insert(candidate_provider_id, (score, candidate));
                             }
                         }
@@ -964,6 +1071,14 @@ impl ProviderRegistry {
             }
         }
 
+        // Coleta o diagnóstico real das buscas textuais feitas nas extensões
+        // (inclui espelhos ignorados por estarem OFF e falhas por timeout).
+        for candidate_id in &search_ids {
+            for diagnostic in diagnostics_for(candidate_id, "search", Some(item.media_type)) {
+                upsert_diagnostic(&mut diagnostics, diagnostic);
+            }
+        }
+
         let preferred = preferred_provider
             .map(str::trim)
             .filter(|value| !value.is_empty());
@@ -973,6 +1088,10 @@ impl ProviderRegistry {
             let right_preferred = preferred.is_some_and(|id| id == right.provider_id);
             right_preferred
                 .cmp(&left_preferred)
+                .then_with(|| {
+                    validation_rank(left.validation_status.as_deref())
+                        .cmp(&validation_rank(right.validation_status.as_deref()))
+                })
                 .then_with(|| left_score.cmp(right_score))
                 .then_with(|| left.provider_id.cmp(&right.provider_id))
         });
@@ -988,15 +1107,23 @@ impl ProviderRegistry {
         let sources: Vec<SourceCandidate> =
             ranked.into_iter().map(|(_, candidate)| candidate).collect();
         let catalog_only = !self_playable;
+        let has_ignored_off = diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.status == "ignored_off");
         let message = if sources.is_empty() {
             let kind_label = if item.media_type.is_video() {
                 "reprodução (stream)"
             } else {
                 "leitura (reader)"
             };
+            let suffix = if all_mirrors_off || has_ignored_off {
+                " Há espelhos desativados (OFF) nas Extensões — reative ao menos um para consultar esta fonte."
+            } else {
+                ""
+            };
             Some(format!(
-                "“{}” foi encontrado apenas no catálogo \"{}\" e nenhum provedor de {} ativo encontrou uma correspondência. Instale ou habilite um plugin de {} compatível.",
-                item.title, provider_id, kind_label, kind_label
+                "“{}” foi encontrado apenas no catálogo \"{}\" e nenhum provedor de {} ativo encontrou uma correspondência. Instale ou habilite um plugin de {} compatível.{}",
+                item.title, provider_id, kind_label, kind_label, suffix
             ))
         } else {
             None
@@ -1007,11 +1134,32 @@ impl ProviderRegistry {
             catalog_only,
             sources,
             message,
+            diagnostics,
         })
     }
 
     fn make_source_candidate(&self, provider_id: &str, media: MediaItem) -> SourceCandidate {
         let info = self.provider_info(provider_id);
+        let action = if media.media_type.is_video() {
+            "streams"
+        } else {
+            "pages"
+        };
+        let mirror_state = action_mirror_state(provider_id, action, Some(media.media_type));
+        let (mirror_id, mirror_name, validation_status) = match mirror_state.enabled_mirror {
+            Some((id, name, status)) => (Some(id), Some(name), Some(status)),
+            None => (
+                None,
+                None,
+                if self.external.contains(provider_id) {
+                    None
+                } else {
+                    // Provedor nativo disponível é tratado como confiável
+                    // (validado) para não ficar atrás de espelhos pendentes.
+                    Some("validated".to_owned())
+                },
+            ),
+        };
         SourceCandidate {
             provider_id: provider_id.to_owned(),
             provider_name: info
@@ -1019,6 +1167,9 @@ impl ProviderRegistry {
                 .map(|info| info.name.clone())
                 .unwrap_or_else(|| provider_id.to_owned()),
             capabilities: info.map(|info| info.capabilities).unwrap_or_default(),
+            mirror_id,
+            mirror_name,
+            validation_status,
             media,
         }
     }

@@ -77,7 +77,7 @@ export default function Navbar({ activeTab, apiStatus, apiVersion, apiError }: N
         <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-2 px-3 min-[380px]:gap-3 sm:px-6 lg:px-10">
           <a
             href="#/"
-            className="group flex min-w-0 shrink items-center gap-2 rounded border border-white/40 px-2 py-1.5 opacity-100 transition duration-200 hover:border-white/80 hover:opacity-[0.85] focus-visible:border-white/80 focus-visible:opacity-[0.85]"
+            className="group flex min-h-11 min-w-0 shrink items-center gap-2 rounded border border-white/40 px-2 py-1.5 opacity-100 transition duration-200 hover:border-white/80 hover:opacity-[0.85] focus-visible:border-white/80 focus-visible:opacity-[0.85]"
             aria-label="Mythra - ir para o início"
           >
             <MythraMonogram className="h-7 w-7 shrink-0 text-white" />

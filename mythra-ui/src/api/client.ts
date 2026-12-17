@@ -29,6 +29,7 @@ import type {
   InstalledPluginInfo,
   MediaItem,
   MediaType,
+  MirrorDiagnostic,
   MirrorValidationReport,
   PagesResponse,
   PageSource,
@@ -47,12 +48,50 @@ import type {
 } from "../types/mythra";
 
 const DEFAULT_API_URL = "http://127.0.0.1:8787";
+const DEFAULT_API_PORT = "8787";
+
+/**
+ * Resolve a base do modo web standalone (navegador puro, sem Tauri).
+ *
+ * - `VITE_API_URL` tem prioridade quando configurada.
+ * - Em `http://tauri.localhost`/`tauri://localhost` (ou localhost/127.0.0.1)
+ *   usa o backend local em `http://127.0.0.1:8787`.
+ * - Quando a UI é aberta por um IP/host de rede local (ex.: celular abrindo
+ *   `http://192.168.0.10:5173`), usa o mesmo host no porto padrão do backend
+ *   (`http://192.168.0.10:8787`) em vez de `127.0.0.1`, que no celular
+ *   apontaria para o próprio aparelho.
+ */
+function resolveStaticApiBaseUrl(): string {
+  const configured = import.meta.env.VITE_API_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  if (typeof window === "undefined") {
+    return DEFAULT_API_URL;
+  }
+  const location = window.location;
+  const protocol = location.protocol;
+  if (protocol !== "http:" && protocol !== "https:") {
+    return DEFAULT_API_URL;
+  }
+  const hostname = (location.hostname || "").trim();
+  if (
+    !hostname ||
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]" ||
+    hostname === "tauri.localhost" ||
+    hostname.endsWith(".localhost")
+  ) {
+    return DEFAULT_API_URL;
+  }
+  const host = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  return `${protocol}//${host}:${DEFAULT_API_PORT}`;
+}
 
 /** Base do modo web standalone (navegador puro, sem Tauri). */
-const STATIC_API_URL = (import.meta.env.VITE_API_URL?.trim() || DEFAULT_API_URL).replace(
-  /\/+$/,
-  "",
-);
+const STATIC_API_URL = resolveStaticApiBaseUrl();
 
 interface TauriWindow extends Window {
   __TAURI_INTERNALS__?: unknown;
@@ -65,8 +104,10 @@ function hasTauriRuntime(): boolean {
   );
 }
 
-const TAURI_CONNECT_RETRY_INTERVAL_MS = 300;
+const CONNECT_RETRY_INTERVAL_MS = 300;
 const TAURI_CONNECT_TIMEOUT_MS = 10_000;
+/** No navegador puro/com WebView sem IPC, tenta reconectar por até 1,5 s. */
+const WEB_CONNECT_TIMEOUT_MS = 1_500;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -144,7 +185,7 @@ async function resolveTauriApiBaseUrl(): Promise<string> {
       if (remaining <= 0) {
         break;
       }
-      await sleep(Math.min(TAURI_CONNECT_RETRY_INTERVAL_MS, remaining));
+      await sleep(Math.min(CONNECT_RETRY_INTERVAL_MS, remaining));
     }
   }
 
@@ -207,12 +248,20 @@ async function refreshTauriApiBaseUrlFromIpc(): Promise<string> {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Diagnóstico de espelhos retornado junto com erros de streams/páginas. */
+  readonly diagnostics: MirrorDiagnostic[];
 
-  constructor(message: string, status: number, code: string) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    diagnostics: MirrorDiagnostic[] = [],
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.diagnostics = diagnostics;
   }
 }
 
@@ -222,6 +271,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function networkErrorMessage(baseUrl: string): string {
   return `Não foi possível conectar ao Mythra Core em ${baseUrl}. Verifique se o backend está rodando (no modo web, use cargo run --bin mythra_server; no app Tauri, reinicie o aplicativo).`;
+}
+
+/** Avisa a UI (App) que uma chamada falhou por conexão, para diagnóstico imediato. */
+function notifyConnectionFailure(message: string): void {
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(
+      new CustomEvent("mythra:connection-error", { detail: { message } }),
+    );
+  }
+}
+
+function networkError(baseUrl: string): ApiError {
+  const message = networkErrorMessage(baseUrl);
+  notifyConnectionFailure(message);
+  return new ApiError(message, 0, "network_error");
 }
 
 /**
@@ -253,7 +317,8 @@ async function fetchWithConnectionRetry(
   }
 
   const isTauri = hasTauriRuntime();
-  const deadline = Date.now() + TAURI_CONNECT_TIMEOUT_MS;
+  const deadline =
+    Date.now() + (isTauri ? TAURI_CONNECT_TIMEOUT_MS : WEB_CONNECT_TIMEOUT_MS);
 
   for (;;) {
     throwIfAborted(init.signal ?? undefined);
@@ -263,20 +328,18 @@ async function fetchWithConnectionRetry(
       if (isAbortError(error) || init.signal?.aborted) {
         throw error;
       }
-      if (!isTauri) {
-        throw new ApiError(networkErrorMessage(baseUrl), 0, "network_error");
-      }
 
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw new ApiError(networkErrorMessage(baseUrl), 0, "network_error");
+        throw networkError(baseUrl);
       }
 
-      await sleep(Math.min(TAURI_CONNECT_RETRY_INTERVAL_MS, remaining));
+      await sleep(Math.min(CONNECT_RETRY_INTERVAL_MS, remaining));
       throwIfAborted(init.signal ?? undefined);
 
-      // Força a descoberta da porta dinâmica real via IPC antes de tentar de novo.
-      if (hasTauriRuntime()) {
+      // No Tauri (ou em WebView instável), reconsulta a porta real via IPC
+      // antes de tentar novamente; no navegador puro apenas repete o fetch.
+      if (isTauri || hasTauriRuntime()) {
         try {
           baseUrl = await refreshTauriApiBaseUrlFromIpc();
         } catch {
@@ -335,7 +398,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       payload && typeof payload.message === "string"
         ? payload.message
         : raw.trim().slice(0, 180) || `O servidor respondeu HTTP ${response.status}.`;
-    throw new ApiError(message, response.status, code);
+    const diagnostics =
+      isRecord(data) && Array.isArray(data.diagnostics)
+        ? (data.diagnostics as MirrorDiagnostic[])
+        : [];
+    throw new ApiError(message, response.status, code, diagnostics);
   }
 
   return data as T;
@@ -393,9 +460,14 @@ export async function searchMedia(
   return response.items;
 }
 
-export function getMediaDetails(provider: string, id: string): Promise<MediaItem> {
+export function getMediaDetails(
+  provider: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<MediaItem> {
   return request<MediaItem>(
     `/api/details/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
+    { signal },
   );
 }
 
@@ -420,17 +492,46 @@ export function resolveSources(
   );
 }
 
-export async function getEpisodes(provider: string, id: string): Promise<ContentUnit[]> {
+export async function getEpisodes(
+  provider: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<ContentUnit[]> {
   const response = await request<EpisodesResponse>(
     `/api/episodes/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
+    { signal },
   );
   return response.units;
 }
 
-export async function getStreams(provider: string, episodeId: string): Promise<StreamSource[]> {
-  const response = await request<StreamsResponse>(
-    `/api/streams/${encodeURIComponent(provider)}/${encodeURIComponent(episodeId)}`,
+export function getEpisodesResponse(
+  provider: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<EpisodesResponse> {
+  return request<EpisodesResponse>(
+    `/api/episodes/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
+    { signal },
   );
+}
+
+export function getStreamsResponse(
+  provider: string,
+  episodeId: string,
+  signal?: AbortSignal,
+): Promise<StreamsResponse> {
+  return request<StreamsResponse>(
+    `/api/streams/${encodeURIComponent(provider)}/${encodeURIComponent(episodeId)}`,
+    { signal },
+  );
+}
+
+export async function getStreams(
+  provider: string,
+  episodeId: string,
+  signal?: AbortSignal,
+): Promise<StreamSource[]> {
+  const response = await getStreamsResponse(provider, episodeId, signal);
   return response.streams;
 }
 
@@ -438,17 +539,46 @@ export async function getStreams(provider: string, episodeId: string): Promise<S
 /* Leitura: capítulos e páginas                                              */
 /* ------------------------------------------------------------------------- */
 
-export async function getChapters(provider: string, id: string): Promise<ContentUnit[]> {
+export async function getChapters(
+  provider: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<ContentUnit[]> {
   const response = await request<ChaptersResponse>(
     `/api/chapters/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
+    { signal },
   );
   return response.units;
 }
 
-export async function getPages(provider: string, chapterId: string): Promise<PageSource[]> {
-  const response = await request<PagesResponse>(
-    `/api/pages/${encodeURIComponent(provider)}/${encodeURIComponent(chapterId)}`,
+export function getChaptersResponse(
+  provider: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<ChaptersResponse> {
+  return request<ChaptersResponse>(
+    `/api/chapters/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
+    { signal },
   );
+}
+
+export function getPagesResponse(
+  provider: string,
+  chapterId: string,
+  signal?: AbortSignal,
+): Promise<PagesResponse> {
+  return request<PagesResponse>(
+    `/api/pages/${encodeURIComponent(provider)}/${encodeURIComponent(chapterId)}`,
+    { signal },
+  );
+}
+
+export async function getPages(
+  provider: string,
+  chapterId: string,
+  signal?: AbortSignal,
+): Promise<PageSource[]> {
+  const response = await getPagesResponse(provider, chapterId, signal);
   return response.pages;
 }
 
@@ -469,9 +599,12 @@ export async function getContinueWatching(): Promise<WatchProgress[]> {
 }
 
 /** Progresso salvo de uma mídia específica (todas as unidades). */
-export async function getProgressForMedia(mediaId: string): Promise<WatchProgress[]> {
+export async function getProgressForMedia(
+  mediaId: string,
+  signal?: AbortSignal,
+): Promise<WatchProgress[]> {
   const query = buildQuery({ media_id: mediaId });
-  const response = await request<ProgressResponse>(`/api/progress${query}`);
+  const response = await request<ProgressResponse>(`/api/progress${query}`, { signal });
   return response.items;
 }
 

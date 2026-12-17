@@ -41,8 +41,8 @@ pub mod traits;
 
 pub use error::{MythraError, Result};
 pub use models::{
-    ContentUnit, MediaItem, MediaType, PageSource, StreamFormat, StreamKind, StreamSource,
-    SubtitleTrack, WatchProgress,
+    ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource, StreamFormat, StreamKind,
+    StreamSource, SubtitleTrack, WatchProgress,
 };
 pub use plugins::{
     InstalledPluginInfo, MirrorConfig, MirrorMode, PluginManager, PluginManifest, ValidationStatus,

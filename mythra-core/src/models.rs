@@ -378,6 +378,31 @@ pub struct SubtitleTrack {
     pub label: String,
 }
 
+/// Diagnóstico de uma tentativa/consulta de espelho (sub-provedor) de uma
+/// extensão. Exposto nas respostas de `/api/sources`, `/api/streams`,
+/// `/api/pages` e similares para diagnóstico diretamente na tela do usuário.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorDiagnostic {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub mirror_id: String,
+    pub mirror_name: String,
+    /// Ação consultada: `search`, `streams`, `pages`, `chapters`, etc.
+    pub action: String,
+    #[serde(default)]
+    pub enabled: bool,
+    /// `ok`, `failed`, `empty`, `ignored_off`, `pending` ou `skipped`.
+    pub status: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
 /// Natureza da fonte de vídeo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

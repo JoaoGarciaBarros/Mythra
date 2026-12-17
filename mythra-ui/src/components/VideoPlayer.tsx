@@ -782,7 +782,7 @@ export default function VideoPlayer({
       {/* Superfície de vídeo */}
       <div
         className={cn(
-          "relative w-full overflow-hidden bg-black",
+          "player-surface relative w-full overflow-hidden bg-black",
           isFullscreen ? "min-h-0 flex-1" : "aspect-video",
         )}
       >

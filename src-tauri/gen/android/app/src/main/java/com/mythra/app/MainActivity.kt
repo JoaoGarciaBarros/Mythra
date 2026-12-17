@@ -4,7 +4,10 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.WebSettings
+import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -50,5 +53,40 @@ class MainActivity : TauriActivity() {
       WindowInsetsCompat.CONSUMED
     }
     ViewCompat.requestApplyInsets(content)
+
+    // A API/proxy local roda em http://127.0.0.1:{porta} e alguns espelhos de
+    // embed redirecionam para subdomínios http://. Libera mixed content no
+    // WebView Android (o WebView já está em http://tauri.localhost) e permite
+    // autoplay de streams locais após interação do usuário.
+    window.decorView.post { configureWebView() }
+  }
+
+  override fun onPostResume() {
+    super.onPostResume()
+    configureWebView()
+  }
+
+  private fun configureWebView() {
+    val webView = findWebView(window.decorView) ?: return
+    val settings = webView.settings
+    settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW)
+    settings.setDomStorageEnabled(true)
+    settings.setMediaPlaybackRequiresUserGesture(false)
+    settings.setJavaScriptCanOpenWindowsAutomatically(false)
+  }
+
+  private fun findWebView(view: View): WebView? {
+    if (view is WebView) {
+      return view
+    }
+    if (view is ViewGroup) {
+      for (index in 0 until view.childCount) {
+        val found = findWebView(view.getChildAt(index))
+        if (found != null) {
+          return found
+        }
+      }
+    }
+    return null
   }
 }

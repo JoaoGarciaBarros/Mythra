@@ -33,7 +33,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::error::{MythraError, Result};
-use crate::models::{MediaItem, MediaType};
+use crate::models::{ContentUnit, MediaItem, MediaType};
 use crate::traits::MetadataProvider;
 
 /// Base pública do Cinemeta.
@@ -255,6 +255,116 @@ impl MetadataProvider for CinemetaProvider {
             }
         }
     }
+
+    fn supports_episode_catalog(&self) -> bool {
+        true
+    }
+
+    async fn get_episodes(&self, media_id: &str) -> Result<Vec<ContentUnit>> {
+        let raw_id = match parse_lookup(media_id)? {
+            CinemetaLookup::Typed {
+                kind: "series",
+                raw_id,
+            } => raw_id.to_owned(),
+            CinemetaLookup::Typed { .. } => {
+                return Err(MythraError::UnsupportedMediaType(
+                    "Cinemeta não fornece episódios para filmes".to_owned(),
+                ));
+            }
+            CinemetaLookup::Raw(raw_id) => raw_id.to_owned(),
+        };
+        let meta_segment = format!("{raw_id}.json");
+        let endpoint = self.endpoint(&["meta", "series", &meta_segment])?;
+        let response: MetaResponse = self
+            .fetch_json(
+                endpoint,
+                Some(format!("Cinemeta não encontrou a série '{raw_id}'")),
+            )
+            .await?;
+        let Some(meta) = response.meta else {
+            return Err(MythraError::NotFound(format!(
+                "Cinemeta não encontrou a série '{raw_id}'"
+            )));
+        };
+        let mut units: Vec<ContentUnit> = meta
+            .videos
+            .into_iter()
+            .filter_map(|video| {
+                let season = video.season.unwrap_or(1);
+                let number = video.number.or(video.episode)?;
+                if number <= 0.0 {
+                    return None;
+                }
+                let title = video.name.trim();
+                let air_date = video
+                    .first_aired
+                    .or(video.released)
+                    .map(|value| value.trim().chars().take(10).collect::<String>())
+                    .filter(|value| !value.is_empty());
+                let synopsis =
+                    clean_optional(video.overview).or_else(|| clean_optional(video.description));
+                let thumbnail_url = clean_optional(video.thumbnail);
+                let id = if video.id.trim().is_empty() {
+                    format!("{raw_id}:{season}:{}", format_episode_number(number))
+                } else {
+                    video.id.trim().to_owned()
+                };
+                Some(ContentUnit::Episode {
+                    id,
+                    season,
+                    number,
+                    title: if title.is_empty() {
+                        format!("Episódio {}", format_episode_number(number))
+                    } else {
+                        title.to_owned()
+                    },
+                    air_date,
+                    synopsis,
+                    thumbnail_url,
+                })
+            })
+            .collect();
+        units.sort_by(|left, right| match (left, right) {
+            (
+                ContentUnit::Episode {
+                    season: left_season,
+                    number: left_number,
+                    ..
+                },
+                ContentUnit::Episode {
+                    season: right_season,
+                    number: right_number,
+                    ..
+                },
+            ) => {
+                // Temporada 0 (especiais) vai para o fim para que o primeiro
+                // episódio padrão de uma série seja sempre S01E01.
+                let season_key = |season: &u32| if *season == 0 { u32::MAX } else { *season };
+                season_key(left_season)
+                    .cmp(&season_key(right_season))
+                    .then_with(|| {
+                        left_number
+                            .partial_cmp(right_number)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            }
+            _ => std::cmp::Ordering::Equal,
+        });
+        if units.is_empty() {
+            return Err(MythraError::InvalidResponse(format!(
+                "Cinemeta não retornou episódios para a série '{raw_id}'"
+            )));
+        }
+        Ok(units)
+    }
+}
+
+fn format_episode_number(number: f32) -> String {
+    if (number.fract()).abs() < f32::EPSILON {
+        format!("{}", number as i64)
+    } else {
+        format!("{number}")
+    }
 }
 
 /// Forma de resolução de um ID recebido por `get_details`.
@@ -348,6 +458,35 @@ struct MetaDetail {
     background: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    /// ID TMDB numérico retornado pelo Cinemeta (ex.: 603 para The Matrix).
+    #[serde(default)]
+    moviedb_id: Option<serde_json::Value>,
+    #[serde(default)]
+    videos: Vec<MetaVideo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetaVideo {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    season: Option<u32>,
+    #[serde(default)]
+    number: Option<f32>,
+    #[serde(default)]
+    episode: Option<f32>,
+    #[serde(rename = "firstAired", default)]
+    first_aired: Option<String>,
+    #[serde(default)]
+    released: Option<String>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    thumbnail: Option<String>,
 }
 
 /// Normaliza um tipo vindo da API, caindo no tipo solicitado se desconhecido.
@@ -432,11 +571,17 @@ fn map_meta_detail(
     }
 
     let kind = resolve_kind(&meta.kind, requested_kind).to_owned();
+    let tmdb_id = meta.moviedb_id.as_ref().and_then(json_id_string);
+    let mut external_ids = imdb_external_id(raw_id);
+    if let Some(tmdb) = &tmdb_id {
+        external_ids.insert("tmdb".to_owned(), tmdb.clone());
+        external_ids.insert("tmdb_id".to_owned(), tmdb.clone());
+    }
 
     Ok(MediaItem {
         id: format!("{kind}:{raw_id}"),
-        external_ids: imdb_external_id(raw_id),
-        tmdb_id: None,
+        external_ids,
+        tmdb_id,
         imdb_id: raw_id
             .to_ascii_lowercase()
             .starts_with("tt")
@@ -452,6 +597,20 @@ fn map_meta_detail(
         media_type: kind_to_media_type(&kind),
         provider_id: PROVIDER_ID.to_owned(),
     })
+}
+
+fn json_id_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .map(|id| id.to_string())
+            .or_else(|| number.as_i64().map(|id| id.to_string())),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
 }
 
 /// Lê o corpo em chunks respeitando o limite máximo.
@@ -493,7 +652,8 @@ mod tests {
             "name": "Big Buck Bunny",
             "poster": "https://images.example/bbb-poster.jpg",
             "background": "https://images.example/bbb-banner.jpg",
-            "description": "Um coelho gigante e bonachão..."
+            "description": "Um coelho gigante e bonachão...",
+            "moviedb_id": 103
         })
     }
 
@@ -504,7 +664,32 @@ mod tests {
             "name": "Game of Thrones",
             "poster": "https://images.example/got-poster.jpg",
             "background": null,
-            "description": "  "
+            "description": "  ",
+            "moviedb_id": 1399,
+            "videos": [
+                {
+                    "id": "tt0944947:0:1",
+                    "name": "Especial",
+                    "season": 0,
+                    "number": 1,
+                    "overview": "Especial"
+                },
+                {
+                    "id": "tt0944947:1:2",
+                    "name": "The Kingsroad",
+                    "season": 1,
+                    "number": 2,
+                    "firstAired": "2011-04-24T05:00:00.000Z",
+                    "thumbnail": "https://episodes.example/1-2.jpg"
+                },
+                {
+                    "id": "tt0944947:1:1",
+                    "name": "Winter Is Coming",
+                    "season": 1,
+                    "number": 1,
+                    "firstAired": "2011-04-17T05:00:00.000Z"
+                }
+            ]
         })
     }
 
@@ -580,11 +765,45 @@ mod tests {
         let details = provider.get_details("movie:tt1254207").await.unwrap();
         assert_eq!(details.title, "Big Buck Bunny");
         assert_eq!(details.id, "movie:tt1254207");
+        assert_eq!(details.tmdb_id.as_deref(), Some("103"));
+        assert_eq!(
+            details.external_ids.get("tmdb_id").map(String::as_str),
+            Some("103")
+        );
 
         // ID cru: tenta movie, cai para series no 404.
         let fallback = provider.get_details("tt0944947").await.unwrap();
         assert_eq!(fallback.id, "series:tt0944947");
         assert_eq!(fallback.media_type, MediaType::Series);
+        assert_eq!(fallback.tmdb_id.as_deref(), Some("1399"));
+
+        // Episódios reais do Cinemeta: S01E01 primeiro, especiais no fim.
+        let episodes = provider.get_episodes("series:tt0944947").await.unwrap();
+        assert_eq!(episodes.len(), 3);
+        match &episodes[0] {
+            ContentUnit::Episode {
+                id,
+                season,
+                number,
+                title,
+                air_date,
+                ..
+            } => {
+                assert_eq!(id, "tt0944947:1:1");
+                assert_eq!(*season, 1);
+                assert_eq!(*number, 1.0);
+                assert_eq!(title, "Winter Is Coming");
+                assert_eq!(air_date.as_deref(), Some("2011-04-17"));
+            }
+            other => panic!("esperava episódio, recebeu {other:?}"),
+        }
+        match episodes.last().unwrap() {
+            ContentUnit::Episode { season, number, .. } => {
+                assert_eq!(*season, 0);
+                assert_eq!(*number, 1.0);
+            }
+            other => panic!("esperava especial, recebeu {other:?}"),
+        }
 
         assert!(matches!(
             provider.get_details("movie:tt0000000").await,

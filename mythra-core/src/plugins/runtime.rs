@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -25,7 +25,8 @@ use super::manifest::{
 };
 use crate::error::{MythraError, Result};
 use crate::models::{
-    ContentUnit, MediaItem, MediaType, PageSource, StreamFormat, StreamKind, StreamSource,
+    ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource, StreamFormat, StreamKind,
+    StreamSource,
 };
 use crate::traits::{DirectUnitContext, MetadataProvider, ReadingProvider, VideoProvider};
 use crate::BROWSER_USER_AGENT;
@@ -35,6 +36,178 @@ const MAX_ERROR_SNIPPET_BYTES: usize = 16 * 1024;
 const MAX_EMBED_DEPTH: usize = 2;
 const MAX_EMBED_PAGES: usize = 8;
 const EMBED_FETCH_TIMEOUT_MS: u64 = 8_000;
+
+/// Manifestos conhecidos por plugin (atualizados a cada `DynamicPluginProvider::new`).
+/// Permite que o registro/API descrevam os espelhos mesmo antes da primeira
+/// requisição de rede (ex.: resolução direta por IDs canônicos).
+static KNOWN_MANIFESTS: OnceLock<Mutex<HashMap<String, PluginManifest>>> = OnceLock::new();
+/// Último diagnóstico real por `plugin_id|ação`, incluindo tentativas que
+/// falharam (o runtime grava antes de devolver o erro).
+static LAST_DIAGNOSTICS: OnceLock<Mutex<HashMap<String, Vec<MirrorDiagnostic>>>> = OnceLock::new();
+
+fn known_manifests() -> &'static Mutex<HashMap<String, PluginManifest>> {
+    KNOWN_MANIFESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_diagnostics_map() -> &'static Mutex<HashMap<String, Vec<MirrorDiagnostic>>> {
+    LAST_DIAGNOSTICS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn action_from_str(action: &str) -> Option<PluginAction> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "search" => Some(PluginAction::Search),
+        "details" => Some(PluginAction::Details),
+        "episodes" => Some(PluginAction::Episodes),
+        "streams" => Some(PluginAction::Streams),
+        "chapters" => Some(PluginAction::Chapters),
+        "pages" => Some(PluginAction::Pages),
+        _ => None,
+    }
+}
+
+fn validation_rank(status: super::manifest::ValidationStatus) -> u8 {
+    match status {
+        super::manifest::ValidationStatus::Validated => 0,
+        super::manifest::ValidationStatus::Pending => 1,
+        super::manifest::ValidationStatus::Failed => 2,
+    }
+}
+
+fn diagnostic_reason(error: &MythraError) -> String {
+    let cleaned = error
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() > 220 {
+        format!("{}…", cleaned.chars().take(217).collect::<String>())
+    } else {
+        cleaned
+    }
+}
+
+fn store_diagnostics(plugin_id: &str, action: PluginAction, diagnostics: &[MirrorDiagnostic]) {
+    let key = format!("{plugin_id}|{}", action.as_str());
+    let mut guard = last_diagnostics_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key, diagnostics.to_vec());
+}
+
+/// Último diagnóstico real gravado pelo runtime para o plugin/ação.
+pub fn last_diagnostics(plugin_id: &str, action: &str) -> Vec<MirrorDiagnostic> {
+    let key = format!("{plugin_id}|{}", action.trim().to_ascii_lowercase());
+    last_diagnostics_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Estado dos espelhos de uma ação segundo o manifesto atual do plugin.
+#[derive(Debug, Clone, Default)]
+pub struct ActionMirrorState {
+    /// `true` quando o plugin declara espelhos (`mirrors`) para a ação.
+    pub has_mirrors: bool,
+    /// Espelho habilitado preferido (`id`, `name`, `validation_status`),
+    /// priorizando `validated` > `pending` > `failed`.
+    pub enabled_mirror: Option<(String, String, String)>,
+    /// Diagnósticos sintéticos: espelhos OFF (`ignored_off`) e habilitados
+    /// aguardando consulta (`pending`).
+    pub diagnostics: Vec<MirrorDiagnostic>,
+}
+
+/// Calcula o estado dos espelhos de uma ação a partir do último manifesto
+/// registrado para o plugin.
+pub fn action_mirror_state(
+    plugin_id: &str,
+    action: &str,
+    media_type: Option<MediaType>,
+) -> ActionMirrorState {
+    let Some(parsed_action) = action_from_str(action) else {
+        return ActionMirrorState::default();
+    };
+    let manifest = known_manifests()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(plugin_id)
+        .cloned();
+    let Some(manifest) = manifest else {
+        return ActionMirrorState::default();
+    };
+    let declares_action = manifest
+        .mirrors
+        .iter()
+        .any(|mirror| mirror.declares_action(parsed_action));
+    if !declares_action {
+        return ActionMirrorState::default();
+    }
+
+    let compatible: Vec<&super::manifest::MirrorConfig> = manifest
+        .mirrors
+        .iter()
+        .filter(|mirror| mirror.declares_action(parsed_action))
+        .filter(|mirror| mirror.supports_media_type(media_type))
+        .collect();
+    let mut diagnostics = Vec::with_capacity(compatible.len());
+    for mirror in &compatible {
+        let enabled = mirror.enabled;
+        diagnostics.push(MirrorDiagnostic {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name: manifest.name.clone(),
+            mirror_id: mirror.id.clone(),
+            mirror_name: mirror.name.clone(),
+            action: parsed_action.as_str().to_owned(),
+            enabled,
+            status: if enabled { "pending" } else { "ignored_off" }.to_owned(),
+            elapsed_ms: 0,
+            reason: Some(if enabled {
+                "Aguardando consulta nesta fonte".to_owned()
+            } else {
+                "Desativado (OFF) nas Extensões".to_owned()
+            }),
+            validation_status: Some(mirror.validation_status.as_str().to_owned()),
+            http_status: None,
+        });
+    }
+
+    let mut enabled_mirrors: Vec<(usize, &super::manifest::MirrorConfig)> = compatible
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, mirror)| mirror.enabled)
+        .collect();
+    enabled_mirrors
+        .sort_by_key(|(index, mirror)| (validation_rank(mirror.validation_status), *index));
+    let enabled_mirror = enabled_mirrors.first().map(|(_, mirror)| {
+        (
+            mirror.id.clone(),
+            mirror.name.clone(),
+            mirror.validation_status.as_str().to_owned(),
+        )
+    });
+
+    ActionMirrorState {
+        has_mirrors: true,
+        enabled_mirror,
+        diagnostics,
+    }
+}
+
+/// Diagnóstico combinado para uma ação: usa o resultado real da última consulta
+/// quando existir; caso contrário, descreve o manifesto (OFF/pendentes).
+pub fn diagnostics_for(
+    plugin_id: &str,
+    action: &str,
+    media_type: Option<MediaType>,
+) -> Vec<MirrorDiagnostic> {
+    let real = last_diagnostics(plugin_id, action);
+    if !real.is_empty() {
+        return real;
+    }
+    action_mirror_state(plugin_id, action, media_type).diagnostics
+}
 
 /// Provedor dinâmico construído a partir de um manifesto JSON.
 ///
@@ -400,9 +573,30 @@ struct RuntimeState {
     units: HashMap<String, RuntimeContext>,
 }
 
+/// Registra/atualiza o manifesto conhecido de um plugin (usado pelo
+/// gerenciador após persistir mudanças de validação de espelhos).
+pub fn remember_manifest(manifest: &PluginManifest) {
+    known_manifests()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(manifest.id.clone(), manifest.clone());
+}
+
 impl DynamicPluginProvider {
     /// Cria o executor, valida o manifesto e compila os headers padrão.
     pub fn new(manifest: PluginManifest, client: Client) -> Result<Self> {
+        manifest.validate()?;
+        remember_manifest(&manifest);
+        Ok(Self {
+            manifest: Arc::new(manifest),
+            client,
+            state: Arc::new(Mutex::new(RuntimeState::default())),
+        })
+    }
+
+    /// Executor isolado (ex.: validação de um único espelho) que **não**
+    /// sobrescreve o manifesto conhecido do plugin instalado.
+    pub(crate) fn new_isolated(manifest: PluginManifest, client: Client) -> Result<Self> {
         manifest.validate()?;
         Ok(Self {
             manifest: Arc::new(manifest),
@@ -630,33 +824,77 @@ impl DynamicPluginProvider {
                 .filter(|mirror| mirror.declares_action(action))
                 .filter(|mirror| mirror.supports_media_type(context_media_type))
                 .collect();
-            let enabled_mirrors: Vec<&super::manifest::MirrorConfig> = compatible_mirrors
+            let mut diagnostics: Vec<MirrorDiagnostic> = compatible_mirrors
                 .iter()
-                .copied()
-                .filter(|mirror| mirror.enabled)
+                .map(|mirror| MirrorDiagnostic {
+                    plugin_id: plugin_id.to_owned(),
+                    plugin_name: manifest.name.clone(),
+                    mirror_id: mirror.id.clone(),
+                    mirror_name: mirror.name.clone(),
+                    action: action.as_str().to_owned(),
+                    enabled: mirror.enabled,
+                    status: if mirror.enabled {
+                        "pending"
+                    } else {
+                        "ignored_off"
+                    }
+                    .to_owned(),
+                    elapsed_ms: 0,
+                    reason: Some(if mirror.enabled {
+                        "Aguardando consulta".to_owned()
+                    } else {
+                        "Desativado (OFF) nas Extensões".to_owned()
+                    }),
+                    validation_status: Some(mirror.validation_status.as_str().to_owned()),
+                    http_status: None,
+                })
                 .collect();
+            let mut enabled_mirrors: Vec<(usize, &super::manifest::MirrorConfig)> =
+                compatible_mirrors
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, mirror)| mirror.enabled)
+                    .collect();
+            enabled_mirrors
+                .sort_by_key(|(index, mirror)| (validation_rank(mirror.validation_status), *index));
             if enabled_mirrors.is_empty() {
+                store_diagnostics(plugin_id, action, &diagnostics);
                 let reason = if compatible_mirrors.is_empty() {
                     "nenhum espelho compatível com o nicho"
                 } else {
                     "todos os espelhos estão desativados (OFF)"
                 };
                 return Err(MythraError::Config(format!(
-                    "plugin '{plugin_id}': nenhum espelho habilitado para o endpoint '{}' ({reason})",
+                    "plugin '{plugin_id}': nenhum espelho habilitado para o endpoint '{}' ({reason}). Abra Extensões para reativar um espelho.",
                     action.as_str()
                 )));
             }
 
             let enabled_mirror_count = enabled_mirrors.len();
-            for mirror in enabled_mirrors.iter().copied() {
+            for (position, (compat_index, mirror)) in enabled_mirrors.iter().copied().enumerate() {
                 let all_specs = mirror.specs_for(action);
                 let spec_count = all_specs.len();
                 let specs: Vec<SingleEndpointSpec> = all_specs
                     .into_iter()
                     .filter(|spec| spec_matches_context(&spec.url_template, context))
                     .collect();
+                let had_specs = !specs.is_empty();
+                let started = Instant::now();
+                let mut mirror_status = "failed";
+                let mut mirror_reason: Option<String> = None;
                 for (index, spec) in specs.into_iter().enumerate() {
-                    let timeout_ms = spec.min_timeout_ms.unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
+                    let configured_timeout =
+                        spec.min_timeout_ms.unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
+                    // Buscas precisam caber no orçamento agregado (3,5 s) para
+                    // que um espelho morto não impeça o fallback no próximo.
+                    let timeout_ms = match action {
+                        PluginAction::Search => configured_timeout.min(2_000),
+                        PluginAction::Chapters | PluginAction::Episodes => {
+                            configured_timeout.min(4_000)
+                        }
+                        _ => configured_timeout,
+                    };
                     let result = self
                         .request_single_endpoint(
                             action,
@@ -671,6 +909,25 @@ impl DynamicPluginProvider {
                         Ok(result)
                             if !result_is_empty(&result) || mirror.mode != MirrorMode::Auto =>
                         {
+                            if let Some(slot) = diagnostics.get_mut(compat_index) {
+                                slot.status = "ok".to_owned();
+                                slot.elapsed_ms = started.elapsed().as_millis() as u64;
+                                slot.reason = Some(if result.records.is_empty() {
+                                    "Resposta recebida do espelho".to_owned()
+                                } else {
+                                    format!("Retornou {} registro(s)", result.records.len())
+                                });
+                            }
+                            for (rest_index, _) in enabled_mirrors.iter().skip(position + 1) {
+                                if let Some(slot) = diagnostics.get_mut(*rest_index) {
+                                    slot.status = "skipped".to_owned();
+                                    slot.reason = Some(
+                                        "Não consultado: espelho anterior respondeu com sucesso"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            store_diagnostics(plugin_id, action, &diagnostics);
                             return Ok(result);
                         }
                         Ok(result) => {
@@ -680,6 +937,8 @@ impl DynamicPluginProvider {
                                 mirror = %mirror.id,
                                 "espelho retornou lista vazia; tentando próximo espelho"
                             );
+                            mirror_status = "empty";
+                            mirror_reason = Some("Lista vazia".to_owned());
                             last_empty = Some(result);
                             last_error = None;
                         }
@@ -695,12 +954,27 @@ impl DynamicPluginProvider {
                                     "falha em espelho do plugin; tentando próximo espelho"
                                 );
                             }
+                            mirror_status = "failed";
+                            mirror_reason = Some(diagnostic_reason(&error));
                             last_error = Some(error);
                         }
                     }
                 }
+                if let Some(slot) = diagnostics.get_mut(compat_index) {
+                    slot.status = mirror_status.to_owned();
+                    slot.elapsed_ms = started.elapsed().as_millis() as u64;
+                    slot.reason = Some(mirror_reason.unwrap_or_else(|| {
+                        if !had_specs {
+                            "Nenhum template compatível com o contexto atual".to_owned()
+                        } else {
+                            "Espelho não retornou mídia".to_owned()
+                        }
+                    }));
+                }
             }
+            store_diagnostics(plugin_id, action, &diagnostics);
         } else {
+            store_diagnostics(plugin_id, action, &[]);
             let endpoint = manifest.endpoints.get(&action).ok_or_else(|| {
                 MythraError::UnsupportedMediaType(format!(
                     "plugin '{plugin_id}' não declara o endpoint '{}'",
@@ -720,10 +994,17 @@ impl DynamicPluginProvider {
                 if !spec_matches_context(&spec.url_template, context) {
                     continue;
                 }
-                let timeout_ms = spec
+                let configured_timeout = spec
                     .min_timeout_ms
                     .or(default_timeout_ms)
                     .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
+                let timeout_ms = match action {
+                    PluginAction::Search => configured_timeout.min(2_000),
+                    PluginAction::Chapters | PluginAction::Episodes => {
+                        configured_timeout.min(4_000)
+                    }
+                    _ => configured_timeout,
+                };
                 match self
                     .request_single_endpoint(
                         action,
@@ -2539,6 +2820,27 @@ fn percent_encode_path(value: &str) -> String {
 fn render_url_template(template: &str, context: &TemplateContext, plugin_id: &str) -> Result<Url> {
     let mutable_placeholders = template.matches('{').count() > 1;
     let mut rendered = template.trim().to_owned();
+    // Alguns extratores devolvem `id` já absoluto (ex.: `link[rel=canonical]`).
+    // Em templates da forma `https://host{id}` evita concatenar duas origens
+    // (`https://hosthttps://host/...`), usando o valor absoluto diretamente.
+    if let Some(open) = rendered.find('{') {
+        if let Some(close_rel) = rendered[open..].find('}') {
+            let placeholder = rendered[open + 1..open + close_rel].to_owned();
+            let prefix = rendered[..open].to_owned();
+            if matches!(placeholder.as_str(), "id" | "media_id" | "unit_id") {
+                let host_prefix = prefix
+                    .strip_prefix("https://")
+                    .or_else(|| prefix.strip_prefix("http://"));
+                if host_prefix.is_some_and(|rest| !rest.is_empty() && !rest.contains('/')) {
+                    let value = context.value(&placeholder);
+                    if value.starts_with("http://") || value.starts_with("https://") {
+                        let suffix = rendered[open + close_rel + 1..].to_owned();
+                        rendered = format!("{value}{suffix}");
+                    }
+                }
+            }
+        }
+    }
     for placeholder in ALLOWED_PLACEHOLDERS {
         let needle = format!("{{{placeholder}}}");
         if !rendered.contains(&needle) {

@@ -36,7 +36,8 @@
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
-use crate::models::{now_rfc3339, ContentUnit, PageSource, WatchProgress};
+use crate::models::{now_rfc3339, ContentUnit, MirrorDiagnostic, PageSource, WatchProgress};
+use crate::plugins::runtime::last_diagnostics;
 use crate::plugins::{
     AddMirrorInput, InstalledPluginInfo, MirrorValidationReport, PluginDiagnosis, PluginManager,
     UpdateMirrorInput,
@@ -62,7 +63,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 const DEFAULT_PROGRESS_LIMIT: usize = 50;
@@ -786,6 +787,19 @@ async fn search(
         items.truncate(limit);
     }
 
+    // Cache local-first: permite abrir o título mesmo se o provedor de
+    // catálogo ficar instável/lento logo depois da busca (rede móvel).
+    for item in &items {
+        if let Err(error) = state.storage.cache_media_item(item).await {
+            tracing::debug!(
+                provider = %item.provider_id,
+                id = %item.id,
+                %error,
+                "não foi possível guardar item da busca no cache local"
+            );
+        }
+    }
+
     Ok(Json(SearchResponse {
         query: query.to_owned(),
         media_type,
@@ -798,7 +812,39 @@ async fn details(
     Path((provider, id)): Path<(String, String)>,
 ) -> Result<Json<MediaItem>> {
     let registry = state.registry.read().await.clone();
-    let item = registry.get_details(&provider, &id).await?;
+    // Extensões externas: o item já foi cacheado na busca e os espelhos podem
+    // ser lentos (ex.: primeiro espelho OFF/instável). Cache-first evita travar
+    // a abertura da tela no celular; provedores nativos seguem frescos.
+    let cached_item = state
+        .storage
+        .get_cached_media_item(&provider, &id)
+        .await
+        .ok()
+        .flatten();
+    if registry.is_external_provider(&provider) {
+        if let Some(cached) = cached_item {
+            return Ok(Json(cached));
+        }
+    }
+    let item = match registry.get_details(&provider, &id).await {
+        Ok(item) => item,
+        Err(error) => {
+            // Fallback local-first: devolve o item do cache SQLite (populado
+            // pela busca/detalhes anteriores) se o upstream estiver fora/lento.
+            match state.storage.get_cached_media_item(&provider, &id).await {
+                Ok(Some(cached)) => {
+                    tracing::warn!(
+                        provider = %provider,
+                        id = %id,
+                        %error,
+                        "detalhes indisponíveis no upstream; usando cache local"
+                    );
+                    return Ok(Json(cached));
+                }
+                _ => return Err(error),
+            }
+        }
+    };
     // Mantém o cache local com colunas estruturadas tmdb_id/imdb_id/anilist_id.
     if let Err(error) = state.storage.cache_media_item(&item).await {
         tracing::warn!(provider = %provider, id = %id, %error, "não foi possível salvar item no cache local");
@@ -827,8 +873,58 @@ async fn sources(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let resolution = registry.resolve_sources(&provider, &id, preferred).await?;
+    // Para extensões externas, usa primeiro o item em cache (evita refazer
+    // details em espelhos lentos). Para catálogos nativos, mantém a busca
+    // fresca com fallback para o cache em caso de erro.
+    let cached_item = state
+        .storage
+        .get_cached_media_item(&provider, &id)
+        .await
+        .ok()
+        .flatten();
+    let resolution = if registry.is_external_provider(&provider) {
+        if let Some(cached) = cached_item {
+            registry
+                .resolve_sources_for_item(&provider, cached, preferred)
+                .await?
+        } else {
+            registry.resolve_sources(&provider, &id, preferred).await?
+        }
+    } else {
+        match registry.resolve_sources(&provider, &id, preferred).await {
+            Ok(resolution) => resolution,
+            Err(error) => match state.storage.get_cached_media_item(&provider, &id).await {
+                Ok(Some(cached)) => {
+                    tracing::warn!(
+                        provider = %provider,
+                        id = %id,
+                        %error,
+                        "detalhes indisponíveis ao resolver fontes; usando item do cache local"
+                    );
+                    registry
+                        .resolve_sources_for_item(&provider, cached, preferred)
+                        .await?
+                }
+                _ => return Err(error),
+            },
+        }
+    };
     Ok(Json(resolution))
+}
+
+fn error_response_with_diagnostics(
+    error: MythraError,
+    diagnostics: Vec<MirrorDiagnostic>,
+) -> Response {
+    let status = error.status_code();
+    let body = Json(json!({
+        "error": {
+            "code": error.code(),
+            "message": error.to_string(),
+        },
+        "diagnostics": diagnostics,
+    }));
+    (status, body).into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -836,19 +932,26 @@ struct EpisodesResponse {
     provider: String,
     media_id: String,
     units: Vec<ContentUnit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<MirrorDiagnostic>,
 }
 
 async fn episodes(
     State(state): State<AppState>,
     Path((provider, media_id)): Path<(String, String)>,
-) -> Result<Json<EpisodesResponse>> {
+) -> Response {
     let registry = state.registry.read().await.clone();
-    let units = registry.get_episodes(&provider, &media_id).await?;
-    Ok(Json(EpisodesResponse {
-        provider,
-        media_id,
-        units,
-    }))
+    let diagnostics = last_diagnostics(&provider, "episodes");
+    match registry.get_episodes(&provider, &media_id).await {
+        Ok(units) => Json(EpisodesResponse {
+            provider,
+            media_id,
+            units,
+            diagnostics,
+        })
+        .into_response(),
+        Err(error) => error_response_with_diagnostics(error, diagnostics),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -856,19 +959,30 @@ struct StreamsResponse {
     provider: String,
     episode_id: String,
     streams: Vec<StreamSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<MirrorDiagnostic>,
 }
 
 async fn streams(
     State(state): State<AppState>,
     Path((provider, episode_id)): Path<(String, String)>,
-) -> Result<Json<StreamsResponse>> {
+) -> Response {
     let registry = state.registry.read().await.clone();
-    let streams = registry.get_streams(&provider, &episode_id).await?;
-    Ok(Json(StreamsResponse {
-        provider,
-        episode_id,
-        streams,
-    }))
+    match registry.get_streams(&provider, &episode_id).await {
+        Ok(streams) => {
+            let diagnostics = last_diagnostics(&provider, "streams");
+            Json(StreamsResponse {
+                provider,
+                episode_id,
+                streams,
+                diagnostics,
+            })
+            .into_response()
+        }
+        Err(error) => {
+            error_response_with_diagnostics(error, last_diagnostics(&provider, "streams"))
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -876,19 +990,30 @@ struct ChaptersResponse {
     provider: String,
     media_id: String,
     units: Vec<ContentUnit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<MirrorDiagnostic>,
 }
 
 async fn chapters(
     State(state): State<AppState>,
     Path((provider, media_id)): Path<(String, String)>,
-) -> Result<Json<ChaptersResponse>> {
+) -> Response {
     let registry = state.registry.read().await.clone();
-    let units = registry.get_chapters(&provider, &media_id).await?;
-    Ok(Json(ChaptersResponse {
-        provider,
-        media_id,
-        units,
-    }))
+    match registry.get_chapters(&provider, &media_id).await {
+        Ok(units) => {
+            let diagnostics = last_diagnostics(&provider, "chapters");
+            Json(ChaptersResponse {
+                provider,
+                media_id,
+                units,
+                diagnostics,
+            })
+            .into_response()
+        }
+        Err(error) => {
+            error_response_with_diagnostics(error, last_diagnostics(&provider, "chapters"))
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -896,19 +1021,28 @@ struct PagesResponse {
     provider: String,
     chapter_id: String,
     pages: Vec<PageSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<MirrorDiagnostic>,
 }
 
 async fn pages(
     State(state): State<AppState>,
     Path((provider, chapter_id)): Path<(String, String)>,
-) -> Result<Json<PagesResponse>> {
+) -> Response {
     let registry = state.registry.read().await.clone();
-    let pages = registry.get_pages(&provider, &chapter_id).await?;
-    Ok(Json(PagesResponse {
-        provider,
-        chapter_id,
-        pages,
-    }))
+    match registry.get_pages(&provider, &chapter_id).await {
+        Ok(pages) => {
+            let diagnostics = last_diagnostics(&provider, "pages");
+            Json(PagesResponse {
+                provider,
+                chapter_id,
+                pages,
+                diagnostics,
+            })
+            .into_response()
+        }
+        Err(error) => error_response_with_diagnostics(error, last_diagnostics(&provider, "pages")),
+    }
 }
 
 #[derive(Debug, Deserialize)]

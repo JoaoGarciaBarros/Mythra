@@ -5,10 +5,29 @@ import type { StreamSource } from "../types/mythra";
 
 /**
  * Sandbox restritivo para players HTML/embed: permite scripts, mesma origem,
- * formulários e apresentação, mas bloqueia pop-ups e navegação do topo.
+ * formulários, apresentação e navegação do topo apenas por ativação do usuário
+ * (alguns players só iniciam o play após um clique/redirect interno), mas
+ * bloqueia pop-ups e navegação automática do topo.
  */
 export const EMBED_IFRAME_SANDBOX =
-  "allow-scripts allow-same-origin allow-forms allow-presentation";
+  "allow-scripts allow-same-origin allow-forms allow-presentation allow-top-navigation-by-user-activation";
+
+/**
+ * Evita Mixed Content quando a UI está em HTTPS: tenta o mesmo embed em HTTPS.
+ * Em `http://tauri.localhost` (Android/Desktop) a URL original é preservada,
+ * pois o WebView HTTP aceita `http://` sem bloqueio.
+ */
+function resolveEmbedUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:" &&
+    /^http:\/\//i.test(trimmed)
+  ) {
+    return trimmed.replace(/^http:\/\//i, "https://");
+  }
+  return trimmed;
+}
 
 export interface EmbedPlayerSurfaceProps {
   source: StreamSource;
@@ -38,23 +57,25 @@ export default function EmbedPlayerSurface({
   }, [source.url]);
 
   const showWarning = failed || slow;
+  const embedUrl = resolveEmbedUrl(source.url);
 
   return (
     <div className="relative h-full w-full bg-black">
       <iframe
-        key={source.url}
-        src={source.url}
+        key={embedUrl}
+        src={embedUrl}
         title={`Player embed: ${source.quality || "fonte externa"}`}
         allowFullScreen
         referrerPolicy="origin"
         sandbox={EMBED_IFRAME_SANDBOX}
         allow="autoplay; encrypted-media; fullscreen; picture-in-picture; presentation"
+        loading="eager"
         onLoad={() => {
           setLoaded(true);
           setFailed(false);
         }}
         onError={() => setFailed(true)}
-        className="w-full h-full border-0"
+        className="h-full w-full border-0"
       />
       <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-center justify-between gap-2">
         <span className="pointer-events-auto inline-flex items-center gap-1.5 rounded-sm border border-white/80 bg-black/65 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/85 backdrop-blur-sm">
@@ -76,9 +97,9 @@ export default function EmbedPlayerSurface({
               type="button"
               onClick={onSwitch}
               disabled={!canSwitch}
-              className="inline-flex min-h-8 items-center gap-1.5 rounded-sm border border-white bg-white px-2.5 text-[11px] font-bold text-black transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex min-h-11 items-center gap-2 rounded-sm border border-white bg-white px-3.5 text-xs font-bold text-black transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <ExternalLink size={12} aria-hidden="true" />
+              <ExternalLink size={14} aria-hidden="true" />
               Trocar espelho
             </button>
           )}

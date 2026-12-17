@@ -165,9 +165,6 @@ function SearchForm({
       return;
     }
     const trimmed = query.trim();
-    if (!trimmed) {
-      return;
-    }
     const nextType = type || undefined;
     if (trimmed === initialQuery.trim() && nextType === (initialType || undefined)) {
       return;

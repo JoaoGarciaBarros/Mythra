@@ -37,13 +37,13 @@ try {
   assert.match(embedHtml, /<iframe/);
   assert.match(
     embedHtml,
-    /sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"/,
+    /sandbox="allow-scripts allow-same-origin allow-forms allow-presentation allow-top-navigation-by-user-activation"/,
   );
   assert.doesNotMatch(embedHtml, /allow-popups/);
-  assert.doesNotMatch(embedHtml, /allow-top-navigation/);
+  assert.doesNotMatch(embedHtml, /allow-top-navigation(?!-by-user-activation)/);
   assert.match(embedHtml, /allowfullscreen/i);
   assert.match(embedHtml, /referrerpolicy="origin"/i);
-  assert.match(embedHtml, /w-full h-full border-0/);
+  assert.match(embedHtml, /h-full w-full border-0/);
   assert.match(embedHtml, /Trocar espelho/);
   assert.doesNotMatch(embedHtml, /<video/);
 

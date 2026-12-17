@@ -14,14 +14,16 @@ import {
   FileText,
   List,
   LoaderCircle,
+  Puzzle,
   RefreshCw,
   TriangleAlert,
 } from "lucide-react";
 
 import {
-  getChapters,
+  ApiError,
+  getChaptersResponse,
   getMediaDetails,
-  getPages,
+  getPagesResponse,
   getProgressForMedia,
   isAbortError,
   readPreferredSourceProvider,
@@ -32,6 +34,7 @@ import {
 } from "../api/client";
 import type { ResolvedPageAsset } from "../api/client";
 import { MythraEmblem, MythraMonogram } from "../components/MythraLogo";
+import SourceDiagnosticsPanel from "../components/SourceDiagnosticsPanel";
 import SourceSelector from "../components/SourceSelector";
 import StatusPanel from "../components/StatusPanel";
 import { useDebouncedProgress } from "../hooks/useDebouncedProgress";
@@ -50,9 +53,37 @@ import {
   type ContentUnit,
   type MediaItem,
   type MediaType,
+  type MirrorDiagnostic,
   type SourceResolution,
   type WatchProgress,
 } from "../types/mythra";
+
+function mergeDiagnostics(
+  base: MirrorDiagnostic[],
+  overrides: MirrorDiagnostic[],
+): MirrorDiagnostic[] {
+  const merged: MirrorDiagnostic[] = [];
+  const put = (diagnostic: MirrorDiagnostic) => {
+    const index = merged.findIndex(
+      (item) =>
+        item.plugin_id === diagnostic.plugin_id &&
+        item.mirror_id === diagnostic.mirror_id &&
+        item.action === diagnostic.action,
+    );
+    if (index >= 0) {
+      merged[index] = diagnostic;
+    } else {
+      merged.push(diagnostic);
+    }
+  };
+  base.forEach(put);
+  overrides.forEach(put);
+  return merged;
+}
+
+function mentionsMirrorHint(text: string | null | undefined): boolean {
+  return Boolean(text && /espelho|mirror|desativad|\bOFF\b/i.test(text));
+}
 
 export interface ReadProps {
   provider: string;
@@ -470,6 +501,7 @@ export default function Read({
   const [resolvedPages, setResolvedPages] = useState<ReaderPage[]>([]);
   const [pagesLoading, setPagesLoading] = useState(false);
   const [pagesError, setPagesError] = useState<string | null>(null);
+  const [runtimeDiagnostics, setRuntimeDiagnostics] = useState<MirrorDiagnostic[]>([]);
 
   const [mode, setMode] = useState<ReadingMode>("paginated");
   const [currentPage, setCurrentPage] = useState(1);
@@ -521,6 +553,7 @@ export default function Read({
   // bloquear a abertura da página.
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
 
     setCatalogDetails(null);
     setResolution(null);
@@ -536,28 +569,29 @@ export default function Read({
     setResolvedPages([]);
     setPagesError(null);
     setPagesLoading(false);
+    setRuntimeDiagnostics([]);
     setCurrentPage(1);
     currentPageRef.current = 1;
     savedProgressRef.current = [];
 
     void (async () => {
       try {
-        const item = await getMediaDetails(provider, mediaId);
-        if (cancelled) {
+        const item = await getMediaDetails(provider, mediaId, controller.signal);
+        if (cancelled || controller.signal.aborted) {
           return;
         }
         setCatalogDetails(item);
         rememberMediaProvider(mediaId, provider);
         rememberMediaProvider(item.id, item.provider_id);
       } catch (error) {
-        if (cancelled) {
+        if (cancelled || controller.signal.aborted || isAbortError(error)) {
           return;
         }
         setDetailsError(
           errorMessage(error, "Não foi possível carregar os detalhes desta obra."),
         );
       } finally {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           setDetailsLoading(false);
         }
       }
@@ -565,6 +599,7 @@ export default function Read({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [provider, mediaId, reloadToken]);
 
@@ -587,6 +622,7 @@ export default function Read({
     setResolvedPages([]);
     setPagesError(null);
     setPagesLoading(false);
+    setRuntimeDiagnostics([]);
     setCurrentPage(1);
     currentPageRef.current = 1;
 
@@ -636,6 +672,7 @@ export default function Read({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setUnits([]);
     setUnitsLoading(true);
     setUnitsError(null);
@@ -643,17 +680,18 @@ export default function Read({
     setResolvedPages([]);
     setPagesError(null);
     setPagesLoading(false);
+    setRuntimeDiagnostics([]);
     setCurrentPage(1);
     currentPageRef.current = 1;
     savedProgressRef.current = [];
 
     void (async () => {
       const [unitsResult, progressResult] = await Promise.allSettled([
-        getChapters(activeProviderId, activeMediaId),
-        getProgressForMedia(activeMediaId),
+        getChaptersResponse(activeProviderId, activeMediaId, controller.signal),
+        getProgressForMedia(activeMediaId, controller.signal),
       ]);
 
-      if (cancelled) {
+      if (cancelled || controller.signal.aborted) {
         return;
       }
 
@@ -662,8 +700,12 @@ export default function Read({
       }
 
       if (unitsResult.status === "fulfilled") {
-        const loadedUnits = unitsResult.value;
+        const response = unitsResult.value;
+        const loadedUnits = response.units;
         setUnits(loadedUnits);
+        if (response.diagnostics && response.diagnostics.length > 0) {
+          setRuntimeDiagnostics(response.diagnostics);
+        }
 
         const readableUnits = loadedUnits.filter((unit) => !isDownloadUnit(unit));
         if (readableUnits.length > 0) {
@@ -681,8 +723,15 @@ export default function Read({
           setSelectedChapterId(chosenUnitId);
         }
       } else {
+        const reason = unitsResult.reason;
+        if (isAbortError(reason)) {
+          return;
+        }
+        if (reason instanceof ApiError && reason.diagnostics.length > 0) {
+          setRuntimeDiagnostics(reason.diagnostics);
+        }
         setUnitsError(
-          errorMessage(unitsResult.reason, "Não foi possível carregar os capítulos desta obra."),
+          errorMessage(reason, "Não foi possível carregar os capítulos desta obra."),
         );
       }
       setUnitsLoading(false);
@@ -691,6 +740,7 @@ export default function Read({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeProviderId, activeMediaId, initialUnitId]);
 
@@ -702,15 +752,20 @@ export default function Read({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setPagesLoading(true);
     setPagesError(null);
     setResolvedPages([]);
 
-    getPages(activeProviderId, selectedChapterId)
-      .then(async (loadedPages) => {
-        if (cancelled) {
+    getPagesResponse(activeProviderId, selectedChapterId, controller.signal)
+      .then(async (response) => {
+        if (cancelled || controller.signal.aborted) {
           return;
         }
+        const loadedPages = response.pages;
+        setRuntimeDiagnostics((previous) =>
+          mergeDiagnostics(previous, response.diagnostics ?? []),
+        );
 
         const ordered = [...loadedPages].sort((left, right) => left.index - right.index);
         const total = ordered.length;
@@ -722,7 +777,7 @@ export default function Read({
             asset: await resolvePageAsset(page),
           })),
         );
-        if (cancelled) {
+        if (cancelled || controller.signal.aborted) {
           return;
         }
 
@@ -740,17 +795,24 @@ export default function Read({
         setPagesLoading(false);
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setResolvedPages([]);
-          setPagesError(
-            errorMessage(error, "Não foi possível carregar as páginas deste capítulo."),
-          );
-          setPagesLoading(false);
+        if (cancelled || controller.signal.aborted || isAbortError(error)) {
+          return;
         }
+        setResolvedPages([]);
+        if (error instanceof ApiError && error.diagnostics.length > 0) {
+          setRuntimeDiagnostics((previous) =>
+            mergeDiagnostics(previous, error.diagnostics),
+          );
+        }
+        setPagesError(
+          errorMessage(error, "Não foi possível carregar as páginas deste capítulo."),
+        );
+        setPagesLoading(false);
       });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeProviderId, selectedChapterId, pagesReloadToken]);
 
@@ -1052,6 +1114,24 @@ export default function Read({
 
   /* ------------------------------ Conteúdo do leitor ----------------------- */
 
+  const combinedDiagnostics = mergeDiagnostics(
+    resolution?.diagnostics ?? [],
+    runtimeDiagnostics,
+  );
+  const hasIgnoredOff = combinedDiagnostics.some(
+    (diagnostic) => diagnostic.status === "ignored_off",
+  );
+  const allMirrorsOff =
+    resolution !== null &&
+    resolution.sources.length === 0 &&
+    (hasIgnoredOff || mentionsMirrorHint(resolution.message));
+  const extensionsShortcut = (
+    <a href="#/plugins" className="btn-primary">
+      <Puzzle size={15} aria-hidden="true" />
+      Abrir Extensões
+    </a>
+  );
+
   let readerContent: ReactNode;
 
   if (sourcesError && !resolution) {
@@ -1062,14 +1142,17 @@ export default function Read({
         title="Não foi possível carregar as extensões de leitura"
         description={sourcesError}
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setSourcesReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Tentar extensões novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {mentionsMirrorHint(sourcesError) && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setSourcesReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Tentar extensões novamente
+            </button>
+          </div>
         }
       />
     );
@@ -1085,20 +1168,27 @@ export default function Read({
     readerContent = (
       <StatusPanel
         icon={BookOpen}
-        title="Conteúdo encontrado apenas no catálogo"
+        title={
+          allMirrorsOff
+            ? "Todos os espelhos estão desativados (OFF)"
+            : "Conteúdo encontrado apenas no catálogo"
+        }
         description={
           resolution.message ??
           `"${details.title}" foi encontrado apenas no catálogo "${details.provider_id}". Instale ou habilite um plugin de leitura (reader) compatível para ler.`
         }
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setSourcesReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Procurar fontes novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {allMirrorsOff && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setSourcesReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Procurar fontes novamente
+            </button>
+          </div>
         }
       />
     );
@@ -1120,14 +1210,17 @@ export default function Read({
             : unitsError
         }
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Tentar novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {mentionsMirrorHint(unitsError) && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
         }
       />
     );
@@ -1184,14 +1277,17 @@ export default function Read({
         title="Não foi possível carregar as páginas"
         description={pagesError}
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setPagesReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Tentar novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {mentionsMirrorHint(pagesError) && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setPagesReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
         }
       />
     );
@@ -1356,8 +1452,8 @@ export default function Read({
         label="Fonte de leitura"
         description={
           resolution.catalog_only
-            ? `Item do catálogo "${resolution.item.provider_id}" — escolha de qual provedor ler esta obra.`
-            : "Escolha de qual provedor ler esta obra."
+            ? `Item do catálogo "${resolution.item.provider_id}" — escolha de qual provedor ler esta obra. Fontes validadas aparecem primeiro.`
+            : "Escolha de qual provedor ler esta obra. Fontes validadas aparecem primeiro."
         }
         sources={resolution.sources}
         selectedProviderId={activeSource?.provider_id ?? null}
@@ -1367,6 +1463,13 @@ export default function Read({
         busy={sourceBusy}
       />
     ) : null;
+
+  const diagnosticsPanel = resolution ? (
+    <SourceDiagnosticsPanel
+      diagnostics={combinedDiagnostics}
+      emptyMessage="Os espelhos das extensões de leitura aparecerão aqui durante a busca por páginas."
+    />
+  ) : null;
 
   return (
     <div className="mx-auto w-full max-w-[1500px] px-4 pb-14 pt-4 sm:px-6 sm:pt-6 lg:px-10">
@@ -1414,6 +1517,7 @@ export default function Read({
       </header>
 
       {sourceSelector && <div className="mb-4">{sourceSelector}</div>}
+      {diagnosticsPanel && <div className="mb-4">{diagnosticsPanel}</div>}
 
       {mobileChapters}
 

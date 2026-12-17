@@ -11,6 +11,10 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    // Permite abrir o dev server por IP/host da rede local (ex.: celular
+    // acessando http://192.168.x.x:5173) durante a auditoria mobile.
+    host: true,
+    allowedHosts: true,
   },
   preview: {
     port: 4173,

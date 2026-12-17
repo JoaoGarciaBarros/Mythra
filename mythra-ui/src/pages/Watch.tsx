@@ -11,6 +11,7 @@ import {
   List,
   LoaderCircle,
   Play,
+  Puzzle,
   RefreshCw,
   Sparkles,
   TriangleAlert,
@@ -19,10 +20,11 @@ import {
 import type { LucideIcon } from "lucide-react";
 
 import {
-  getEpisodes,
+  ApiError,
+  getEpisodesResponse,
   getMediaDetails,
   getProgressForMedia,
-  getStreams,
+  getStreamsResponse,
   isAbortError,
   readPreferredSourceProvider,
   rememberMediaProvider,
@@ -30,6 +32,7 @@ import {
   resolveSources,
 } from "../api/client";
 import { MythraEmblem, MythraMonogram } from "../components/MythraLogo";
+import SourceDiagnosticsPanel from "../components/SourceDiagnosticsPanel";
 import SourceSelector from "../components/SourceSelector";
 import StatusPanel from "../components/StatusPanel";
 import VideoPlayer from "../components/VideoPlayer";
@@ -51,10 +54,38 @@ import {
   type ContentUnit,
   type MediaItem,
   type MediaType,
+  type MirrorDiagnostic,
   type SourceResolution,
   type StreamSource,
   type WatchProgress,
 } from "../types/mythra";
+
+function mergeDiagnostics(
+  base: MirrorDiagnostic[],
+  overrides: MirrorDiagnostic[],
+): MirrorDiagnostic[] {
+  const merged: MirrorDiagnostic[] = [];
+  const put = (diagnostic: MirrorDiagnostic) => {
+    const index = merged.findIndex(
+      (item) =>
+        item.plugin_id === diagnostic.plugin_id &&
+        item.mirror_id === diagnostic.mirror_id &&
+        item.action === diagnostic.action,
+    );
+    if (index >= 0) {
+      merged[index] = diagnostic;
+    } else {
+      merged.push(diagnostic);
+    }
+  };
+  base.forEach(put);
+  overrides.forEach(put);
+  return merged;
+}
+
+function mentionsMirrorHint(text: string | null | undefined): boolean {
+  return Boolean(text && /espelho|mirror|desativad|\bOFF\b/i.test(text));
+}
 
 export interface WatchProps {
   provider: string;
@@ -260,6 +291,7 @@ export default function Watch({
   const [streams, setStreams] = useState<StreamSource[]>([]);
   const [streamsLoading, setStreamsLoading] = useState(false);
   const [streamsError, setStreamsError] = useState<string | null>(null);
+  const [runtimeDiagnostics, setRuntimeDiagnostics] = useState<MirrorDiagnostic[]>([]);
 
   const [reloadToken, setReloadToken] = useState(0);
   const [streamsReloadToken, setStreamsReloadToken] = useState(0);
@@ -307,6 +339,7 @@ export default function Watch({
   // bloquear a abertura da página.
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
 
     setCatalogDetails(null);
     setResolution(null);
@@ -321,28 +354,29 @@ export default function Watch({
     setStreams([]);
     setStreamsLoading(false);
     setStreamsError(null);
+    setRuntimeDiagnostics([]);
     setSelectedUnitId(null);
     setInitialTime(0);
     savedProgressRef.current = [];
 
     void (async () => {
       try {
-        const item = await getMediaDetails(provider, mediaId);
-        if (cancelled) {
+        const item = await getMediaDetails(provider, mediaId, controller.signal);
+        if (cancelled || controller.signal.aborted) {
           return;
         }
         setCatalogDetails(item);
         rememberMediaProvider(mediaId, provider);
         rememberMediaProvider(item.id, item.provider_id);
       } catch (error) {
-        if (cancelled) {
+        if (cancelled || controller.signal.aborted || isAbortError(error)) {
           return;
         }
         setDetailsError(
           errorMessage(error, "Não foi possível carregar os detalhes desta mídia."),
         );
       } finally {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           setDetailsLoading(false);
         }
       }
@@ -350,6 +384,7 @@ export default function Watch({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [provider, mediaId, reloadToken]);
 
@@ -372,6 +407,7 @@ export default function Watch({
     setStreams([]);
     setStreamsLoading(false);
     setStreamsError(null);
+    setRuntimeDiagnostics([]);
     setSelectedUnitId(null);
     setInitialTime(0);
 
@@ -421,6 +457,7 @@ export default function Watch({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setUnits([]);
     setUnitsLoading(true);
     setUnitsError(null);
@@ -428,16 +465,17 @@ export default function Watch({
     setStreams([]);
     setStreamsLoading(false);
     setStreamsError(null);
+    setRuntimeDiagnostics([]);
     setInitialTime(0);
     savedProgressRef.current = [];
 
     void (async () => {
       const [unitsResult, progressResult] = await Promise.allSettled([
-        getEpisodes(activeProviderId, activeMediaId),
-        getProgressForMedia(activeMediaId),
+        getEpisodesResponse(activeProviderId, activeMediaId, controller.signal),
+        getProgressForMedia(activeMediaId, controller.signal),
       ]);
 
-      if (cancelled) {
+      if (cancelled || controller.signal.aborted) {
         return;
       }
 
@@ -446,8 +484,12 @@ export default function Watch({
       }
 
       if (unitsResult.status === "fulfilled") {
-        const loadedUnits = unitsResult.value;
+        const response = unitsResult.value;
+        const loadedUnits = response.units;
         setUnits(loadedUnits);
+        if (response.diagnostics && response.diagnostics.length > 0) {
+          setRuntimeDiagnostics(response.diagnostics);
+        }
 
         if (loadedUnits.length > 0) {
           const requestedUnitId =
@@ -464,9 +506,16 @@ export default function Watch({
           setInitialTime(resumeTimeFor(chosenUnitId, savedProgressRef.current));
         }
       } else {
+        const reason = unitsResult.reason;
+        if (isAbortError(reason)) {
+          return;
+        }
+        if (reason instanceof ApiError && reason.diagnostics.length > 0) {
+          setRuntimeDiagnostics(reason.diagnostics);
+        }
         setUnitsError(
           errorMessage(
-            unitsResult.reason,
+            reason,
             "Não foi possível carregar os episódios/fontes desta mídia.",
           ),
         );
@@ -477,6 +526,7 @@ export default function Watch({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeProviderId, activeMediaId, initialUnitId]);
 
@@ -488,29 +538,40 @@ export default function Watch({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setStreamsLoading(true);
     setStreamsError(null);
     setStreams([]);
 
-    getStreams(activeProviderId, selectedUnitId)
-      .then((loadedStreams) => {
-        if (!cancelled) {
-          setStreams(loadedStreams);
+    getStreamsResponse(activeProviderId, selectedUnitId, controller.signal)
+      .then((response) => {
+        if (!cancelled && !controller.signal.aborted) {
+          setStreams(response.streams);
+          setRuntimeDiagnostics((previous) =>
+            mergeDiagnostics(previous, response.diagnostics ?? []),
+          );
           setStreamsLoading(false);
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setStreams([]);
-          setStreamsError(
-            errorMessage(error, "Não foi possível carregar as fontes de vídeo deste episódio."),
-          );
-          setStreamsLoading(false);
+        if (cancelled || controller.signal.aborted || isAbortError(error)) {
+          return;
         }
+        setStreams([]);
+        if (error instanceof ApiError && error.diagnostics.length > 0) {
+          setRuntimeDiagnostics((previous) =>
+            mergeDiagnostics(previous, error.diagnostics),
+          );
+        }
+        setStreamsError(
+          errorMessage(error, "Não foi possível carregar as fontes de vídeo deste episódio."),
+        );
+        setStreamsLoading(false);
       });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeProviderId, selectedUnitId, streamsReloadToken]);
 
@@ -654,6 +715,24 @@ export default function Watch({
 
   /* ----------------------------- Área do player ----------------------------- */
 
+  const combinedDiagnostics = mergeDiagnostics(
+    resolution?.diagnostics ?? [],
+    runtimeDiagnostics,
+  );
+  const hasIgnoredOff = combinedDiagnostics.some(
+    (diagnostic) => diagnostic.status === "ignored_off",
+  );
+  const allMirrorsOff =
+    resolution !== null &&
+    resolution.sources.length === 0 &&
+    (hasIgnoredOff || mentionsMirrorHint(resolution.message));
+  const extensionsShortcut = (
+    <a href="#/plugins" className="btn-primary">
+      <Puzzle size={15} aria-hidden="true" />
+      Abrir Extensões
+    </a>
+  );
+
   let playerArea: ReactNode;
   if (sourcesError && !resolution) {
     playerArea = (
@@ -663,14 +742,17 @@ export default function Watch({
         title="Não foi possível carregar as extensões"
         description={sourcesError}
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setSourcesReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Tentar extensões novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {mentionsMirrorHint(sourcesError) && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setSourcesReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Tentar extensões novamente
+            </button>
+          </div>
         }
       />
     );
@@ -686,20 +768,27 @@ export default function Watch({
     playerArea = (
       <StatusPanel
         icon={Clapperboard}
-        title="Conteúdo encontrado apenas no catálogo"
+        title={
+          allMirrorsOff
+            ? "Todos os espelhos estão desativados (OFF)"
+            : "Conteúdo encontrado apenas no catálogo"
+        }
         description={
           resolution.message ??
           `"${details.title}" foi encontrado apenas no catálogo "${details.provider_id}". Instale ou habilite um plugin de reprodução (stream) compatível para assistir.`
         }
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setSourcesReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Procurar fontes novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {allMirrorsOff && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setSourcesReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Procurar fontes novamente
+            </button>
+          </div>
         }
       />
     );
@@ -721,14 +810,17 @@ export default function Watch({
             : unitsError
         }
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Tentar novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {mentionsMirrorHint(unitsError) && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
         }
       />
     );
@@ -750,14 +842,17 @@ export default function Watch({
         title="Não foi possível carregar as fontes de vídeo"
         description={streamsError}
         action={
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => setStreamsReloadToken((token) => token + 1)}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Tentar novamente
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {mentionsMirrorHint(streamsError) && extensionsShortcut}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setStreamsReloadToken((token) => token + 1)}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
         }
       />
     );
@@ -985,7 +1080,7 @@ export default function Watch({
         description={
           resolution.catalog_only
             ? `Item do catálogo "${resolution.item.provider_id}" — escolha de qual provedor reproduzir este conteúdo.`
-            : "Escolha de qual provedor reproduzir este conteúdo."
+            : "Escolha de qual provedor reproduzir este conteúdo. Fontes validadas aparecem primeiro."
         }
         sources={resolution.sources}
         selectedProviderId={activeSource?.provider_id ?? null}
@@ -995,6 +1090,13 @@ export default function Watch({
         busy={sourceBusy}
       />
     ) : null;
+
+  const diagnosticsPanel = resolution ? (
+    <SourceDiagnosticsPanel
+      diagnostics={combinedDiagnostics}
+      emptyMessage="Os espelhos das extensões compatíveis aparecerão aqui durante a busca por fontes."
+    />
+  ) : null;
 
   /* --------------------------------- Render -------------------------------- */
 
@@ -1044,6 +1146,7 @@ export default function Watch({
         <div className="order-1 min-w-0 space-y-3 lg:order-none lg:col-start-1 lg:row-start-1">
           {sourceSelector}
           {playerArea}
+          {diagnosticsPanel}
 
           {playerIsActive && (
             <div className="flex min-h-6 flex-wrap items-center justify-between gap-2 px-1 text-xs">

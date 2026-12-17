@@ -273,7 +273,7 @@ function FeedbackBanner({
         type="button"
         onClick={onDismiss}
         aria-label="Fechar aviso"
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-current opacity-60 transition hover:bg-white/[0.08] hover:opacity-100"
+        className="touch-target flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-current opacity-70 transition hover:bg-white/[0.08] hover:opacity-100"
       >
         <X size={15} aria-hidden="true" />
       </button>
@@ -301,18 +301,22 @@ function ToggleSwitch({
       title={label}
       disabled={disabled}
       onClick={onChange}
-      className={cn(
-        "relative inline-flex h-6 w-11 shrink-0 items-center rounded border border-white/80 transition focus-visible:outline-offset-2 disabled:cursor-wait disabled:opacity-60",
-        checked ? "bg-white" : "bg-black/80 backdrop-blur-sm",
-      )}
+      className="touch-target relative inline-flex h-11 w-12 shrink-0 items-center justify-center rounded-sm transition focus-visible:outline-offset-2 disabled:cursor-wait disabled:opacity-60"
     >
       <span
         className={cn(
-          "inline-block h-4 w-4 rounded-full shadow-sm transition-transform duration-200",
-          checked ? "translate-x-[1.375rem] bg-black" : "translate-x-1 bg-white",
+          "relative inline-flex h-6 w-11 items-center rounded border border-white/80 transition",
+          checked ? "bg-white" : "bg-black/80 backdrop-blur-sm",
         )}
         aria-hidden="true"
-      />
+      >
+        <span
+          className={cn(
+            "inline-block h-4 w-4 rounded-full shadow-sm transition-transform duration-200",
+            checked ? "translate-x-[1.375rem] bg-black" : "translate-x-1 bg-white",
+          )}
+        />
+      </span>
     </button>
   );
 }
@@ -456,7 +460,7 @@ function InstallPluginModal({ onClose, onInstalled }: InstallPluginModalProps) {
 
   return (
     <div
-      className="modal-safe fixed inset-0 z-[80] flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4"
+      className="modal-safe modal-viewport fixed inset-x-0 top-0 z-[80] flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4"
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !busy) {
@@ -468,7 +472,7 @@ function InstallPluginModal({ onClose, onInstalled }: InstallPluginModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="install-plugin-title"
-        className="flex max-h-[calc(100dvh-var(--safe-top)-var(--safe-bottom))] w-full max-w-2xl animate-fade-in flex-col overflow-hidden rounded-t-md border border-white/80 bg-black/80 backdrop-blur-sm shadow-card sm:max-h-[92dvh] sm:rounded-md"
+        className="flex max-h-[calc(var(--app-height,100dvh)-var(--safe-top)-var(--safe-bottom))] w-full max-w-2xl animate-fade-in flex-col overflow-hidden rounded-t-md border border-white/80 bg-black/80 backdrop-blur-sm shadow-card sm:max-h-[92dvh] sm:rounded-md"
       >
         <div className="flex items-start justify-between gap-3 border-b border-white/40 px-4 py-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
@@ -519,7 +523,7 @@ function InstallPluginModal({ onClose, onInstalled }: InstallPluginModalProps) {
                       }}
                       disabled={busy}
                       aria-label={`Instalar extensão ${item.label}`}
-                      className="flex items-start justify-between gap-3 rounded-sm border border-white/80 bg-white/[0.03] px-3 py-2.5 text-left transition hover:border-white hover:bg-white/10 disabled:cursor-wait disabled:opacity-50"
+                      className="flex min-h-11 items-start justify-between gap-3 rounded-sm border border-white/80 bg-white/[0.03] px-3 py-2.5 text-left transition hover:border-white hover:bg-white/10 disabled:cursor-wait disabled:opacity-50"
                     >
                       <span className="min-w-0">
                         <span className="block text-xs font-semibold text-white">
@@ -564,7 +568,7 @@ function InstallPluginModal({ onClose, onInstalled }: InstallPluginModalProps) {
                 onClick={() => handleModeChange("json")}
                 disabled={busy}
                 className={cn(
-                  "inline-flex h-10 items-center justify-center gap-2 rounded-sm text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50",
+                  "inline-flex min-h-11 items-center justify-center gap-2 rounded-sm px-2 py-2 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50",
                   mode === "json"
                     ? "bg-white text-black shadow-sm ring-1 ring-inset ring-white"
                     : "text-white/65 hover:text-white",
@@ -580,7 +584,7 @@ function InstallPluginModal({ onClose, onInstalled }: InstallPluginModalProps) {
                 onClick={() => handleModeChange("url")}
                 disabled={busy}
                 className={cn(
-                  "inline-flex h-10 items-center justify-center gap-2 rounded-sm text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50",
+                  "inline-flex min-h-11 items-center justify-center gap-2 rounded-sm px-2 py-2 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50",
                   mode === "url"
                     ? "bg-white text-black shadow-sm ring-1 ring-inset ring-white"
                     : "text-white/65 hover:text-white",
@@ -760,6 +764,17 @@ export default function Plugins() {
   const [newMirrorHeaders, setNewMirrorHeaders] = useState("");
   const [newMirrorMediaTypes, setNewMirrorMediaTypes] = useState<MediaType[]>([]);
   const [addMirrorBusy, setAddMirrorBusy] = useState(false);
+  const addMirrorFormRef = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    if (!addingMirrorPluginId) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      addMirrorFormRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [addingMirrorPluginId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1290,7 +1305,7 @@ export default function Plugins() {
                             ? `Configurada (${settings.tmdb_api_key_hint ?? "••••"}). Informe outra para substituir.`
                             : "Cole sua TMDB API Key v3 ou Bearer Token v4"
                         }
-                        className="h-12 min-w-0 flex-1 rounded border border-white/80 bg-black/80 px-3.5 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-white focus:ring-2 focus:ring-white/40 disabled:opacity-60"
+                        className="h-12 min-h-12 w-full min-w-0 shrink-0 rounded border border-white/80 bg-black/80 px-3.5 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-white focus:ring-2 focus:ring-white/40 disabled:opacity-60 sm:flex-1"
                       />
                       <div className="flex flex-wrap gap-2">
                         <button
@@ -1564,7 +1579,7 @@ export default function Plugins() {
                             validatingPluginIds.has(plugin.id) ||
                             (plugin.mirrors ?? []).length === 0
                           }
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded border border-white/60 px-2.5 text-[11px] font-semibold text-white/80 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded border border-white/60 px-3 text-xs font-semibold text-white/80 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
                         >
                           {validatingPluginIds.has(plugin.id) ? (
                             <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
@@ -1576,7 +1591,7 @@ export default function Plugins() {
                         <button
                           type="button"
                           onClick={() => openAddMirror(plugin.id)}
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded border border-white bg-white px-2.5 text-[11px] font-bold text-black transition hover:bg-white/90"
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded border border-white bg-white px-3 text-xs font-bold text-black transition hover:bg-white/90"
                         >
                           <Plus size={13} aria-hidden="true" />
                           Adicionar provedor
@@ -1623,7 +1638,7 @@ export default function Plugins() {
                                   void handleToggleMirror(plugin, mirror);
                                 }}
                                 className={cn(
-                                  "inline-flex min-h-8 min-w-[3.25rem] items-center justify-center rounded-sm border px-2 py-1 font-mono text-[11px] font-bold transition focus-visible:outline-offset-2 disabled:cursor-wait disabled:opacity-60",
+                                  "inline-flex min-h-11 min-w-11 items-center justify-center rounded-sm border px-2.5 py-1 font-mono text-[11px] font-bold transition focus-visible:outline-offset-2 disabled:cursor-wait disabled:opacity-60",
                                   mirror.enabled
                                     ? "border-white bg-white text-black"
                                     : "border-white/60 bg-black/40 text-white/60 hover:border-white hover:text-white",
@@ -1638,7 +1653,7 @@ export default function Plugins() {
                                     void handleValidateMirror(plugin, mirror);
                                   }}
                                   disabled={pending}
-                                  className="inline-flex min-h-8 items-center gap-1.5 rounded border border-white/60 px-2 py-1 text-[11px] font-semibold text-white/80 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-60"
+                                  className="inline-flex min-h-11 items-center gap-1.5 rounded border border-white/60 px-3 py-1 text-[11px] font-semibold text-white/80 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-60"
                                 >
                                   {pending ? (
                                     <LoaderCircle size={12} className="animate-spin" aria-hidden="true" />
@@ -1654,7 +1669,7 @@ export default function Plugins() {
                                       void handleDeleteMirror(plugin, mirror);
                                     }}
                                     disabled={pending}
-                                    className="inline-flex min-h-8 items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold text-white/60 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                                    className="inline-flex min-h-11 items-center gap-1 rounded px-3 py-1 text-[11px] font-semibold text-white/60 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
                                   >
                                     <Trash2 size={12} aria-hidden="true" />
                                     Remover
@@ -1689,6 +1704,7 @@ export default function Plugins() {
                         onSubmit={(event) => {
                           void handleAddMirror(event, plugin);
                         }}
+                        ref={addMirrorFormRef}
                         className="mt-3 space-y-2.5 rounded border border-white/60 bg-black/40 p-3"
                       >
                         <p className="text-xs font-semibold text-white/80">
@@ -1740,7 +1756,7 @@ export default function Plugins() {
                                     )
                                   }
                                   className={cn(
-                                    "min-h-8 rounded-sm border px-2.5 text-[11px] font-semibold transition",
+                                    "min-h-11 min-w-11 rounded-sm border px-3 text-[11px] font-semibold transition",
                                     selected
                                       ? "border-white bg-white text-black"
                                       : "border-white/50 bg-black/40 text-white/65 hover:border-white hover:text-white",
@@ -1769,21 +1785,21 @@ export default function Plugins() {
                             type="button"
                             onClick={() => setAddingMirrorPluginId(null)}
                             disabled={addMirrorBusy}
-                            className="btn-secondary min-h-10 px-3 text-xs"
+                            className="btn-secondary min-h-11 px-3 text-xs"
                           >
                             Cancelar
                           </button>
                           <button
                             type="submit"
                             disabled={addMirrorBusy}
-                            className="btn-primary min-h-10 px-3.5 text-xs disabled:cursor-wait disabled:opacity-60"
+                            className="btn-primary min-h-11 px-4 text-xs disabled:cursor-wait disabled:opacity-60"
                           >
                             {addMirrorBusy ? (
                               <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
                             ) : (
                               <Plus size={14} aria-hidden="true" />
                             )}
-                            Adicionar
+                            Salvar
                           </button>
                         </div>
                       </form>

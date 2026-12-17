@@ -1480,6 +1480,7 @@ impl PluginManager {
         self.write_manifest(plugin_id, &manifest_clone).await?;
         self.persist_mirror_storage(plugin_id, &updated_mirror)
             .await?;
+        super::runtime::remember_manifest(&manifest_clone);
 
         Ok(MirrorValidationReport {
             plugin_id: plugin_id.to_owned(),
@@ -1541,7 +1542,7 @@ impl PluginManager {
             candidate.enabled = true;
             candidate.validation_status = ValidationStatus::Pending;
         }
-        let provider = DynamicPluginProvider::new(isolated, self.client.clone())?;
+        let provider = DynamicPluginProvider::new_isolated(isolated, self.client.clone())?;
         let mut effective_types = if mirror.media_types.is_empty() {
             manifest.media_types.clone()
         } else {

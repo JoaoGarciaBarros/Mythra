@@ -45,10 +45,29 @@ export interface ProviderCatalog {
   providers?: ProviderInfo[];
 }
 
+/** Diagnóstico de uma consulta/ignorado de espelho de extensão. */
+export interface MirrorDiagnostic {
+  plugin_id: string;
+  plugin_name: string;
+  mirror_id: string;
+  mirror_name: string;
+  action: string;
+  enabled: boolean;
+  /** `ok` | `failed` | `empty` | `ignored_off` | `pending` | `skipped`. */
+  status: string;
+  elapsed_ms: number;
+  reason?: string | null;
+  validation_status?: ValidationStatus | null;
+  http_status?: number | null;
+}
+
 export interface SourceCandidate {
   provider_id: string;
   provider_name: string;
   capabilities: ProviderCapability[];
+  mirror_id?: string | null;
+  mirror_name?: string | null;
+  validation_status?: ValidationStatus | null;
   media: MediaItem;
 }
 
@@ -58,6 +77,7 @@ export interface SourceResolution {
   catalog_only: boolean;
   sources: SourceCandidate[];
   message?: string | null;
+  diagnostics?: MirrorDiagnostic[];
 }
 
 export interface EpisodeUnit {
@@ -155,24 +175,28 @@ export interface EpisodesResponse {
   provider: string;
   media_id: string;
   units: ContentUnit[];
+  diagnostics?: MirrorDiagnostic[];
 }
 
 export interface StreamsResponse {
   provider: string;
   episode_id: string;
   streams: StreamSource[];
+  diagnostics?: MirrorDiagnostic[];
 }
 
 export interface ChaptersResponse {
   provider: string;
   media_id: string;
   units: ContentUnit[];
+  diagnostics?: MirrorDiagnostic[];
 }
 
 export interface PagesResponse {
   provider: string;
   chapter_id: string;
   pages: PageSource[];
+  diagnostics?: MirrorDiagnostic[];
 }
 
 /* ------------------------------------------------------------------------- */

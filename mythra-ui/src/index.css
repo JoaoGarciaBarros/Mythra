@@ -20,6 +20,9 @@
   /* 4rem (linha do header) + 1px (border-b) para o conteúdo começar exatamente
      abaixo do cabeçalho fixo. */
   --header-offset: calc(var(--header-safe-top) + 4rem + 1px);
+  /* Altura útil da viewport (atualizada via visualViewport em App.tsx para
+     acompanhar o teclado virtual Android). */
+  --app-height: 100dvh;
 }
 
 html {
@@ -135,8 +138,26 @@ body {
 button,
 a,
 input,
-select {
+select,
+textarea {
   -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* Teclado virtual aberto no Android: a navegação inferior não deve cobrir o
+   campo focado/formulário; o conteúdo ganha o espaço inferior de volta. */
+html.keyboard-open .app-bottom-nav {
+  display: none;
+}
+
+html.keyboard-open .app-main {
+  padding-bottom: calc(var(--safe-bottom) + 1rem);
+}
+
+/* Overlay de modal preso à altura útil real (acompanha o teclado virtual). */
+.modal-viewport {
+  height: 100dvh;
+  height: var(--app-height, 100dvh);
 }
 
 /* Esconde a barra de rolagem em carrosséis horizontais, mantendo o scroll. */
@@ -253,12 +274,37 @@ input[type="range"].mythra-range:focus-visible::-webkit-slider-thumb {
   width: 100vw;
   height: 100vh;
   height: 100dvh;
+  max-width: none;
   box-sizing: border-box;
   padding-top: var(--safe-top);
   padding-bottom: var(--safe-bottom);
   padding-left: var(--safe-left);
   padding-right: var(--safe-right);
   background: #000;
+}
+
+.player-shell:fullscreen .player-surface {
+  aspect-ratio: auto;
+  height: auto;
+  min-height: 0;
+  flex: 1 1 0;
+}
+
+/* Celular em paisagem (ex.: 915x412): o player não pode estourar a altura da
+   viewport nem empurrar os controles para fora da tela. Limita a largura pela
+   altura útil e reduz a superfície de vídeo/embed mantendo o deck visível. */
+@media (orientation: landscape) and (max-height: 540px) {
+  .player-shell:not(:fullscreen) {
+    width: 100%;
+    max-width: min(100%, calc((var(--app-height, 100dvh) - 9.5rem) * 16 / 9));
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  .player-shell:not(:fullscreen) .player-surface {
+    aspect-ratio: auto;
+    height: max(180px, calc(var(--app-height, 100dvh) - 12rem));
+  }
 }
 
 /* -------------------------------------------------------------------------
@@ -454,6 +500,12 @@ input[type="range"].mythra-range:focus-visible::-webkit-slider-thumb {
   background-size: 56px 56px;
   -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, #000 30%, transparent 78%);
   mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, #000 30%, transparent 78%);
+}
+
+/* Alvos de toque confortáveis (mínimo 44x44px) em controles compactos. */
+.touch-target {
+  min-height: 44px;
+  min-width: 44px;
 }
 
 @media (prefers-reduced-motion: reduce) {

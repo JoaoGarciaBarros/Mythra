@@ -46,7 +46,9 @@ export type Route =
   | { name: "watch"; provider: string; mediaId: string; unitId?: string }
   | { name: "read"; provider: string; mediaId: string; unitId?: string };
 
-const HEALTH_POLL_INTERVAL_MS = 20_000;
+const HEALTH_POLL_INTERVAL_MS = 5_000;
+/** Quando offline, reconsulta /api/health rapidamente para reconectar sozinho. */
+const HEALTH_RETRY_INTERVAL_MS = 2_000;
 
 function safeDecode(value: string): string {
   try {
@@ -151,6 +153,7 @@ export default function App() {
   const [apiStatus, setApiStatus] = useState<ApiStatus>("checking");
   const [apiVersion, setApiVersion] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [reconnectEpoch, setReconnectEpoch] = useState(0);
 
   const flushRef = useRef<(() => Promise<void>) | null>(null);
 
@@ -158,65 +161,145 @@ export default function App() {
     flushRef.current = flush;
   }, []);
 
-  // Health check em `/api/health`: na montagem, a cada 20 s (quando visível),
-  // ao voltar a visibilidade e em eventos online/offline do navegador.
+  // Health check em `/api/health`: na montagem, a cada 5 s quando online e a
+  // cada 2 s quando offline (reconecta sozinho após queda/reinício rápido do
+  // backend), além de eventos online/offline/visibilidade da WebView e de
+  // falhas de conexão notificadas pelo cliente HTTP.
   useEffect(() => {
     let cancelled = false;
+    let timer: number | undefined;
+    let generation = 0;
+    let lastKnownOnline: boolean | null = null;
+
+    const schedule = (delay: number) => {
+      if (cancelled) {
+        return;
+      }
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+      timer = window.setTimeout(() => {
+        void runHealthCheck();
+      }, delay);
+    };
 
     const runHealthCheck = async () => {
+      if (cancelled) {
+        return;
+      }
+      const currentGeneration = ++generation;
       try {
         const health = await checkHealth();
-        if (cancelled) {
+        if (cancelled || currentGeneration !== generation) {
           return;
         }
         const online = health.status === "ok";
         setApiStatus(online ? "online" : "offline");
         setApiVersion(online && health.version ? health.version : null);
         setApiError(online ? null : `O backend respondeu status inesperado: ${health.status}`);
-      } catch (error) {
-        if (!cancelled) {
-          setApiStatus("offline");
-          setApiVersion(null);
-          setApiError(
-            error instanceof Error && error.message
-              ? error.message
-              : "Não foi possível conectar ao backend embutido do Mythra.",
-          );
+        if (online && lastKnownOnline === false) {
+          setReconnectEpoch((epoch) => epoch + 1);
         }
+        lastKnownOnline = online;
+        schedule(online ? HEALTH_POLL_INTERVAL_MS : HEALTH_RETRY_INTERVAL_MS);
+      } catch (error) {
+        if (cancelled || currentGeneration !== generation) {
+          return;
+        }
+        setApiStatus("offline");
+        setApiVersion(null);
+        setApiError(
+          error instanceof Error && error.message
+            ? error.message
+            : "Não foi possível conectar ao backend embutido do Mythra.",
+        );
+        lastKnownOnline = false;
+        schedule(HEALTH_RETRY_INTERVAL_MS);
       }
     };
 
     void runHealthCheck();
 
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void runHealthCheck();
-      }
-    }, HEALTH_POLL_INTERVAL_MS);
-
     const handleOnline = () => {
       void runHealthCheck();
     };
     const handleOffline = () => {
+      generation += 1;
       setApiStatus("offline");
       setApiError("Dispositivo sem conexão de rede (evento offline da WebView).");
+      lastKnownOnline = false;
+      schedule(HEALTH_RETRY_INTERVAL_MS);
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void runHealthCheck();
       }
     };
+    const handleConnectionError = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      generation += 1;
+      setApiStatus("offline");
+      setApiVersion(null);
+      setApiError(
+        detail?.message || "Não foi possível conectar ao backend embutido do Mythra.",
+      );
+      lastKnownOnline = false;
+      schedule(HEALTH_RETRY_INTERVAL_MS);
+    };
 
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
+    window.addEventListener("mythra:connection-error", handleConnectionError);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("mythra:connection-error", handleConnectionError);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
+  // Altura útil real da viewport (teclado virtual Android): expõe --app-height
+  // e reposiciona o campo focado para continuar visível acima do teclado.
+  useEffect(() => {
+    const updateViewport = () => {
+      const visualViewport = window.visualViewport;
+      const height = Math.max(
+        1,
+        Math.round(visualViewport?.height ?? window.innerHeight),
+      );
+      document.documentElement.style.setProperty("--app-height", `${height}px`);
+      const keyboardOpen = visualViewport
+        ? window.innerHeight - visualViewport.height > 120
+        : false;
+      document.documentElement.classList.toggle("keyboard-open", keyboardOpen);
+      if (keyboardOpen) {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          (["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) ||
+            active.isContentEditable)
+        ) {
+          window.setTimeout(() => {
+            active.scrollIntoView({ block: "center", inline: "nearest" });
+          }, 50);
+        }
+      }
+    };
+
+    updateViewport();
+    window.addEventListener("resize", updateViewport);
+    window.visualViewport?.addEventListener("resize", updateViewport);
+    window.visualViewport?.addEventListener("scroll", updateViewport);
+    return () => {
+      window.removeEventListener("resize", updateViewport);
+      window.visualViewport?.removeEventListener("resize", updateViewport);
+      window.visualViewport?.removeEventListener("scroll", updateViewport);
     };
   }, []);
 
@@ -253,6 +336,11 @@ export default function App() {
   const handleSearch = useCallback((query: string, mediaType?: MediaType) => {
     const trimmed = query.trim();
     if (!trimmed) {
+      // Na rota de busca, limpar o campo (ou digitar só espaços) volta ao
+      // estado vazio da busca em vez de manter resultados antigos na tela.
+      if (window.location.hash.startsWith("#/search")) {
+        window.location.hash = "#/search";
+      }
       return;
     }
     window.location.hash = buildSearchHash(trimmed, mediaType);
@@ -313,7 +401,7 @@ export default function App() {
 
         {route.name === "home" && (
           <Home
-            key="home"
+            key={`home:${reconnectEpoch}`}
             mode="home"
             query=""
             onSearch={handleSearch}
@@ -325,7 +413,7 @@ export default function App() {
 
         {route.name === "search" && (
           <Home
-            key="search"
+            key={`search:${reconnectEpoch}`}
             mode="search"
             query={route.query}
             mediaType={route.mediaType}
@@ -338,7 +426,7 @@ export default function App() {
 
         {route.name === "favorites" && (
           <Home
-            key="favorites"
+            key={`favorites:${reconnectEpoch}`}
             mode="favorites"
             query=""
             onSearch={handleSearch}
@@ -376,7 +464,7 @@ export default function App() {
 
         {route.name === "plugins" && (
           <Suspense fallback={<RouteFallback label="Carregando extensões…" />}>
-            <Plugins />
+            <Plugins key={`plugins:${reconnectEpoch}`} />
           </Suspense>
         )}
       </main>
