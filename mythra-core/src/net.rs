@@ -20,8 +20,8 @@ use crate::error::{MythraError, Result};
 use crate::BROWSER_USER_AGENT;
 
 const DOH_ENDPOINTS: [&str; 3] = [
+    "https://cloudflare-dns.com/dns-query",
     "https://1.1.1.1/dns-query",
-    "https://8.8.8.8/resolve",
     "https://dns.google/resolve",
 ];
 
@@ -35,6 +35,13 @@ impl DohFallbackResolver {
         let doh_client = Client::builder()
             .no_proxy()
             .user_agent(BROWSER_USER_AGENT)
+            // Bootstrap fixo do Cloudflare DoH: evita depender do DNS do
+            // sistema para o próprio resolvedor. O SNI/certificado continua
+            // sendo cloudflare-dns.com (válido no rustls/webpki).
+            .resolve(
+                "cloudflare-dns.com",
+                SocketAddr::from(([104, 16, 248, 249], 443)),
+            )
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(4))
             .build()
@@ -54,13 +61,14 @@ impl Resolve for DohFallbackResolver {
         Box::pin(async move {
             match tokio::net::lookup_host((host.as_str(), 0)).await {
                 Ok(addrs) => {
-                    let resolved: Vec<SocketAddr> = addrs.collect();
+                    let resolved: Vec<SocketAddr> =
+                        addrs.filter(|addr| !addr.ip().is_unspecified()).collect();
                     if !resolved.is_empty() {
                         return Ok(Box::new(resolved.into_iter()) as Addrs);
                     }
                     tracing::debug!(
                         host = %host,
-                        "DNS do sistema retornou vazio; tentando DNS-over-HTTPS"
+                        "DNS do sistema retornou vazio/0.0.0.0; tentando DNS-over-HTTPS"
                     );
                 }
                 Err(error) => {
@@ -152,6 +160,7 @@ fn parse_doh_answers(payload: &Value) -> Vec<SocketAddr> {
                 .iter()
                 .filter_map(|answer| answer.get("data").and_then(Value::as_str))
                 .filter_map(|data| data.trim().parse::<IpAddr>().ok())
+                .filter(|ip| !ip.is_unspecified())
                 .map(|ip| SocketAddr::new(ip, 0))
                 .collect()
         })
@@ -178,5 +187,12 @@ mod tests {
         assert_eq!(addrs[0], "93.184.216.34:0".parse().unwrap());
         assert!(addrs[1].is_ipv6());
         assert!(parse_doh_answers(&json!({"Status": 2})).is_empty());
+        let sinkholed = json!({
+            "Answer": [
+                {"name": "blocked.example.", "type": 1, "data": "0.0.0.0"},
+                {"name": "blocked.example.", "type": 28, "data": "::"}
+            ]
+        });
+        assert!(parse_doh_answers(&sinkholed).is_empty());
     }
 }

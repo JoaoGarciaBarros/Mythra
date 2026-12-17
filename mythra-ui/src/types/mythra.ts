@@ -24,6 +24,10 @@ export interface MediaItem {
   year?: number | null;
   /** Nota/avaliação do catálogo (ex.: TMDB, 0–10). */
   rating?: number | null;
+  /** Idioma principal normalizado (`pt-BR`, `en`, `es`, `ja`). */
+  language?: string | null;
+  /** Aviso discreto quando o item veio do cache local por falha temporária do provedor. */
+  cache_warning?: string | null;
   media_type: MediaType;
   provider_id: string;
 }
@@ -59,6 +63,10 @@ export interface MirrorDiagnostic {
   reason?: string | null;
   validation_status?: ValidationStatus | null;
   http_status?: number | null;
+  /** URL final exata requisitada, com placeholders substituídos. */
+  request_url?: string | null;
+  /** Primeiros ~300 caracteres do erro ou da resposta do espelho. */
+  response_snippet?: string | null;
 }
 
 export interface SourceCandidate {
@@ -100,6 +108,8 @@ export interface ChapterUnit {
   number: number;
   title: string;
   scanlator?: string | null;
+  /** Idioma do capítulo (quando o provedor informa). */
+  language?: string | null;
   /** Quando presente, a unidade é um download direto (ex.: EPUB) e não um capítulo paginável. */
   download_url?: string | null;
 }
@@ -123,6 +133,8 @@ export interface StreamSource {
   format: StreamFormat;
   /** Natureza efetiva da fonte: HLS/MP4 direto, iframe embed ou magnet. */
   kind?: StreamKind;
+  /** Permite renderizar o player embed sem o atributo `sandbox` do iframe. */
+  allow_unsandboxed?: boolean;
   headers?: Record<string, string>;
   subtitles?: SubtitleTrack[];
 }
@@ -212,6 +224,7 @@ export interface MirrorConfig {
   name: string;
   enabled: boolean;
   mode?: "auto" | "embed" | "stremio";
+  allow_unsandboxed?: boolean;
   validation_status: ValidationStatus;
   last_validated_at?: string | null;
   last_error?: string | null;
@@ -277,6 +290,71 @@ export interface PluginDiagnosis {
   failed_stage?: string | null;
   error?: string | null;
   steps: PluginDiagnosticStep[];
+}
+
+/** Progresso persistido de um livro no leitor integrado (SQLite `book_progress`). */
+export interface BookProgress {
+  item_id: string;
+  file_path: string;
+  format: string;
+  location: string;
+  percent: number;
+  updated_at?: string;
+}
+
+export type DownloadStatus = "queued" | "downloading" | "paused" | "completed" | "failed";
+
+export interface DownloadPage {
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export interface DownloadMetadata {
+  headers?: Record<string, string>;
+  pages?: DownloadPage[];
+  provider?: string | null;
+  item_id?: string | null;
+  unit_id?: string | null;
+  chapter_title?: string | null;
+  source_kind?: string | null;
+  filename?: string | null;
+  format?: string | null;
+}
+
+export interface DownloadRecord {
+  id: string;
+  title: string;
+  media_type: MediaType | string;
+  source_url: string;
+  file_path?: string | null;
+  total_bytes: number;
+  downloaded_bytes: number;
+  status: DownloadStatus;
+  error?: string | null;
+  created_at: string;
+  /** Motor de download persistido (`http` | `hls` | `manga` | `torrent`). */
+  engine?: "http" | "hls" | "manga" | "torrent" | string;
+  metadata?: DownloadMetadata;
+}
+
+export interface DownloadsResponse {
+  downloads: DownloadRecord[];
+}
+
+export interface CreateDownloadPayload {
+  title: string;
+  media_type: MediaType | string;
+  source_url: string;
+  headers?: Record<string, string>;
+  pages?: DownloadPage[];
+  provider?: string | null;
+  item_id?: string | null;
+  unit_id?: string | null;
+  chapter_title?: string | null;
+  source_kind?: "file" | "manga" | "hls" | "embed" | "magnet";
+  engine?: "http" | "hls" | "manga" | "torrent";
+  filename?: string | null;
+  format?: string | null;
 }
 
 export interface ApiErrorBody {

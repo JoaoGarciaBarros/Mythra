@@ -1,10 +1,10 @@
-import { Heart, Home, LoaderCircle, Puzzle, Search, Wifi, WifiOff } from "lucide-react";
+import { Download, Heart, Home, LoaderCircle, Puzzle, Search, Wifi, WifiOff } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
 import { cn } from "../lib/cn";
 import { MythraMonogram } from "./MythraLogo";
 
-export type NavTab = "home" | "search" | "favorites" | "plugins";
+export type NavTab = "home" | "search" | "favorites" | "plugins" | "downloads";
 export type ApiStatus = "checking" | "online" | "offline";
 
 interface NavbarProps {
@@ -24,6 +24,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { tab: "home", href: "#/", label: "Início", icon: Home },
   { tab: "search", href: "#/search", label: "Buscar", icon: Search },
+  { tab: "downloads", href: "#/downloads", label: "Downloads", icon: Download },
   { tab: "favorites", href: "#/favorites", label: "Favoritos", icon: Heart },
   { tab: "plugins", href: "#/plugins", label: "Extensões", icon: Puzzle },
 ];

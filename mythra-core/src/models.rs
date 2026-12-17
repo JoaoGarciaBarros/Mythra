@@ -88,6 +88,67 @@ impl FromStr for MediaType {
     }
 }
 
+/// Normaliza um código/nome de idioma para a forma canônica usada pela UI
+/// (`pt-BR`, `en`, `es`, `ja`). Retorna `None` para valores vazios/desconhecidos.
+pub fn normalize_language_code(raw: &str) -> Option<String> {
+    let value = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if value.is_empty() {
+        return None;
+    }
+    let short = value
+        .split(['-', ' ', ','])
+        .next()
+        .unwrap_or(value.as_str());
+    match short {
+        "pt" | "por" | "portuguese" | "portugues" | "português" => Some("pt-BR".to_owned()),
+        "en" | "eng" | "english" | "ingles" | "inglês" => Some("en".to_owned()),
+        "es" | "spa" | "spanish" | "espanhol" | "español" => Some("es".to_owned()),
+        "ja" | "jp" | "jpn" | "japanese" | "japones" | "japonês" => Some("ja".to_owned()),
+        _ => None,
+    }
+}
+
+/// Código curto (`pt`, `en`, `es`, `ja`) usado em templates de provedores.
+pub fn language_short_code(raw: &str) -> String {
+    normalize_language_code(raw)
+        .map(|code| code.split('-').next().unwrap_or("").to_owned())
+        .unwrap_or_default()
+}
+
+/// Código bibliográfico ISO 639-2/B (`por`, `eng`, `spa`, `jpn`), aceito por
+/// catálogos como Open Library.
+pub fn language_iso639_2(raw: &str) -> String {
+    match normalize_language_code(raw).as_deref() {
+        Some("pt-BR") => "por".to_owned(),
+        Some("en") => "eng".to_owned(),
+        Some("es") => "spa".to_owned(),
+        Some("ja") => "jpn".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Nome do idioma em inglês (usado em filtros como o do Internet Archive).
+pub fn language_english_name(raw: &str) -> String {
+    match normalize_language_code(raw).as_deref() {
+        Some("pt-BR") => "Portuguese".to_owned(),
+        Some("en") => "English".to_owned(),
+        Some("es") => "Spanish".to_owned(),
+        Some("ja") => "Japanese".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// `true` quando o idioma real do item/capítulo corresponde ao idioma pedido.
+pub fn language_matches(preferred: Option<&str>, actual: Option<&str>) -> bool {
+    let Some(preferred) = preferred.and_then(normalize_language_code) else {
+        return true;
+    };
+    let Some(actual) = actual.and_then(normalize_language_code) else {
+        return false;
+    };
+    preferred == actual
+}
+
 /// Item de mídia normalizado, independente de ser filme, série, mangá ou livro.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaItem {
@@ -124,6 +185,13 @@ pub struct MediaItem {
     /// Nota/avaliação do catálogo (ex.: `vote_average` do TMDB, 0–10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating: Option<f64>,
+    /// Idioma principal da obra (código normalizado: `pt-BR`, `en`, `es`, `ja`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Aviso discreto quando o item veio do cache local por indisponibilidade
+    /// temporária do provedor (ex.: espelho fora do ar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warning: Option<String>,
     pub media_type: MediaType,
     /// ID do provedor que produziu este item (ex.: `tmdb`, `cinemeta`, `anilist`).
     pub provider_id: String,
@@ -283,6 +351,9 @@ pub enum ContentUnit {
         title: String,
         #[serde(default)]
         scanlator: Option<String>,
+        /// Idioma do capítulo/scanlation (código normalizado, quando extraído).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
         /// Quando presente, a unidade é um formato para download direto (ex.:
         /// EPUB do Project Gutenberg) e não um capítulo paginável.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,6 +472,12 @@ pub struct MirrorDiagnostic {
     pub validation_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
+    /// URL final exata requisitada (placeholders já substituídos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_url: Option<String>,
+    /// Primeiros ~300 caracteres do erro ou do corpo da resposta do espelho.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_snippet: Option<String>,
 }
 
 /// Natureza da fonte de vídeo.
@@ -453,6 +530,10 @@ pub struct StreamSource {
     pub format: StreamFormat,
     /// Tipo efetivo da fonte (`hls`, `mp4`, `embed`, `magnet`).
     pub kind: StreamKind,
+    /// Permite renderizar players `embed` sem o atributo `sandbox` do iframe
+    /// (compatibilidade com players que bloqueiam frames sandboxed).
+    #[serde(default)]
+    pub allow_unsandboxed: bool,
     /// Headers exigidos pelo upstream (ex.: `Referer`, `User-Agent`, `Origin`).
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -475,6 +556,8 @@ impl<'de> Deserialize<'de> for StreamSource {
             #[serde(default)]
             kind: Option<StreamKind>,
             #[serde(default)]
+            allow_unsandboxed: bool,
+            #[serde(default)]
             headers: HashMap<String, String>,
             #[serde(default)]
             subtitles: Vec<SubtitleTrack>,
@@ -493,6 +576,7 @@ impl<'de> Deserialize<'de> for StreamSource {
             quality: raw.quality,
             format: raw.format,
             kind,
+            allow_unsandboxed: raw.allow_unsandboxed,
             headers: raw.headers,
             subtitles: raw.subtitles,
         })
@@ -502,9 +586,9 @@ impl<'de> Deserialize<'de> for StreamSource {
 /// Página de um capítulo de leitura.
 ///
 /// Provedores baseados em imagem preenchem `image_url` (http/https/data URI) e
-/// `headers`. Provedores textuais, como o Gutendex, devolvem o HTML já
-/// sanitizado em `content`, mantendo `image_url` como string vazia para
-/// retrocompatibilidade do contrato JSON.
+/// `headers`. Provedores textuais devolvem o HTML já sanitizado em `content`,
+/// mantendo `image_url` como string vazia para retrocompatibilidade do contrato
+/// JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageSource {
     /// Índice baseado em um, na ordem de leitura.
@@ -652,6 +736,7 @@ mod tests {
             number: 1.5,
             title: "Capítulo 1".into(),
             scanlator: None,
+            language: None,
             download_url: None,
         };
         let json = serde_json::to_value(&chapter).unwrap();
@@ -719,6 +804,27 @@ mod tests {
         )
         .unwrap();
         assert!(DateTime::parse_from_rfc3339(&progress.updated_at).is_ok());
+    }
+
+    #[test]
+    fn language_helpers_normalize_and_match_codes() {
+        assert_eq!(normalize_language_code("PT-br").as_deref(), Some("pt-BR"));
+        assert_eq!(
+            normalize_language_code("portuguese").as_deref(),
+            Some("pt-BR")
+        );
+        assert_eq!(normalize_language_code("eng").as_deref(), Some("en"));
+        assert_eq!(normalize_language_code("español").as_deref(), Some("es"));
+        assert_eq!(normalize_language_code("JP").as_deref(), Some("ja"));
+        assert_eq!(normalize_language_code("  ").as_deref(), None);
+        assert_eq!(language_short_code("pt-BR"), "pt");
+        assert_eq!(language_iso639_2("pt-BR"), "por");
+        assert_eq!(language_english_name("en"), "English");
+        assert!(language_matches(Some("pt-BR"), Some("por")));
+        assert!(language_matches(Some("pt-BR"), Some("Portuguese")));
+        assert!(!language_matches(Some("pt-BR"), Some("eng")));
+        assert!(language_matches(None, Some("eng")));
+        assert!(!language_matches(Some("en"), None));
     }
 
     #[test]

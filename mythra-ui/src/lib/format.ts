@@ -168,6 +168,69 @@ const CANONICAL_EXTERNAL_KEYS = new Set([
   "anilist_id",
 ]);
 
+/** Opções do filtro de idioma compartilhado entre busca e leitor. */
+export const LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "", label: "Todos os idiomas" },
+  { value: "pt-BR", label: "PT-BR" },
+  { value: "en", label: "EN" },
+  { value: "es", label: "ES" },
+  { value: "ja", label: "JP" },
+];
+
+/** Normaliza código/nome de idioma para `pt-BR`, `en`, `es` ou `ja`. */
+export function normalizeLanguage(value: string | null | undefined): string {
+  const raw = (value ?? "").trim().toLowerCase().replace(/_/g, "-");
+  if (!raw) {
+    return "";
+  }
+  const short = raw.split(/[-\s]/)[0] ?? raw;
+  switch (short) {
+    case "pt":
+    case "por":
+    case "portuguese":
+    case "portugues":
+    case "português":
+      return "pt-BR";
+    case "en":
+    case "eng":
+    case "english":
+    case "ingles":
+    case "inglês":
+      return "en";
+    case "es":
+    case "spa":
+    case "spanish":
+    case "espanhol":
+    case "español":
+      return "es";
+    case "ja":
+    case "jp":
+    case "jpn":
+    case "japanese":
+    case "japones":
+    case "japonês":
+      return "ja";
+    default:
+      return "";
+  }
+}
+
+export function languageLabel(value: string | null | undefined): string {
+  const normalized = normalizeLanguage(value);
+  return LANGUAGE_OPTIONS.find((option) => option.value === normalized)?.label ?? "Todos";
+}
+
+export function languageMatches(
+  preferred: string | null | undefined,
+  actual: string | null | undefined,
+): boolean {
+  const target = normalizeLanguage(preferred);
+  if (!target) {
+    return true;
+  }
+  return normalizeLanguage(actual) === target;
+}
+
 /** `true` para chaves já representadas pelos badges canônicos. */
 export function isCanonicalExternalKey(key: string): boolean {
   return CANONICAL_EXTERNAL_KEYS.has(key.toLowerCase());

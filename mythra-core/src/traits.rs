@@ -9,6 +9,47 @@ use async_trait::async_trait;
 use crate::error::{MythraError, Result};
 use crate::models::{ContentUnit, MediaItem, MediaType, PageSource, StreamSource};
 
+/// Opções opcionais de uma chamada de provedor: espelho preferido e idioma.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestOptions {
+    /// Espelho/sub-provedor escolhido manualmente (ex.: `vidlink`, `mangapill`).
+    pub mirror: Option<String>,
+    /// Idioma preferido (`pt-BR`, `en`, `es`, `ja`).
+    pub language: Option<String>,
+    /// Força uma nova busca por título em outro espelho para capítulos de
+    /// livros (usado pelo botão "Buscar por título em outro espelho").
+    pub by_title: bool,
+}
+
+impl RequestOptions {
+    pub fn new(mirror: Option<&str>, language: Option<&str>) -> Self {
+        Self {
+            mirror: mirror
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            language: language
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            by_title: false,
+        }
+    }
+
+    pub fn with_by_title(mut self, by_title: bool) -> Self {
+        self.by_title = by_title;
+        self
+    }
+
+    pub fn mirror_id(&self) -> Option<&str> {
+        self.mirror.as_deref()
+    }
+
+    pub fn language_code(&self) -> Option<&str> {
+        self.language.as_deref()
+    }
+}
+
 /// Contexto de uma unidade resolvida diretamente por IDs canônicos de catálogo
 /// (`tmdb_id`, `imdb_id`, `anilist_id`) sem busca textual na extensão.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -22,8 +63,8 @@ pub struct DirectUnitContext {
 
 /// Fonte de metadados (catálogo, sinopse, pôster, banner).
 ///
-/// Implementações típicas: Cinemeta (filmes/séries), TMDB, AniList, Open
-/// Library e Gutendex.
+/// Implementações típicas: Cinemeta (filmes/séries), TMDB, AniList e
+/// provedores externos de metadados.
 #[async_trait]
 pub trait MetadataProvider: Send + Sync {
     /// Identificador curto e estável usado em URLs (ex.: `cinemeta`).
@@ -45,6 +86,17 @@ pub trait MetadataProvider: Send + Sync {
     /// séries). Provedores que não suportam o tipo devem retornar
     /// [`MythraError::UnsupportedMediaType`].
     async fn search(&self, query: &str, media_type: Option<MediaType>) -> Result<Vec<MediaItem>>;
+
+    /// Busca com opções explícitas (espelho/idioma). Implementações dinâmicas
+    /// sobrescrevem; provedores nativos simplesmente ignoram as opções extras.
+    async fn search_with_options(
+        &self,
+        query: &str,
+        media_type: Option<MediaType>,
+        _options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.search(query, media_type).await
+    }
 
     /// Obtém os detalhes completos de um item pelo ID opaco do provedor.
     async fn get_details(&self, id: &str) -> Result<MediaItem>;
@@ -85,11 +137,29 @@ pub trait VideoProvider: Send + Sync {
     /// Busca títulos disponíveis diretamente neste provedor de vídeo.
     async fn search(&self, query: &str) -> Result<Vec<MediaItem>>;
 
+    /// Busca com opções explícitas (espelho/idioma).
+    async fn search_with_options(
+        &self,
+        query: &str,
+        _options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.search(query).await
+    }
+
     /// Lista os episódios (ou o filme, como unidade única) de uma mídia.
     async fn get_episodes(&self, media_id: &str) -> Result<Vec<ContentUnit>>;
 
     /// Lista as fontes reproduzíveis de um episódio.
     async fn get_streams(&self, episode_id: &str) -> Result<Vec<StreamSource>>;
+
+    /// Lista as fontes usando um espelho preferido opcional.
+    async fn get_streams_with_options(
+        &self,
+        episode_id: &str,
+        _options: &RequestOptions,
+    ) -> Result<Vec<StreamSource>> {
+        self.get_streams(episode_id).await
+    }
 
     /// Detalhes opcionais de um item que existe apenas neste provedor de vídeo.
     ///
@@ -123,6 +193,16 @@ pub trait VideoProvider: Send + Sync {
     ) -> Result<Option<Vec<StreamSource>>> {
         Ok(None)
     }
+
+    /// Resolve streams diretos usando um espelho preferido opcional.
+    async fn get_direct_streams_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        unit: &DirectUnitContext,
+        _options: &RequestOptions,
+    ) -> Result<Option<Vec<StreamSource>>> {
+        self.get_direct_streams(catalog_item, unit).await
+    }
 }
 
 /// Fonte de leitura (mangás, manhwas, livros EPUB/PDF).
@@ -142,11 +222,38 @@ pub trait ReadingProvider: Send + Sync {
     /// Busca títulos disponíveis neste provedor de leitura.
     async fn search(&self, query: &str) -> Result<Vec<MediaItem>>;
 
+    /// Busca com opções explícitas (espelho/idioma).
+    async fn search_with_options(
+        &self,
+        query: &str,
+        _options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.search(query).await
+    }
+
     /// Lista capítulos/partes de uma mídia de leitura.
     async fn get_chapters(&self, media_id: &str) -> Result<Vec<ContentUnit>>;
 
+    /// Lista capítulos usando um espelho/idioma preferidos.
+    async fn get_chapters_with_options(
+        &self,
+        media_id: &str,
+        _options: &RequestOptions,
+    ) -> Result<Vec<ContentUnit>> {
+        self.get_chapters(media_id).await
+    }
+
     /// Lista as páginas/imagens de um capítulo na ordem de leitura.
     async fn get_pages(&self, chapter_id: &str) -> Result<Vec<PageSource>>;
+
+    /// Lista páginas usando um espelho/idioma preferidos.
+    async fn get_pages_with_options(
+        &self,
+        chapter_id: &str,
+        _options: &RequestOptions,
+    ) -> Result<Vec<PageSource>> {
+        self.get_pages(chapter_id).await
+    }
 
     /// Detalhes opcionais de um item que existe apenas neste provedor.
     async fn get_details(&self, media_id: &str) -> Result<MediaItem> {
@@ -180,5 +287,24 @@ pub trait ReadingProvider: Send + Sync {
         _unit: &DirectUnitContext,
     ) -> Result<Option<Vec<PageSource>>> {
         Ok(None)
+    }
+
+    /// Resolve capítulos diretos usando um espelho/idioma preferidos.
+    async fn get_direct_chapters_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        _options: &RequestOptions,
+    ) -> Result<Option<Vec<ContentUnit>>> {
+        self.get_direct_chapters(catalog_item).await
+    }
+
+    /// Resolve páginas diretas usando um espelho/idioma preferidos.
+    async fn get_direct_pages_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        unit: &DirectUnitContext,
+        _options: &RequestOptions,
+    ) -> Result<Option<Vec<PageSource>>> {
+        self.get_direct_pages(catalog_item, unit).await
     }
 }

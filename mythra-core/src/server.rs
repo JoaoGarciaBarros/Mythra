@@ -36,6 +36,7 @@
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
+use crate::downloads::{BookProgress, CreateDownloadRequest, DownloadManager, DownloadRecord};
 use crate::models::{now_rfc3339, ContentUnit, MirrorDiagnostic, PageSource, WatchProgress};
 use crate::plugins::runtime::last_diagnostics;
 use crate::plugins::{
@@ -43,19 +44,20 @@ use crate::plugins::{
     UpdateMirrorInput,
 };
 use crate::providers::{
-    tmdb::credential_from_env, AniListProvider, CinemetaProvider, GutendexProvider, TmdbProvider,
+    tmdb::credential_from_env, AniListProvider, CinemetaProvider, TmdbProvider,
 };
 use crate::proxy::hls_proxy::{self, ProxyState};
 use crate::storage::{SqliteStorage, StorageRepository};
 use crate::{
     build_api_client, build_proxy_client, MediaItem, MediaType, MythraError, ProviderCatalog,
-    ProviderRegistry, Result, SourceResolution, StreamSource,
+    ProviderRegistry, RequestOptions, Result, SourceResolution, StreamSource,
 };
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, CONTENT_LENGTH,
+    CONTENT_TYPE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -64,6 +66,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 
 const DEFAULT_PROGRESS_LIMIT: usize = 50;
@@ -122,6 +125,7 @@ struct AppState {
     registry: Arc<RwLock<ProviderRegistry>>,
     storage: Arc<dyn StorageRepository>,
     plugins: Arc<PluginManager>,
+    downloads: Arc<DownloadManager>,
 }
 
 impl AppState {
@@ -143,13 +147,6 @@ impl AppState {
                 tmdb_credential.as_deref(),
             )?;
 
-            // Gutendex atua como fonte de metadados e como provedor de leitura
-            // (mesmo id "gutendex"); o registro deduplica resultados por (provider, id).
-            let gutendex = Arc::new(GutendexProvider::new(api_client.clone())?);
-            guard.register_metadata(gutendex.clone());
-            guard.register_reading(gutendex);
-
-            // AniList contribui com metadados de animes, mangás e novels.
             guard.register_metadata(Arc::new(AniListProvider::new(api_client.clone())?));
         }
 
@@ -165,10 +162,22 @@ impl AppState {
             .await?,
         );
 
+        let downloads_dir = database_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| FsPath::new("."))
+            .join("downloads");
+        let downloads = Arc::new(DownloadManager::new(
+            Arc::clone(&storage),
+            build_proxy_client()?,
+            downloads_dir,
+        ));
+
         Ok(Self {
             registry,
             storage,
             plugins,
+            downloads,
         })
     }
 }
@@ -225,6 +234,10 @@ fn router(state: AppState, proxy_client: reqwest::Client) -> Router {
             patch(update_plugin_mirror).delete(delete_plugin_mirror),
         )
         .route(
+            "/api/plugins/{plugin_id}/mirrors/restore",
+            post(restore_plugin_mirrors),
+        )
+        .route(
             "/api/plugins/{plugin_id}/mirrors/{mirror_id}/validate",
             post(validate_plugin_mirror),
         )
@@ -234,6 +247,11 @@ fn router(state: AppState, proxy_client: reqwest::Client) -> Router {
         )
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/settings/tmdb/test", post(test_tmdb_settings))
+        .route("/api/downloads", get(list_downloads).post(create_download))
+        .route("/api/downloads/{id}", delete(delete_download))
+        .route("/api/downloads/{id}/file", get(download_file))
+        .route("/api/books/progress", post(save_book_progress))
+        .route("/api/books/progress/{*item_id}", get(get_book_progress))
         .fallback(fallback_not_found)
         .with_state(state)
         .merge(hls_proxy::router(ProxyState::new(proxy_client)))
@@ -301,14 +319,14 @@ async fn api_index() -> Json<ApiIndex> {
         endpoints: vec![
             "GET /api/health",
             "GET /api/providers",
-            "GET /api/search?q={query}&type={movie|series|anime|manga|manhwa|book}&provider={id1,id2}",
+            "GET /api/search?q={query}&type={movie|series|anime|manga|manhwa|book}&provider={id1,id2}&lang={pt-BR|en|es|ja}",
             "GET /api/details/{provider}/{id}",
-            "GET /api/sources/{provider}/{id}?preferred={provider}",
-            "GET /api/resolve/{provider}/{id}?preferred={provider}",
+            "GET /api/sources/{provider}/{id}?preferred={provider}&mirror={mirror}&lang={idioma}",
+            "GET /api/resolve/{provider}/{id}?preferred={provider}&mirror={mirror}&lang={idioma}",
             "GET /api/episodes/{provider}/{media_id}",
-            "GET /api/streams/{provider}/{episode_id}",
-            "GET /api/chapters/{provider}/{media_id}",
-            "GET /api/pages/{provider}/{chapter_id}",
+            "GET /api/streams/{provider}/{episode_id}?mirror={mirror}&lang={idioma}",
+            "GET /api/chapters/{provider}/{media_id}?mirror={mirror}&lang={idioma}",
+            "GET /api/pages/{provider}/{chapter_id}?mirror={mirror}&lang={idioma}",
             "GET /api/progress?media_id={opcional}&limit={opcional}",
             "POST /api/progress",
             "DELETE /api/progress/{media_id}/{unit_id}",
@@ -324,11 +342,18 @@ async fn api_index() -> Json<ApiIndex> {
             "POST /api/plugins/{plugin_id}/mirrors",
             "PATCH /api/plugins/{plugin_id}/mirrors/{mirror_id}",
             "DELETE /api/plugins/{plugin_id}/mirrors/{mirror_id}",
+            "POST /api/plugins/{plugin_id}/mirrors/restore",
             "POST /api/plugins/{plugin_id}/mirrors/{mirror_id}/validate",
             "POST /api/plugins/{plugin_id}/validate-all",
             "GET /api/settings",
             "PUT /api/settings",
             "POST /api/settings/tmdb/test",
+            "GET /api/downloads",
+            "POST /api/downloads",
+            "DELETE /api/downloads/{id}?remove_file={true|false}",
+            "GET /api/downloads/{id}/file",
+            "GET /api/books/progress/{item_id}",
+            "POST /api/books/progress",
             "GET /proxy?url={encoded_url}&headers={encoded_json}",
         ],
     })
@@ -483,6 +508,16 @@ async fn delete_plugin_mirror(
     Path((plugin_id, mirror_id)): Path<(String, String)>,
 ) -> Result<Json<InstalledPluginInfo>> {
     let info = state.plugins.remove_mirror(&plugin_id, &mirror_id).await?;
+    Ok(Json(info))
+}
+
+/// `POST /api/plugins/{plugin_id}/mirrors/restore` - limpa `deleted_mirrors` e
+/// restaura os espelhos oficiais padrão do plugin.
+async fn restore_plugin_mirrors(
+    State(state): State<AppState>,
+    Path(plugin_id): Path<String>,
+) -> Result<Json<InstalledPluginInfo>> {
+    let info = state.plugins.restore_default_mirrors(&plugin_id).await?;
     Ok(Json(info))
 }
 
@@ -726,8 +761,11 @@ struct SearchParams {
     media_type: Option<String>,
     /// Filtro opcional de provedores (`provider=id` ou `provider=id1,id2`).
     provider: Option<String>,
-    /// Alias opcional para múltiplos provedores separados por vírgula.
+    /// Aliases opcionais para múltiplos provedores separados por vírgula.
     providers: Option<String>,
+    /// Idioma preferido (`pt-BR`, `en`, `es`, `ja`).
+    #[serde(default, alias = "language")]
+    lang: Option<String>,
     limit: Option<usize>,
 }
 
@@ -779,9 +817,10 @@ async fn search(
 
     let provider_filter =
         parse_provider_filter(params.provider.as_deref(), params.providers.as_deref());
+    let options = RequestOptions::new(None, params.lang.as_deref());
     let registry = state.registry.read().await.clone();
     let mut items = registry
-        .search_filtered(query, media_type, provider_filter.as_deref())
+        .search_filtered_with_options(query, media_type, provider_filter.as_deref(), &options)
         .await?;
     if let Some(limit) = params.limit {
         items.truncate(limit);
@@ -832,13 +871,19 @@ async fn details(
             // Fallback local-first: devolve o item do cache SQLite (populado
             // pela busca/detalhes anteriores) se o upstream estiver fora/lento.
             match state.storage.get_cached_media_item(&provider, &id).await {
-                Ok(Some(cached)) => {
+                Ok(Some(mut cached)) => {
                     tracing::warn!(
                         provider = %provider,
                         id = %id,
                         %error,
                         "detalhes indisponíveis no upstream; usando cache local"
                     );
+                    if cached.cache_warning.is_none() {
+                        cached.cache_warning = Some(
+                            "Provedor indisponível no momento; exibindo a cópia salva no cache local."
+                                .to_owned(),
+                        );
+                    }
                     return Ok(Json(cached));
                 }
                 _ => return Err(error),
@@ -852,11 +897,30 @@ async fn details(
     Ok(Json(item))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 struct SourceQuery {
     /// Provedor de stream/reader preferido; quando presente, é priorizado na
     /// ordenação das fontes encontradas.
     preferred: Option<String>,
+    /// Espelho/sub-provedor escolhido manualmente (`?mirror=` ou `?preferred_mirror=`).
+    #[serde(default, alias = "preferred_mirror")]
+    mirror: Option<String>,
+    /// Idioma preferido (`?lang=` ou `?language=`).
+    #[serde(default, alias = "language")]
+    lang: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ActionQuery {
+    /// Espelho/sub-provedor escolhido manualmente (`?mirror=` ou `?preferred_mirror=`).
+    #[serde(default, alias = "preferred_mirror")]
+    mirror: Option<String>,
+    /// Idioma preferido (`?lang=` ou `?language=`).
+    #[serde(default, alias = "language")]
+    lang: Option<String>,
+    /// Força nova busca por título em outro espelho (livros).
+    #[serde(default, alias = "title_fallback")]
+    by_title: bool,
 }
 
 /// Ponte Catálogo → Stream/Reader: devolve o item de catálogo e as fontes
@@ -873,6 +937,7 @@ async fn sources(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref());
     // Para extensões externas, usa primeiro o item em cache (evita refazer
     // details em espelhos lentos). Para catálogos nativos, mantém a busca
     // fresca com fallback para o cache em caso de erro.
@@ -885,13 +950,18 @@ async fn sources(
     let resolution = if registry.is_external_provider(&provider) {
         if let Some(cached) = cached_item {
             registry
-                .resolve_sources_for_item(&provider, cached, preferred)
+                .resolve_sources_for_item_with_options(&provider, cached, preferred, &options)
                 .await?
         } else {
-            registry.resolve_sources(&provider, &id, preferred).await?
+            registry
+                .resolve_sources_with_options(&provider, &id, preferred, &options)
+                .await?
         }
     } else {
-        match registry.resolve_sources(&provider, &id, preferred).await {
+        match registry
+            .resolve_sources_with_options(&provider, &id, preferred, &options)
+            .await
+        {
             Ok(resolution) => resolution,
             Err(error) => match state.storage.get_cached_media_item(&provider, &id).await {
                 Ok(Some(cached)) => {
@@ -902,7 +972,9 @@ async fn sources(
                         "detalhes indisponíveis ao resolver fontes; usando item do cache local"
                     );
                     registry
-                        .resolve_sources_for_item(&provider, cached, preferred)
+                        .resolve_sources_for_item_with_options(
+                            &provider, cached, preferred, &options,
+                        )
                         .await?
                 }
                 _ => return Err(error),
@@ -966,9 +1038,14 @@ struct StreamsResponse {
 async fn streams(
     State(state): State<AppState>,
     Path((provider, episode_id)): Path<(String, String)>,
+    Query(params): Query<ActionQuery>,
 ) -> Response {
     let registry = state.registry.read().await.clone();
-    match registry.get_streams(&provider, &episode_id).await {
+    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref());
+    match registry
+        .get_streams_with_options(&provider, &episode_id, &options)
+        .await
+    {
         Ok(streams) => {
             let diagnostics = last_diagnostics(&provider, "streams");
             Json(StreamsResponse {
@@ -997,9 +1074,15 @@ struct ChaptersResponse {
 async fn chapters(
     State(state): State<AppState>,
     Path((provider, media_id)): Path<(String, String)>,
+    Query(params): Query<ActionQuery>,
 ) -> Response {
     let registry = state.registry.read().await.clone();
-    match registry.get_chapters(&provider, &media_id).await {
+    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref())
+        .with_by_title(params.by_title);
+    match registry
+        .get_chapters_with_options(&provider, &media_id, &options)
+        .await
+    {
         Ok(units) => {
             let diagnostics = last_diagnostics(&provider, "chapters");
             Json(ChaptersResponse {
@@ -1028,9 +1111,14 @@ struct PagesResponse {
 async fn pages(
     State(state): State<AppState>,
     Path((provider, chapter_id)): Path<(String, String)>,
+    Query(params): Query<ActionQuery>,
 ) -> Response {
     let registry = state.registry.read().await.clone();
-    match registry.get_pages(&provider, &chapter_id).await {
+    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref());
+    match registry
+        .get_pages_with_options(&provider, &chapter_id, &options)
+        .await
+    {
         Ok(pages) => {
             let diagnostics = last_diagnostics(&provider, "pages");
             Json(PagesResponse {
@@ -1151,6 +1239,139 @@ async fn delete_favorite(
             "favorito '{media_id}' não encontrado"
         )))
     }
+}
+
+#[derive(Debug, Serialize)]
+struct DownloadsResponse {
+    downloads: Vec<DownloadRecord>,
+}
+
+async fn list_downloads(State(state): State<AppState>) -> Result<Json<DownloadsResponse>> {
+    let downloads = state.storage.list_downloads().await?;
+    Ok(Json(DownloadsResponse { downloads }))
+}
+
+async fn create_download(
+    State(state): State<AppState>,
+    Json(body): Json<CreateDownloadRequest>,
+) -> Result<(StatusCode, Json<DownloadRecord>)> {
+    let record = state.downloads.enqueue(body).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeleteDownloadQuery {
+    #[serde(default)]
+    remove_file: bool,
+}
+
+async fn delete_download(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteDownloadQuery>,
+) -> Result<StatusCode> {
+    let removed = state.downloads.cancel(&id).await?;
+    if let Some(record) = removed {
+        if query.remove_file {
+            state.downloads.remove_files(&record).await;
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn content_type_for_download(path: &FsPath) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "pdf" => "application/pdf",
+        "epub" => "application/epub+zip",
+        "cbz" | "zip" => "application/vnd.comicbook+zip",
+        "mobi" => "application/x-mobipocket-ebook",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn download_file(State(state): State<AppState>, Path(id): Path<String>) -> Result<Response> {
+    let record = state
+        .storage
+        .get_download(&id)
+        .await?
+        .ok_or_else(|| MythraError::NotFound(format!("download '{id}' não existe")))?;
+    let file_path = record
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            MythraError::NotFound(format!("download '{id}' ainda não possui arquivo local"))
+        })?;
+    let path = std::path::PathBuf::from(file_path);
+    let metadata = tokio::fs::metadata(&path).await.map_err(|_| {
+        MythraError::NotFound(format!("arquivo do download '{id}' não foi encontrado"))
+    })?;
+    if !metadata.is_file() {
+        return Err(MythraError::NotFound(format!(
+            "o download '{id}' não aponta para um arquivo único"
+        )));
+    }
+    let file = tokio::fs::File::open(&path).await.map_err(|error| {
+        MythraError::Storage(format!(
+            "não foi possível abrir '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let stream = futures_util::stream::unfold(
+        (file, vec![0u8; 64 * 1024]),
+        |(mut file, mut buffer)| async move {
+            match file.read(&mut buffer).await {
+                Ok(0) => None,
+                Ok(read) => {
+                    let bytes = Bytes::copy_from_slice(&buffer[..read]);
+                    Some((Ok::<Bytes, std::io::Error>(bytes), (file, buffer)))
+                }
+                Err(error) => Some((Err(error), (file, buffer))),
+            }
+        },
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for_download(&path)),
+    );
+    if let Ok(value) = HeaderValue::from_str(&metadata.len().to_string()) {
+        headers.insert(CONTENT_LENGTH, value);
+    }
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn get_book_progress(
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<Option<BookProgress>>> {
+    let progress = state.storage.get_book_progress(&item_id).await?;
+    Ok(Json(progress))
+}
+
+async fn save_book_progress(
+    State(state): State<AppState>,
+    Json(progress): Json<BookProgress>,
+) -> Result<Json<BookProgress>> {
+    let saved = state.storage.save_book_progress(&progress).await?;
+    Ok(Json(saved))
 }
 
 async fn fallback_not_found() -> MythraError {
@@ -1466,5 +1687,133 @@ mod tests {
         assert_cors_headers(response.headers());
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn downloads_stream_local_file_and_book_progress_endpoints_roundtrip() {
+        use axum::routing::get as axum_get;
+
+        async fn mock_pdf() -> impl IntoResponse {
+            (
+                [(CONTENT_TYPE, "application/pdf")],
+                b"%PDF-1.4 conteudo de teste".as_slice(),
+            )
+        }
+        let mock_router = Router::new().route("/book.pdf", axum_get(mock_pdf));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_address = mock_listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("mythra.db");
+        let plugins_path = directory.path().join("plugins");
+        let app = build_router(&database_path, &plugins_path).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{address}");
+
+        let created: serde_json::Value = client
+            .post(format!("{base}/api/downloads"))
+            .json(&serde_json::json!({
+                "title": "Livro Teste",
+                "media_type": "book",
+                "source_url": format!("http://{mock_address}/book.pdf"),
+                "item_id": "book:1",
+                "format": "pdf",
+                "source_kind": "file"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["status"], "queued");
+
+        let mut completed = false;
+        let mut last: serde_json::Value = serde_json::Value::Null;
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let list: serde_json::Value = client
+                .get(format!("{base}/api/downloads"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            last = list["downloads"][0].clone();
+            if last["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            if last["status"] == "failed" {
+                break;
+            }
+        }
+        assert!(completed, "download deveria concluir: {last}");
+        let expected_bytes = b"%PDF-1.4 conteudo de teste".len() as i64;
+        assert_eq!(last["downloaded_bytes"], expected_bytes);
+        let file = client
+            .get(format!("{base}/api/downloads/{id}/file"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(file.status(), reqwest::StatusCode::OK);
+        assert_eq!(file.headers().get(CONTENT_TYPE).unwrap(), "application/pdf");
+        assert_eq!(
+            file.bytes().await.unwrap().as_ref(),
+            b"%PDF-1.4 conteudo de teste"
+        );
+
+        let progress_response = client
+            .post(format!("{base}/api/books/progress"))
+            .json(&serde_json::json!({
+                "item_id": "book:1",
+                "file_path": "/tmp/book.pdf",
+                "format": "pdf",
+                "location": "page:3",
+                "percent": 30.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(progress_response.status(), reqwest::StatusCode::OK);
+        let fetched: serde_json::Value = client
+            .get(format!("{base}/api/books/progress/book%3A1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fetched["location"], "page:3");
+        assert_eq!(fetched["percent"], 30.0);
+
+        let deleted = client
+            .delete(format!("{base}/api/downloads/{id}?remove_file=true"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+        let list: serde_json::Value = client
+            .get(format!("{base}/api/downloads"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(list["downloads"].as_array().unwrap().is_empty());
+
+        server.abort();
+        mock_server.abort();
     }
 }

@@ -548,6 +548,8 @@ fn map_catalog_meta(meta: CatalogMeta, requested_kind: &str) -> Option<MediaItem
         alternative_titles: Vec::new(),
         year: None,
         rating: None,
+        language: None,
+        cache_warning: None,
         media_type: kind_to_media_type(&kind),
         provider_id: PROVIDER_ID.to_owned(),
     })
@@ -594,6 +596,8 @@ fn map_meta_detail(
         alternative_titles: Vec::new(),
         year: None,
         rating: None,
+        language: None,
+        cache_warning: None,
         media_type: kind_to_media_type(&kind),
         provider_id: PROVIDER_ID.to_owned(),
     })

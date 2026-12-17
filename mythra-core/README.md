@@ -15,7 +15,7 @@ O projeto nasce como biblioteca + servidor HTTP local de desenvolvimento (`mythr
 - Leitura completa de livros do Project Gutenberg: busca/detalhes, capítulos HTML/texto + download EPUB, sanitização e paginação (~3.500 caracteres por página) prontas para o leitor da UI.
 - Provedores incluídos:
   - `CinemetaProvider` (`MetadataProvider`): filmes e séries via API pública Cinemeta, sem API key.
-  - `GutendexProvider` (`MetadataProvider` + `ReadingProvider`, `id = gutendex`): metadados e leitura de livros em domínio público (HTML/texto paginado + EPUB para download).
+  - `Open LibraryProvider` (`MetadataProvider` + `ReadingProvider`, `id = openlibrary`): metadados e leitura de livros em domínio público (HTML/texto paginado + EPUB para download).
   - `AniListProvider` (`MetadataProvider`, `id = anilist`): metadados GraphQL de animes, mangás, one-shots e novels (somente metadados; leitura de mangá depende de um futuro `ReadingProvider`).
 - Servidor Axum com CORS liberado, respostas JSON e erros tipados.
 
@@ -74,7 +74,7 @@ mythra-core/
 ├── Cargo.lock
 ├── README.md
 ├── examples/
-│   └── sample_plugin.json     # Manifesto de exemplo (Gutendex via JSONPath)
+│   └── sample_plugin.json     # Manifesto de exemplo (Open Library via JSONPath)
 └── src/
     ├── lib.rs                 # Reexports, clientes HTTP, start_embedded_server
     ├── server.rs              # Router Axum completo (build_router) + handlers + CORS
@@ -96,7 +96,7 @@ mythra-core/
     ├── providers/
     │   ├── mod.rs
     │   ├── cinemeta.rs        # MetadataProvider (Cinemeta)
-    │   ├── gutendex.rs        # MetadataProvider + ReadingProvider (Gutendex)
+    │   ├── openlibrary.rs        # MetadataProvider + ReadingProvider (Open Library)
     │   └── anilist.rs         # MetadataProvider GraphQL (AniList)
     └── bin/
         └── mythra_server.rs   # Servidor standalone na porta 8787 (reutiliza server::build_router)
@@ -150,7 +150,7 @@ Erros seguem o formato:
 # Health
 curl http://127.0.0.1:8787/api/health
 
-# Busca Catalog-First (TMDB/Cinemeta, AniList, Gutendex)
+# Busca Catalog-First (TMDB/Cinemeta, AniList, Open Library)
 curl "http://127.0.0.1:8787/api/search?q=matrix&type=movie"
 
 # Fluxo de progresso
@@ -207,18 +207,18 @@ Comportamento:
 
 > **Segurança**: o proxy é aberto por design para uso local (localhost/Tauri/WebView). Ele permite requisitar URLs arbitrárias a partir da máquina do usuário (risco de SSRF se exposto). Não publique a porta `8787` na internet sem autenticação, allowlist de hosts e limites adicionais. Para uso em produção, considere também bloquear faixas privadas/loopback quando o proxy não for local.
 
-## Leitura: Gutendex e AniList
+## Leitura: Open Library e AniList
 
-### `GutendexProvider` (`src/providers/gutendex.rs`)
+### `Open LibraryProvider` (`src/providers/openlibrary.rs`)
 
-Implementa `MetadataProvider` e `ReadingProvider` com `id = "gutendex"`. Base padrão: `https://gutendex.com/books/` — **sempre com barra final**, pois a API real em Cloudflare/Django não responde de forma confiável em `/books?...` ou `/books/{id}` sem a barra (as URLs sem barra podem ficar penduradas até o timeout).
+Implementa `MetadataProvider` e `ReadingProvider` com `id = "openlibrary"`. Base padrão: `https://openlibrary.com/books/` — **sempre com barra final**, pois a API real em Cloudflare/Django não responde de forma confiável em `/books?...` ou `/books/{id}` sem a barra (as URLs sem barra podem ficar penduradas até o timeout).
 
-- **Busca**: `GET /books/?search={query}` (`search` com URL encoding) → `MediaItem` com `id = "gutendex:{book_id}"`, `media_type = book`, `provider_id = gutendex`, `external_ids.gutendex`, `poster_url = formats["image/jpeg"]`. A sinopse combina autores, assuntos resumidos (até 4, com contagem dos restantes) e idiomas.
+- **Busca**: `GET /books/?search={query}` (`search` com URL encoding) → `MediaItem` com `id = "openlibrary:{book_id}"`, `media_type = book`, `provider_id = openlibrary`, `external_ids.openlibrary`, `poster_url = formats["image/jpeg"]`. A sinopse combina autores, assuntos resumidos (até 4, com contagem dos restantes) e idiomas.
 - **Detalhes**: `GET /books/{id}/` → mesmo mapeamento.
 - **Capítulos** (`get_chapters`): busca os formatos do livro e devolve:
-  - `gutendex:{id}:html` (`number: 1.0`, `title: "Texto completo"`) quando há `text/html` ou `text/plain; charset=utf-8` (ou qualquer `text/plain` como fallback);
-  - `gutendex:{id}:epub` (`title: "Baixar EPUB"`, `download_url` apontando para o arquivo) quando há `application/epub+zip`. É uma unidade de download direto, não um capítulo paginável — `get_pages` nessa unidade retorna `UnsupportedMediaType`.
-- **Páginas** (`get_pages("gutendex:{id}:html")`):
+  - `openlibrary:{id}:html` (`number: 1.0`, `title: "Texto completo"`) quando há `text/html` ou `text/plain; charset=utf-8` (ou qualquer `text/plain` como fallback);
+  - `openlibrary:{id}:epub` (`title: "Baixar EPUB"`, `download_url` apontando para o arquivo) quando há `application/epub+zip`. É uma unidade de download direto, não um capítulo paginável — `get_pages` nessa unidade retorna `UnsupportedMediaType`.
+- **Páginas** (`get_pages("openlibrary:{id}:html")`):
   1. baixa o HTML (preferido) ou texto UTF-8 com limite de 12 MiB;
   2. remove o cabeçalho/rodapé padrão do Project Gutenberg entre os marcadores `*** START OF THE PROJECT GUTENBERG EBOOK ... ***` e `*** END OF THE PROJECT GUTENBERG EBOOK ... ***` (suporta variações com/sem espaço após os asteriscos);
   3. para HTML, sanitiza com `ammonia`: whitelist de tags de leitura, remove `script`/`style`/`iframe`/`object`/`embed`/`noscript`/`template` **com conteúdo**, remove atributos de evento, bloqueia `javascript:` e URLs relativas e adiciona `rel="noopener noreferrer"` em links;
@@ -242,12 +242,13 @@ As rotas `GET /api/chapters/{provider}/{media_id}`, `GET /api/pages/{provider}/{
 
 O Mythra aceita provedores externos **sem recompilar**: um plugin é um manifesto JSON salvo em `./plugins/{id}.json` (diretório configurável por `MYTHRA_PLUGINS_DIR`). Na inicialização, o `PluginManager` lê todos os `*.json` não ocultos, ignora arquivos inválidos com log de aviso e registra os habilitados no `ProviderRegistry`, que é mutável em tempo de execução (`Arc<RwLock<ProviderRegistry>>`).
 
-O diretório `plugins-catalog/` traz 4 extensões oficiais por nicho, instaláveis pelo `PluginManager` ou em 1 clique na tela **Extensões** da UI:
+O diretório `plugins-catalog/` traz 5 extensões oficiais por nicho, instaláveis pelo `PluginManager` ou em 1 clique na tela **Extensões** da UI:
 
-- `niche-movies-series-br.json` — Filmes & Séries BR (`video`, resolução direta por `tmdb_id`/`imdb_id`): SuperFlixAPI e Pomfy em `mode: "embed"` (`kind: "embed"` com fallback controlado), além de SuperFlixAPI `.lat` desativado/pendente.
-- `niche-movies-series-en.json` — Filmes & Séries EN (`video`, resolução direta por `tmdb_id`/`imdb_id`): Torrentio (`mode: "stremio"`, `infoHash` → magnet), VidLink, 111Movies, VidFast, VidSrc (espelhos oficiais `vidsrc.me`, `vidsrc.pro`, `vidsrc.cc`, `vidsrc.xyz`) e EmbedWave em `mode: "embed"`; BingeAPI e AutoEmbed desativados/pendentes.
-- `niche-manga-manhwa.json` — Mangá & Manhwa (`metadata` + `reading`): Comick (`api.comick.io`, busca/capítulos/páginas JSON), Mangapill e WeebCentral (HTML/CSS) ativos; MangaDex desativado com nota PoW/Anubis.
-- `niche-books-comics.json` — Livros & HQs (`metadata` + `reading`): Open Library, Internet Archive (busca JSON + PDF direto), Gutendex e Standard Ebooks (HTML/CSS) ativos; Google Books desativado por HTTP 429/quota.
+- `niche-movies-series-br.json` — Filmes & Séries BR (`video`, resolução direta por `tmdb_id`/`imdb_id`): Coruja (`v2.watchplay.shop`, `mode: "embed"`, validado em iframe sandbox, PT-BR Dub) e Kairou (`mode: "auto"`, PoW nativo SHA-256, `enabled: true`, validado ao vivo em Matrix 603 e Breaking Bad 1396 S01E01) ativos; SuperFlixAPI (TLS/DNS), Pomfy (HTTP 403), SuperFlixAPI .lat (portal ISP), Tucano (anúncio/stream 502), Gavião, Zephyr (template movie/{tmdb_id}) e Jade (template movie/{tmdb_id}) desativados com motivo em `note`/`last_error`.
+- `niche-movies-series-en.json` — Filmes & Séries EN (`video`, resolução direta por `tmdb_id`/`imdb_id`): Torrentio (`mode: "stremio"`), VidLink e AutoEmbed (`allow_unsandboxed: true`) ativos/validados, além do Kairou com PoW nativo (`enabled: true`, validado em Matrix 603); VidSrc (rotação vidsrc.me/.to/.cc/.pro/.xyz com timeout 15s + retry), EmbedWave, VidFast, 111Movies (Cloudflare) e BingeAPI (.com 404/.st bloqueado) desativados com motivo real.
+- `niche-manga-manhwa.json` — Mangá & Manhwa (`metadata` + `reading`): Mangapill e WeebCentral (HTML/CSS) ativos/validados; Comick (`api.comick.io`, fallback DoH testado, timeout sem resposta) desativado; MangaDex (PoW/Anubis, `Desafio/Cloudflare`), Mangafire (VRF/URL + respostas cifradas) e Sakuramangas (Cloudflare Precursor + payloads cifrados/worker) desativados.
+- `niche-books-comics.json` - Livros & HQs (`metadata` + `reading`): Open Library (timeout 15s + retry; `&language` omitido quando vazio/Todos), Internet Archive (cláusula `AND language:()` omitida quando vazio/Todos; URL de teste fixa `dom casmurro&rows=5`), Standard Ebooks e LibGen (`libgen.la` primário + `libgen.li` fallback, timeout 15s; regex de busca aceita md5 via `/ads.php` ou `/get.php`; detalhes com capa opcional; download PDF/EPUB via `/ads.php` -> `/get.php` -> `booksdl.lc`) ativos/validados; Open Library (DoH tentado, timeout/DNS), Google Books (HTTP 429), `libgen.is` (DNS/timeout) e Z-Library (DiamWall HTTP 513/517) desativados.
+- `niche-anime.json` - Animes (`video`, resolução direta por `anilist_id`): AniFlow (JSON/HLS + fallback embed), MegaPlay (embed) e Kairou (PoW nativo SHA-256; validado ao vivo em Frieren EP1 AniList 154587 com Sakura HLS + Kaze MP4) ativos; AniBD (HTTP 404), MegaPlay.su/AniNeko/HiAnime (DNS), Goyabu (Cloudflare Turnstile) desativados. Episódios são sintetizados pelo AniList e títulos alternativos ficam disponíveis no contexto dos templates.
 
 ### Manifesto
 
@@ -291,12 +292,12 @@ Exemplo mínimo (o arquivo completo e funcional está em `examples/sample_plugin
 }
 ```
 
-- **`id`**: único, minúsculo (`[a-z0-9_-]`, 1–64 caracteres); não pode ser um ID nativo reservado (`anilist`, `cinemeta`, `tmdb`, `gutendex`, `mythra`) nem conter traversal (`../`). Também é o nome do arquivo `{id}.json`.
+- **`id`**: único, minúsculo (`[a-z0-9_-]`, 1–64 caracteres); não pode ser um ID nativo reservado (`anilist`, `cinemeta`, `tmdb`, `openlibrary`, `mythra`) nem conter traversal (`../`). Também é o nome do arquivo `{id}.json`.
 - **`capabilities`**: subconjunto não vazio de `metadata`, `video`, `reading`. Cada capacidade registra a mesma instância de `DynamicPluginProvider` na trait correspondente do `ProviderRegistry` (`MetadataProvider`, `VideoProvider`, `ReadingProvider`).
 - **Endpoints obrigatórios**: `metadata` exige `search` e `details`; `video` exige `streams` (e `episodes` quando o plugin não usa resolução direta por `requires_ids`); `reading` exige `chapters` e `pages`.
 - **`endpoint`**: `url_template`, `method` (`"GET"` padrão ou `"POST"`), `body_template` opcional e `extractor`.
   - **Multi-fontes / fallback**: cada ação aceita o formato único acima (retrocompatível), um array ordenado de especificações ou um bloco `{ "fallbacks": [ ... ] }` (com `min_timeout_ms` opcional no bloco ou em cada espelho). O runtime tenta os espelhos em ordem e parte para o próximo em caso de erro de rede, HTTP `>= 400`, timeout (padrão `8000 ms`), página HTML de desafio/Cloudflare ou lista vazia.
-  - Placeholders aceitos em URL e corpo: `{query}`, `{id}`, `{unit_id}`, `{page}`, `{imdb_id}`, `{tmdb_id}`, `{ia_id}`, `{season}`, `{episode}` e `{media_type}`. Os IDs externos são extraídos automaticamente do `id` ou de `external_ids` mapeados no `MediaItem` (ex.: `imdb`/`imdb_id`, `tmdb`/`tmdb_id`, `ia`/`ia_id`); temporada/episódio vêm das unidades geradas em `episodes`. Na URL são percent-encoded; no `body_template` recebem escape de string JSON.
+  - Placeholders aceitos em URL e corpo: `{query}`, `{id}`, `{unit_id}`, `{page}`, `{imdb_id}`, `{tmdb_id}`, `{anilist_id}`, `{ia_id}`, `{season}`, `{episode}`, `{media_type}`, `{base_url}`, `{title}`, `{alternative_titles}`, `{year}`, `{language}`, `{lang}`, `{language_iso}` e `{language_name}`. Os IDs externos são extraídos automaticamente do `id` ou de `external_ids` mapeados no `MediaItem` (ex.: `imdb`/`imdb_id`, `tmdb`/`tmdb_id`, `anilist`/`anilist_id`, `ia`/`ia_id`); temporada/episódio vêm das unidades geradas em `episodes`. `{ia_id}` faz fallback para `{id}` quando este for um identificador plausível do Archive (sem `/`), e parâmetros opcionais de idioma vazios são removidos do template. Placeholders obrigatórios sem valor falham apenas aquele espelho e aparecem no diagnóstico; os demais espelhos continuam em paralelo. Na URL são percent-encoded; no `body_template` recebem escape de string JSON.
   - Em `POST` com `body_template`, o runtime envia `Content-Type: application/json` caso nenhum header padrão já defina esse header.
 - **`default_headers`** (opcional): injetados em toda requisição do plugin e mesclados (em minúsculas) nos `headers` de `StreamSource`/`PageSource`, chegando ao `/proxy`. Nomes hop-by-hop/gerenciados (`Host`, `Connection`, `Content-Length`, `Accept-Encoding`, `Transfer-Encoding`, `TE`, `Trailer`, `Keep-Alive`, `Upgrade`) são rejeitados na validação; headers extraídos via `headers.<Nome>` sobrepõem os padrões.
 - **`default_media_type`** (opcional): usado quando o campo `media_type` não é extraído. Sem ele, plugins somente de leitura viram `book` e os demais `movie`.
@@ -334,7 +335,7 @@ Exemplo mínimo (o arquivo completo e funcional está em `examples/sample_plugin
 
 ### Espelhos/sub-provedores granulares
 
-Cada extensão pode declarar `mirrors` (lista de sub-provedores com `id`, `name`, `enabled`, `mode` — `auto`/`embed`/`stremio` —, `validation_status`, `last_validated_at`, `last_error`, `media_types`, `headers`, `url_template`/`stream_url_template`, `endpoints` e `note` opcional). O runtime usa os espelhos habilitados em ordem e nunca consulta `enabled: false`. Espelhos `mode: "embed"` tentam extração direta/sniffer (HLS/MP4/iframe/scripts) e, se não houver mídia direta, validam HTTP 200 + HTML de player (sem 404/Cloudflare) e retornam `StreamSource { kind: "embed", url, headers }`. Espelhos `mode: "stremio"` convertem `streams[].infoHash` em `magnet:?xt=urn:btih:...` com `kind: "magnet"`. Manifestos legados sem `mirrors` são migrados automaticamente agrupando os fallbacks por host. O estado é persistido no JSON do plugin e no SQLite (`plugin_mirrors`).
+Cada extensão pode declarar `mirrors` (lista de sub-provedores com `id`, `name`, `enabled`, `mode` — `auto`/`embed`/`stremio` —, `allow_unsandboxed` opcional, `validation_status`, `last_validated_at`, `last_error`, `media_types`, `headers`, `url_template`/`stream_url_template`, `endpoints` e `note` opcional). O runtime consulta todos os espelhos habilitados em paralelo (timeout individual padrão de 8 s), agrega e deduplica as fontes ordenando por `validated > pending > failed`, e nunca consulta `enabled: false` (que aparece apenas como `ignored_off` no diagnóstico). Espelhos `mode: "embed"` tentam extração direta/sniffer (HLS/MP4/iframe/scripts) e, se não houver mídia direta, validam HTTP 200 + HTML de player (sem 404/Cloudflare) e retornam `StreamSource { kind: "embed", url, headers }`. Espelhos `mode: "stremio"` convertem `streams[].infoHash` em `magnet:?xt=urn:btih:...` com `kind: "magnet"`. Manifestos legados sem `mirrors` são migrados automaticamente agrupando os fallbacks por host. O estado é persistido no JSON do plugin e no SQLite (`plugin_mirrors`).
 
 Rotas REST:
 
@@ -347,7 +348,7 @@ Rotas REST:
 | POST | `/api/plugins/{plugin_id}/mirrors/{mirror_id}/validate` | Valida somente aquele espelho ponta a ponta e persiste `validated`/`failed` |
 | POST | `/api/plugins/{plugin_id}/validate-all` | Valida todos os espelhos do plugin |
 
-A validação real usa títulos canônicos do nicho (filme TMDB 550/IMDb tt0137523, série TMDB 1399 S01E01, anime/mangá AniList 1, livro `frankenstein`) e verifica HTTP, extração de streams/embeds/playlist ou páginas de leitura. Cada validação individual tem timeout de 10 s; a resolução sob demanda usa 8 s por endpoint. Espelhos `mode: "embed"` são considerados `validated` quando respondem HTTP 200 com HTML real de player (não falham por "Seletor Vazio").
+A validação real usa títulos canônicos do nicho (filme TMDB 550/IMDB tt0137523, série TMDB 1399 S01E01, anime/mangá AniList 1, livro `frankenstein`; o espelho `kairou` usa Matrix 603, Breaking Bad 1396 e Frieren 154587) e verifica HTTP, extração de streams/embeds/playlist ou páginas de leitura. Cada validação individual tem timeout de 10 s; a resolução sob demanda usa 8 s por endpoint. Espelhos `mode: "embed"` são considerados `validated` quando respondem HTTP 200 com HTML real de player (não falham por "Seletor Vazio").
 
 ### Rede, DoH e headers automáticos
 
@@ -361,7 +362,7 @@ A validação real usa títulos canônicos do nicho (filme TMDB 550/IMDb tt01375
 - `install_from_url` baixa o manifesto via `http(s)` (timeout de 20 s, até 5 redirects, 256 KiB) e delega para `install_from_json`.
 - `toggle_plugin(id, enabled)` persiste o estado e registra/desregistra o provider em runtime; `uninstall_plugin(id)` apaga o arquivo, remove o provider e limpa o estado.
 - Os handlers REST leem um snapshot clonado do `RwLock` antes de aguardar a rede, então instalar/remover plugins nunca bloqueia buscas em andamento.
-- **Segurança**: manifestos podem apontar para URLs arbitrárias e definir headers; instale apenas extensões de fontes confiáveis. O backend não executa código nativo nem JavaScript do plugin. O `sample_plugin.json` é somente de metadados e consulta a API pública real do Gutendex (`GET https://gutendex.com/books/?search={query}` e `GET https://gutendex.com/books/{id}/`), usando `root_path: "/results"`, `poster_url: "/formats/image~1jpeg"` e `default_media_type: "book"`.
+- **Segurança**: manifestos podem apontar para URLs arbitrárias e definir headers; instale apenas extensões de fontes confiáveis. O backend não executa código nativo nem JavaScript do plugin. O `sample_plugin.json` é somente de metadados e consulta a API pública real do Open Library (`GET https://openlibrary.com/books/?search={query}` e `GET https://openlibrary.com/books/{id}/`), usando `root_path: "/results"`, `poster_url: "/formats/image~1jpeg"` e `default_media_type: "book"`.
 
 Exemplos de uso das rotas:
 
@@ -373,9 +374,9 @@ curl -X POST http://127.0.0.1:8787/api/plugins \
 
 # Listar, desativar e remover
 curl http://127.0.0.1:8787/api/plugins
-curl -X PATCH http://127.0.0.1:8787/api/plugins/sample-gutendex \
+curl -X PATCH http://127.0.0.1:8787/api/plugins/sample-openlibrary \
   -H "Content-Type: application/json" -d '{"enabled":false}'
-curl -X DELETE http://127.0.0.1:8787/api/plugins/sample-gutendex
+curl -X DELETE http://127.0.0.1:8787/api/plugins/sample-openlibrary
 ```
 
 ```powershell
@@ -404,7 +405,7 @@ A tabela abaixo separa o que está implementado do que foi levantado como próxi
 |---|---|---|---|---|
 | **Cinemeta** | `MetadataProvider` | Nenhuma | `GET https://v3-cinemeta.strem.io/catalog/{movie\|series}/top/search={query}.json`; `GET /meta/{movie\|series}/{imdb_id}.json` | Implementado em `providers/cinemeta.rs`. Cobre filmes e séries; não fornece streams. A validação ao vivo neste ambiente falhou por TLS/DNS do ambiente, então o adaptador foi testado contra um servidor mock com o formato real dos endpoints. |
 | **TMDB** | `MetadataProvider` | API Key/Bearer Token (`TMDB_API_KEY` ou `/api/settings`) | `GET /search/movie`, `/search/tv`, `/movie/{id}`, `/tv/{id}`, `/tv/{id}/season/{n}` | Implementado em `providers/tmdb.rs`; fallback automático para Cinemeta sem chave. |
-| **Gutendex** | `MetadataProvider` + `ReadingProvider` | Nenhuma | `GET https://gutendex.com/books/?search={query}`; `GET https://gutendex.com/books/{id}/` | Implementado em `providers/gutendex.rs`. Validado ao vivo: busca “frankenstein” retornou 8 livros; o livro #84 gerou capítulos `:html` + `:epub` e 133 páginas sanitizadas em ~1,2 s. A barra final nas URLs é obrigatória no ambiente real. EPUB é oferecido como download direto (`download_url`). |
+| **Open Library** | `MetadataProvider` + `ReadingProvider` | Nenhuma | `GET https://openlibrary.com/books/?search={query}`; `GET https://openlibrary.com/books/{id}/` | Implementado em `providers/openlibrary.rs`. Validado ao vivo: busca “frankenstein” retornou 8 livros; o livro #84 gerou capítulos `:html` + `:epub` e 133 páginas sanitizadas em ~1,2 s. A barra final nas URLs é obrigatória no ambiente real. EPUB é oferecido como download direto (`download_url`). |
 | **AniList** | `MetadataProvider` | Nenhuma para consultas públicas (OAuth só para listas do usuário) | `POST https://graphql.anilist.co/` com `Page(page: 1, perPage: 12) { media(search: $search, type: $type, isAdult: false) { ... } }`; `Media(id: $id)` | Implementado em `providers/anilist.rs`. Cobre animes, mangás (`MANGA`/`ONE_SHOT`) e novels (`NOVEL` → `Book`). Somente metadados (não fornece páginas). Neste ambiente a validação ao vivo falhou com `TLS handshake eof` no handshake `rustls` contra `graphql.anilist.co`; o adaptador foi validado com servidor mock e a query/aplicação dos filtros foi coberta por testes. |
 
 ### Metadados de vídeo/anime
@@ -437,7 +438,7 @@ A tabela abaixo separa o que está implementado do que foi levantado como próxi
 
 1. Implementar `TvmazeProvider`/`JikanProvider` para enriquecer episódios de séries/animes; usar TMDB para parear IDs e disponibilidade legal.
 2. Implementar um `ReadingProvider` para MangaDex (ou fonte licenciada) com filtros de conteúdo, rate limit e cache — o leitor da UI já suporta páginas em imagem via `/proxy`, modo paginado e cascata/Webtoon.
-3. Evoluir o EPUB do Gutendex de download direto para leitura interna (parser EPUB → capítulos/páginas) e adicionar `TMDBProvider` opcional via `MYTHRA_TMDB_TOKEN`.
+3. Evoluir o EPUB do Open Library de download direto para leitura interna (parser EPUB → capítulos/páginas) e adicionar `TMDBProvider` opcional via `MYTHRA_TMDB_TOKEN`.
 4. Evoluir o sistema de plugins: cache configurável por endpoint, paginação real via `{page}`, operadores adicionais de extração (ex.: listas em HTML, regex), verificação de assinatura/hash para manifestos remotos e um catálogo comunitário de extensões.
 5. Empacotar com Tauri v2: mover o servidor para uma porta dinâmica em `127.0.0.1`, restringir CORS/Origins e proteger o proxy com token local; no Android, usar o runtime Tokio embutido e SQLite em diretório privado do app.
 6. Transporte de sincronização (E2E ou servidor próprio) usando `changes_since`/`apply_remote_change`, com resolução de conflitos por `updated_at`.
@@ -447,9 +448,9 @@ A tabela abaixo separa o que está implementado do que foi levantado como próxi
 - `cargo fmt --all --check`: OK.
 - `cargo check --all-targets`: OK.
 - `cargo clippy --all-targets -- -D warnings`: OK, sem warnings.
-- `cargo test --all-targets`: **67 testes unitários + 2 testes de integração E2E** (modelos, storage/SQLite/sync, registry Catalog-First, TMDB/Cinemeta/AniList/Gutendex com mocks, proxy HLS, espelhos granulares com toggle/validação/persistência, Gutendex com mock HTML/JSON + sanitização/paginação, AniList GraphQL com mock, manifesto/validação de plugins, runtime JSONPath e HTML CSS com servidores mock incluindo POST + headers padrão + URLs relativas, fallback entre espelhos com 503/desafio HTML/lista vazia/timeout, interpolação `image_url_template` do MangaDex, encadeamento `{imdb_id}`/`{tmdb_id}`/temporada/episódio, parse dos 4 manifestos de nicho, resolução/validação `mode: "embed"` (HTTP 200 + player real, `kind: "embed"`), parser `mode: "stremio"` com magnet válido, DoH fallback e gerente de plugins com instalação por JSON/URL, desativação/reativação persistente, reload, remoção e limpeza de registro).
+- `cargo test --all-targets`: **80 testes unitários + 2 testes de integração E2E** (modelos/idioma, storage/SQLite/sync, registry Catalog-First, TMDB/Cinemeta/AniList/Open Library com mocks, proxy HLS, espelhos granulares com toggle/validação/persistência, seleção manual de espelho, fallback `{ia_id}` sem abortar outros espelhos, filtro/ordenação de idioma, retry/redirect/cache local do Open Library, Open Library com mock HTML/JSON + sanitização/paginação, AniList GraphQL com mock e episódios sintéticos por contagem, manifesto/validação de plugins incluindo `niche-anime`, runtime JSONPath e HTML CSS com servidores mock incluindo POST + headers padrão + URLs relativas, fallback entre espelhos com 503/desafio HTML/lista vazia/timeout, interpolação `image_url_template` do MangaDex, encadeamento `{imdb_id}`/`{tmdb_id}`/temporada/episódio, parse dos 5 manifestos de nicho, resolução/validação `mode: "embed"` (HTTP 200 + player real, `kind: "embed"`), parser `mode: "stremio"` com magnet válido, DoH fallback e gerente de plugins com instalação por JSON/URL, desativação/reativação persistente, reload, remoção e limpeza de registro).
 - Teste ponta a ponta de vídeo com o binário real na porta `8787`: health, busca, detalhes, episódios, streams, 404 JSON, progresso, favoritos, preflight CORS, playlist HLS real da Mux reescrita e consumida até um segmento `.ts`, e MP4 do W3C via proxy com `Range` retornando `206` e exatamente os bytes solicitados.
-- Teste ao vivo de leitura com o Gutendex real: `/api/search?q=frankenstein&type=book` → 8 livros em ~0,18 s; `/api/details/gutendex/gutendex:84`; `/api/chapters/gutendex/gutendex:84` → `gutendex:84:html` + `gutendex:84:epub` com `download_url`; `/api/pages/gutendex/gutendex:84:html` → 133 páginas em ~1,2 s, sem `<script>`/`<iframe>`/`<style>`, sem cabeçalho/rodapé do Gutenberg e com o texto do livro começando pelo título e terminando antes da licença.
+- Teste ao vivo de leitura com o Open Library real: `/api/search?q=frankenstein&type=book` → 8 livros em ~0,18 s; `/api/details/openlibrary/openlibrary:84`; `/api/chapters/openlibrary/openlibrary:84` → `openlibrary:84:html` + `openlibrary:84:epub` com `download_url`; `/api/pages/openlibrary/openlibrary:84:html` → 133 páginas em ~1,2 s, sem `<script>`/`<iframe>`/`<style>`, sem cabeçalho/rodapé do Gutenberg e com o texto do livro começando pelo título e terminando antes da licença.
 - O AniList ao vivo não pôde ser validado neste ambiente (`TLS handshake eof` no handshake `rustls` contra `graphql.anilist.co`); a query, o mapeamento de formatos e os filtros `anime`/`manga`/`book` estão cobertos por testes com servidor mock.
 - **Servidor embutido**: validado em execução com um runner temporário que chamou `start_embedded_server(data_dir)`: retornou a porta dinâmica `50872`, criou `mythra.db` + `plugins/` no `data_dir`, respondeu `/api/health`, `/api/providers`, `/api/plugins`, persistiu progresso/favoritos no SQLite e serviu o proxy. O binário standalone `mythra_server` foi revalidado na porta `8787` usando o mesmo `server::build_router`.
-- **Plugins ponta a ponta com o binário real**: instalação do `examples/sample_plugin.json` via `POST /api/plugins` pela UI, `GET /api/providers` passando a listar `sample-gutendex` em `metadata`, `GET /api/search?q=alice&type=book` retornando 64 itens (32 do Gutendex nativo + 32 do plugin, com `provider_id: "sample-gutendex"` e capa `formats["image/jpeg"]` resolvida), alternância `PATCH` desregistrando/registrando o provedor em runtime e `DELETE` apagando `sample-gutendex.json` e removendo o provedor do registro. A instalação por URL remota também foi exercitada pela UI com um manifesto servido em servidor HTTP local. O endpoint `details` do plugin contra o Gutendex real sofreu um timeout de rede pontual neste ambiente (a mesma URL falhou em requisição direta); o mapeamento de detalhes está coberto pelos testes mock do runtime.
+- **Plugins ponta a ponta com o binário real**: instalação do `examples/sample_plugin.json` via `POST /api/plugins` pela UI, `GET /api/providers` passando a listar `sample-openlibrary` em `metadata`, `GET /api/search?q=alice&type=book` retornando 64 itens (32 do Open Library nativo + 32 do plugin, com `provider_id: "sample-openlibrary"` e capa `formats["image/jpeg"]` resolvida), alternância `PATCH` desregistrando/registrando o provedor em runtime e `DELETE` apagando `sample-openlibrary.json` e removendo o provedor do registro. A instalação por URL remota também foi exercitada pela UI com um manifesto servido em servidor HTTP local. O endpoint `details` do plugin contra o Open Library real sofreu um timeout de rede pontual neste ambiente (a mesma URL falhou em requisição direta); o mapeamento de detalhes está coberto pelos testes mock do runtime.

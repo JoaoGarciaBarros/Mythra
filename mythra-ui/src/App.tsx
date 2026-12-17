@@ -9,7 +9,7 @@ import { MythraEmblem } from "./components/MythraLogo";
 import Navbar from "./components/Navbar";
 import type { ApiStatus, NavTab } from "./components/Navbar";
 import StarsBackground from "./components/StarsBackground";
-import { isReadingMediaType, parseMediaType } from "./lib/format";
+import { isReadingMediaType, normalizeLanguage, parseMediaType } from "./lib/format";
 import Home, { type ContinueKind } from "./pages/Home";
 import type { MediaItem, MediaType, WatchProgress } from "./types/mythra";
 
@@ -19,6 +19,7 @@ import type { MediaItem, MediaType, WatchProgress } from "./types/mythra";
 const Watch = lazy(() => import("./pages/Watch"));
 const Read = lazy(() => import("./pages/Read"));
 const Plugins = lazy(() => import("./pages/Plugins"));
+const Downloads = lazy(() => import("./pages/Downloads"));
 
 function RouteFallback({ label }: { label: string }) {
   return (
@@ -40,9 +41,10 @@ function RouteFallback({ label }: { label: string }) {
 
 export type Route =
   | { name: "home" }
-  | { name: "search"; query: string; mediaType?: MediaType }
+  | { name: "search"; query: string; mediaType?: MediaType; language?: string }
   | { name: "favorites" }
   | { name: "plugins" }
+  | { name: "downloads" }
   | { name: "watch"; provider: string; mediaId: string; unitId?: string }
   | { name: "read"; provider: string; mediaId: string; unitId?: string };
 
@@ -85,16 +87,21 @@ export function parseHash(hash: string): Route {
   switch (segments[0]) {
     case undefined:
       return { name: "home" };
-    case "search":
+    case "search": {
+      const language = normalizeLanguage(params.get("lang") ?? params.get("language"));
       return {
         name: "search",
         query: (params.get("q") ?? "").trim(),
         mediaType: parseMediaType(params.get("type")),
+        language: language || undefined,
       };
+    }
     case "favorites":
       return { name: "favorites" };
     case "plugins":
       return { name: "plugins" };
+    case "downloads":
+      return { name: "downloads" };
     case "watch":
     case "read": {
       const provider = segments[1];
@@ -116,11 +123,15 @@ export function parseHash(hash: string): Route {
   }
 }
 
-function buildSearchHash(query: string, mediaType?: MediaType): string {
+function buildSearchHash(query: string, mediaType?: MediaType, language?: string): string {
   const params = new URLSearchParams();
   params.set("q", query.trim());
   if (mediaType) {
     params.set("type", mediaType);
+  }
+  const normalizedLanguage = normalizeLanguage(language);
+  if (normalizedLanguage) {
+    params.set("lang", normalizedLanguage);
   }
   return `#/search?${params.toString()}`;
 }
@@ -333,18 +344,21 @@ export default function App() {
     return () => window.removeEventListener("hashchange", handleHashChange);
   }, []);
 
-  const handleSearch = useCallback((query: string, mediaType?: MediaType) => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      // Na rota de busca, limpar o campo (ou digitar só espaços) volta ao
-      // estado vazio da busca em vez de manter resultados antigos na tela.
-      if (window.location.hash.startsWith("#/search")) {
-        window.location.hash = "#/search";
+  const handleSearch = useCallback(
+    (query: string, mediaType?: MediaType, language?: string) => {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        // Na rota de busca, limpar o campo (ou digitar só espaços) volta ao
+        // estado vazio da busca em vez de manter resultados antigos na tela.
+        if (window.location.hash.startsWith("#/search")) {
+          window.location.hash = "#/search";
+        }
+        return;
       }
-      return;
-    }
-    window.location.hash = buildSearchHash(trimmed, mediaType);
-  }, []);
+      window.location.hash = buildSearchHash(trimmed, mediaType, language);
+    },
+    [],
+  );
 
   const handleGoHome = useCallback(() => {
     window.location.hash = "#/";
@@ -417,6 +431,7 @@ export default function App() {
             mode="search"
             query={route.query}
             mediaType={route.mediaType}
+            language={route.language}
             onSearch={handleSearch}
             onOpenMedia={handleOpenMedia}
             onOpenProgress={handleOpenProgress}
@@ -465,6 +480,12 @@ export default function App() {
         {route.name === "plugins" && (
           <Suspense fallback={<RouteFallback label="Carregando extensões…" />}>
             <Plugins key={`plugins:${reconnectEpoch}`} />
+          </Suspense>
+        )}
+
+        {route.name === "downloads" && (
+          <Suspense fallback={<RouteFallback label="Carregando downloads…" />}>
+            <Downloads key={`downloads:${reconnectEpoch}`} />
           </Suspense>
         )}
       </main>

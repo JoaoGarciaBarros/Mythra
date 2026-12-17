@@ -21,7 +21,11 @@ import {
 
 import {
   ApiError,
+  buildProxyUrl,
+  createDownload,
   getChaptersResponse,
+  getDownloadFileUrl,
+  getDownloads,
   getMediaDetails,
   getPagesResponse,
   getProgressForMedia,
@@ -34,8 +38,14 @@ import {
 } from "../api/client";
 import type { ResolvedPageAsset } from "../api/client";
 import { MythraEmblem, MythraMonogram } from "../components/MythraLogo";
+import BookReader, { type BookReaderSource } from "../components/readers/BookReader";
+import LocalBookButton from "../components/readers/LocalBookButton";
+import { fetchSampleLocalBook } from "../lib/localLibrary";
 import SourceDiagnosticsPanel from "../components/SourceDiagnosticsPanel";
-import SourceSelector from "../components/SourceSelector";
+import SourceSelector, {
+  buildMirrorOptions,
+  type ProviderMirrorOption,
+} from "../components/SourceSelector";
 import StatusPanel from "../components/StatusPanel";
 import { useDebouncedProgress } from "../hooks/useDebouncedProgress";
 import { cn } from "../lib/cn";
@@ -46,11 +56,15 @@ import {
   formatSavedTime,
   isCanonicalExternalKey,
   isReadingMediaType,
+  LANGUAGE_OPTIONS,
+  languageMatches,
   mediaTypeLabel,
+  normalizeLanguage,
 } from "../lib/format";
 import {
   isChapterUnit,
   type ContentUnit,
+  type DownloadRecord,
   type MediaItem,
   type MediaType,
   type MirrorDiagnostic,
@@ -133,6 +147,144 @@ function safeDownloadUrl(unit: ContentUnit): string | null {
   return /^https?:\/\//i.test(raw) ? raw : null;
 }
 
+function guessBookFormat(url: string | null | undefined, title?: string | null): string {
+  const candidates = [url ?? "", title ?? ""];
+  for (const candidate of candidates) {
+    const match = candidate.split(/[?#]/)[0].match(/\.(epub|pdf|mobi|azw3|fb2|cbz|txt|html?)$/i);
+    if (match?.[1]) {
+      const extension = match[1].toLowerCase();
+      return extension === "htm" || extension === "html" ? "html" : extension;
+    }
+  }
+  return "epub";
+}
+
+function guessFormatFromRecord(record: DownloadRecord): string {
+  const declared = record.metadata?.format?.trim().toLowerCase();
+  if (declared) {
+    return declared;
+  }
+  const path = record.file_path ?? record.source_url ?? "";
+  const match = path.split(/[?#]/)[0].match(/\.([a-z0-9]{2,5})$/i);
+  if (match?.[1]) {
+    return match[1].toLowerCase();
+  }
+  return record.media_type === "book" ? "epub" : "cbz";
+}
+
+function isActiveDownload(record: DownloadRecord): boolean {
+  return record.status === "queued" || record.status === "downloading" || record.status === "paused";
+}
+
+function downloadStatusLabel(status: DownloadRecord["status"]): string {
+  switch (status) {
+    case "queued":
+      return "Na fila";
+    case "downloading":
+      return "Baixando";
+    case "paused":
+      return "Pausado";
+    case "completed":
+      return "Disponível offline";
+    case "failed":
+      return "Falhou";
+    default:
+      return status;
+  }
+}
+
+function formatDownloadBytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB"];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size >= 10 || unit === 0 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
+}
+
+function receivedIdFromUrl(url: string | null | undefined, fallback: string): string {
+  if (!url) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(url);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const last = segments[segments.length - 1];
+    if (last && !["metadata", "files", "download"].includes(last.toLowerCase())) {
+      return decodeURIComponent(last);
+    }
+  } catch {
+    // URL relativa/inválida: tenta o último segmento do texto.
+  }
+  const clean = url.split(/[?#]/)[0]?.split("/").filter(Boolean).pop();
+  return clean ? decodeURIComponent(clean) : fallback;
+}
+
+function describeBookMirrorFailures(
+  diagnostics: MirrorDiagnostic[],
+  fallbackId: string,
+): string[] {
+  const chapterDiagnostics = diagnostics.filter(
+    (diagnostic) => diagnostic.action === "chapters" && diagnostic.enabled !== false,
+  );
+  const failures = chapterDiagnostics.filter(
+    (diagnostic) =>
+      diagnostic.status === "failed" ||
+      diagnostic.status === "empty" ||
+      (diagnostic.http_status != null && diagnostic.http_status >= 400),
+  );
+  const selected = failures.length > 0 ? failures : chapterDiagnostics;
+  return selected.map((diagnostic) => {
+    const mirror = diagnostic.mirror_name?.trim() || diagnostic.mirror_id || "espelho";
+    const receivedId = receivedIdFromUrl(diagnostic.request_url, fallbackId);
+    const http = diagnostic.http_status != null ? ` (HTTP ${diagnostic.http_status})` : "";
+    const reason = diagnostic.reason?.trim() ? ` — ${diagnostic.reason.trim()}` : "";
+    return `${mirror} recebeu ${receivedId}${http}${reason}`;
+  });
+}
+
+/**
+ * Nunca exibe o erro bruto de um espelho OFF como erro principal quando há
+ * outra fonte/espelho válido ou tentativas ativas. O diagnóstico completo
+ * continua visível no painel de espelhos.
+ */
+function sanitizeReaderError(
+  message: string | null,
+  diagnostics: MirrorDiagnostic[],
+  hasAlternativeSource: boolean,
+): string | null {
+  if (!message) {
+    return null;
+  }
+  const offMirrors = diagnostics.filter(
+    (diagnostic) => diagnostic.enabled === false || diagnostic.status === "ignored_off",
+  );
+  const hasActiveAttempt = diagnostics.some(
+    (diagnostic) => diagnostic.enabled !== false && diagnostic.status !== "ignored_off",
+  );
+  if (offMirrors.length === 0 || (!hasActiveAttempt && !hasAlternativeSource)) {
+    return message;
+  }
+  const lower = message.toLowerCase();
+  const mentionsOffMirror = offMirrors.some(
+    (diagnostic) =>
+      lower.includes(diagnostic.mirror_id.toLowerCase()) ||
+      lower.includes(diagnostic.mirror_name.toLowerCase()),
+  );
+  const mentionsDisabled = /desativad|ignored_off|\boff\b/.test(lower);
+  if (mentionsOffMirror && mentionsDisabled) {
+    return hasAlternativeSource
+      ? "A fonte selecionada não retornou resultados, mas há outras fontes válidas disponíveis acima. Escolha outra fonte ou espelho."
+      : "Os espelhos ativos não retornaram resultados. O detalhe do espelho desativado (OFF) aparece no diagnóstico abaixo; reative-o em Extensões ou escolha outra fonte.";
+  }
+  return message;
+}
+
 function unitTitle(unit: ContentUnit): string {
   if (isChapterUnit(unit)) {
     const title = unit.title.trim();
@@ -161,6 +313,24 @@ function unitMeta(unit: ContentUnit): string {
 
 function pageElementId(pageNumber: number): string {
   return `reader-page-${pageNumber}`;
+}
+
+/** Prioriza capítulos no idioma escolhido, mantendo a ordem original nos empates. */
+function sortUnitsByLanguage(units: ContentUnit[], preferredLanguage: string): ContentUnit[] {
+  const target = normalizeLanguage(preferredLanguage);
+  if (!target) {
+    return units;
+  }
+  return units
+    .map((unit, index) => ({ unit, index }))
+    .sort((left, right) => {
+      const leftRank =
+        isChapterUnit(left.unit) && languageMatches(target, left.unit.language) ? 0 : 1;
+      const rightRank =
+        isChapterUnit(right.unit) && languageMatches(target, right.unit.language) ? 0 : 1;
+      return leftRank - rightRank || left.index - right.index;
+    })
+    .map((entry) => entry.unit);
 }
 
 function readStoredFontSize(): number {
@@ -483,6 +653,9 @@ export default function Read({
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [sourcesReloadToken, setSourcesReloadToken] = useState(0);
   const [selectedSourceProviderId, setSelectedSourceProviderId] = useState<string | null>(null);
+  const [selectedMirrorId, setSelectedMirrorId] = useState<string | null>(null);
+  const [mirrorOptions, setMirrorOptions] = useState<ProviderMirrorOption[]>([]);
+  const [selectedLanguage, setSelectedLanguage] = useState("");
   const [sourceBusy, setSourceBusy] = useState(false);
 
   const [units, setUnits] = useState<ContentUnit[]>([]);
@@ -491,11 +664,27 @@ export default function Read({
 
   const details: MediaItem | null = resolution?.item ?? catalogDetails;
   const activeSource =
+    resolution?.sources.find(
+      (source) =>
+        source.provider_id === selectedSourceProviderId &&
+        (!selectedMirrorId || source.mirror_id === selectedMirrorId),
+    ) ??
+    (selectedMirrorId
+      ? resolution?.sources.find(
+          (source) =>
+            source.mirror_id === selectedMirrorId ||
+            source.provider_id === selectedMirrorId,
+        )
+      : undefined) ??
     resolution?.sources.find((source) => source.provider_id === selectedSourceProviderId) ??
     resolution?.sources[0] ??
     null;
   const activeProviderId = activeSource?.provider_id ?? null;
   const activeMediaId = activeSource?.media.id ?? null;
+  const activeMirrorLabel = selectedMirrorId
+    ? (mirrorOptions.find((option) => option.id === selectedMirrorId)?.label ??
+      selectedMirrorId)
+    : "Todos (Auto)";
 
   const [selectedChapterId, setSelectedChapterId] = useState<string | null>(null);
   const [resolvedPages, setResolvedPages] = useState<ReaderPage[]>([]);
@@ -509,6 +698,14 @@ export default function Read({
 
   const [reloadToken, setReloadToken] = useState(0);
   const [pagesReloadToken, setPagesReloadToken] = useState(0);
+
+  const [bookReaderSource, setBookReaderSource] = useState<BookReaderSource | null>(null);
+  const [downloadRecords, setDownloadRecords] = useState<DownloadRecord[]>([]);
+  const [downloadActionBusy, setDownloadActionBusy] = useState(false);
+  const [downloadActionError, setDownloadActionError] = useState<string | null>(null);
+  const [downloadsRefreshToken, setDownloadsRefreshToken] = useState(0);
+  const [titleFallbackBusy, setTitleFallbackBusy] = useState(false);
+  const [sampleBookBusy, setSampleBookBusy] = useState(false);
 
   const savedProgressRef = useRef<WatchProgress[]>([]);
   const currentPageRef = useRef(1);
@@ -562,6 +759,8 @@ export default function Read({
     setSourcesLoading(false);
     setSourcesError(null);
     setSelectedSourceProviderId(null);
+    setSelectedMirrorId(null);
+    setMirrorOptions([]);
     setUnits([]);
     setUnitsLoading(false);
     setUnitsError(null);
@@ -627,17 +826,31 @@ export default function Read({
     currentPageRef.current = 1;
 
     const preferred = readPreferredSourceProvider();
-    resolveSources(provider, mediaId, preferred, controller.signal)
+    resolveSources(provider, mediaId, preferred, controller.signal, {
+      mirror: selectedMirrorId,
+      language: selectedLanguage || null,
+    })
       .then((resolved) => {
         if (cancelled || controller.signal.aborted) {
           return;
         }
         setResolution(resolved);
         setSourcesLoading(false);
+        setMirrorOptions((previous) =>
+          buildMirrorOptions(resolved.diagnostics ?? [], resolved.sources, previous),
+        );
+        const mirrorSource = selectedMirrorId
+          ? resolved.sources.find(
+              (source) =>
+                source.mirror_id === selectedMirrorId ||
+                source.provider_id === selectedMirrorId,
+            )
+          : null;
         const preferredAvailable =
           preferred !== null && resolved.sources.some((source) => source.provider_id === preferred);
         setSelectedSourceProviderId(
-          preferredAvailable ? preferred : (resolved.sources[0]?.provider_id ?? null),
+          mirrorSource?.provider_id ??
+            (preferredAvailable ? preferred : (resolved.sources[0]?.provider_id ?? null)),
         );
         setUnitsLoading(resolved.sources.length > 0);
       })
@@ -655,7 +868,16 @@ export default function Read({
       cancelled = true;
       controller.abort();
     };
-  }, [provider, mediaId, catalogDetails?.id, catalogDetails?.provider_id, sourcesReloadToken, reloadToken]);
+  }, [
+    provider,
+    mediaId,
+    catalogDetails?.id,
+    catalogDetails?.provider_id,
+    sourcesReloadToken,
+    reloadToken,
+    selectedMirrorId,
+    selectedLanguage,
+  ]);
 
   // Carrega capítulos/formatos e progresso do provedor de leitura selecionado.
   useEffect(() => {
@@ -687,7 +909,10 @@ export default function Read({
 
     void (async () => {
       const [unitsResult, progressResult] = await Promise.allSettled([
-        getChaptersResponse(activeProviderId, activeMediaId, controller.signal),
+        getChaptersResponse(activeProviderId, activeMediaId, controller.signal, {
+          mirror: selectedMirrorId,
+          language: selectedLanguage || null,
+        }),
         getProgressForMedia(activeMediaId, controller.signal),
       ]);
 
@@ -701,7 +926,7 @@ export default function Read({
 
       if (unitsResult.status === "fulfilled") {
         const response = unitsResult.value;
-        const loadedUnits = response.units;
+        const loadedUnits = sortUnitsByLanguage(response.units, selectedLanguage);
         setUnits(loadedUnits);
         if (response.diagnostics && response.diagnostics.length > 0) {
           setRuntimeDiagnostics(response.diagnostics);
@@ -742,7 +967,7 @@ export default function Read({
       cancelled = true;
       controller.abort();
     };
-  }, [activeProviderId, activeMediaId, initialUnitId]);
+  }, [activeProviderId, activeMediaId, initialUnitId, selectedMirrorId, selectedLanguage]);
 
   // Busca as páginas do capítulo selecionado e restaura a página salva.
   useEffect(() => {
@@ -757,7 +982,10 @@ export default function Read({
     setPagesError(null);
     setResolvedPages([]);
 
-    getPagesResponse(activeProviderId, selectedChapterId, controller.signal)
+    getPagesResponse(activeProviderId, selectedChapterId, controller.signal, {
+      mirror: selectedMirrorId,
+      language: selectedLanguage || null,
+    })
       .then(async (response) => {
         if (cancelled || controller.signal.aborted) {
           return;
@@ -814,7 +1042,54 @@ export default function Read({
       cancelled = true;
       controller.abort();
     };
-  }, [activeProviderId, selectedChapterId, pagesReloadToken]);
+  }, [activeProviderId, selectedChapterId, pagesReloadToken, selectedMirrorId, selectedLanguage]);
+
+  // Acompanha downloads relevantes (livro/mangá) para transformar "Baixar" em
+  // "Abrir offline" assim que o arquivo concluir.
+  useEffect(() => {
+    if (!details) {
+      return;
+    }
+    if (
+      details.media_type !== "book" &&
+      details.media_type !== "manga" &&
+      details.media_type !== "manhwa"
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let timer: number | undefined;
+    const itemId = details.id;
+    const itemTitle = details.title;
+    const load = async () => {
+      try {
+        const list = await getDownloads();
+        if (cancelled) {
+          return;
+        }
+        setDownloadRecords(list);
+        const hasActiveRelevant = list.some(
+          (record) =>
+            isActiveDownload(record) &&
+            (record.metadata?.item_id === itemId || record.title === itemTitle),
+        );
+        if (hasActiveRelevant && !cancelled) {
+          timer = window.setTimeout(() => {
+            void load();
+          }, 1500);
+        }
+      } catch {
+        // Sem bloquear o leitor se a fila falhar temporariamente.
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [details, downloadsRefreshToken, bookReaderSource]);
 
   const totalPages = resolvedPages.length;
   const safeCurrentPage = totalPages > 0 ? clamp(currentPage, 1, totalPages) : 1;
@@ -1004,7 +1279,7 @@ export default function Read({
   };
 
   const handleSelectSource = async (nextProviderId: string) => {
-    if (nextProviderId === selectedSourceProviderId) {
+    if (nextProviderId === selectedSourceProviderId && !selectedMirrorId) {
       return;
     }
     setSourceBusy(true);
@@ -1018,7 +1293,62 @@ export default function Read({
       setResolvedPages([]);
       setPagesError(null);
       setPagesLoading(false);
+      setSelectedMirrorId(null);
       setSelectedSourceProviderId(nextProviderId);
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
+  const handleSelectMirror = async (option: ProviderMirrorOption | null) => {
+    const nextMirrorId = option?.id ?? null;
+    if (nextMirrorId === selectedMirrorId) {
+      return;
+    }
+    setSourceBusy(true);
+    try {
+      await flush();
+      if (option?.providerId) {
+        rememberPreferredSourceProvider(option.providerId);
+      }
+      setResolution(null);
+      setSelectedSourceProviderId(option?.providerId ?? null);
+      setSelectedMirrorId(nextMirrorId);
+      setUnits([]);
+      setUnitsError(null);
+      setUnitsLoading(false);
+      setSelectedChapterId(null);
+      setResolvedPages([]);
+      setPagesError(null);
+      setPagesLoading(false);
+      setRuntimeDiagnostics([]);
+      setSourcesLoading(true);
+      setSourcesError(null);
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
+  const handleSelectLanguage = async (nextLanguage: string) => {
+    const normalized = normalizeLanguage(nextLanguage);
+    if (normalized === normalizeLanguage(selectedLanguage)) {
+      return;
+    }
+    setSourceBusy(true);
+    try {
+      await flush();
+      setResolution(null);
+      setUnits([]);
+      setUnitsError(null);
+      setUnitsLoading(false);
+      setSelectedChapterId(null);
+      setResolvedPages([]);
+      setPagesError(null);
+      setPagesLoading(false);
+      setRuntimeDiagnostics([]);
+      setSelectedLanguage(normalized);
+      setSourcesLoading(true);
+      setSourcesError(null);
     } finally {
       setSourceBusy(false);
     }
@@ -1048,6 +1378,294 @@ export default function Read({
   const readingType = details && isReadingMediaType(details.media_type) ? details.media_type : "book";
   const typeLabel = details ? mediaTypeLabel(details.media_type) : "";
   const toolbarTitle = selectedChapter ? unitTitle(selectedChapter) : details?.title ?? "";
+  const isBookType = readingType === "book";
+  const isMangaType = readingType === "manga" || readingType === "manhwa";
+  const bookFormatScore = (unit: ContentUnit): number => {
+    const url = safeDownloadUrl(unit) ?? "";
+    if (!url) {
+      return 99;
+    }
+    const format = guessBookFormat(url, unitTitle(unit));
+    const scores: Record<string, number> = {
+      epub: 0,
+      pdf: 1,
+      mobi: 2,
+      azw3: 3,
+      fb2: 4,
+      cbz: 5,
+      html: 6,
+      txt: 7,
+    };
+    return scores[format] ?? 20;
+  };
+  const bookUnit = isBookType
+    ? ([...downloadUnits]
+        .filter((unit) => safeDownloadUrl(unit) !== null)
+        .sort((left, right) => bookFormatScore(left) - bookFormatScore(right))[0] ?? null)
+    : null;
+  const bookUnitUrl = bookUnit ? safeDownloadUrl(bookUnit) : null;
+  const bookFormat = guessBookFormat(
+    bookUnitUrl,
+    bookUnit ? unitTitle(bookUnit) : details?.title,
+  );
+  const relevantDownloads = details
+    ? downloadRecords.filter(
+        (record) =>
+          record.metadata?.item_id === details.id ||
+          (bookUnitUrl !== null && record.source_url === bookUnitUrl),
+      )
+    : [];
+  const completedBookDownload = isBookType
+    ? ([...relevantDownloads]
+        .filter((record) => record.status === "completed")
+        .sort((left, right) => right.created_at.localeCompare(left.created_at))[0] ?? null)
+    : null;
+  const activeBookDownload = isBookType
+    ? (relevantDownloads.find(
+        (record) => isActiveDownload(record) || record.status === "failed",
+      ) ?? null)
+    : null;
+  const selectedChapterDownload =
+    details && selectedChapterId
+      ? (downloadRecords.find(
+          (record) =>
+            record.metadata?.item_id === details.id &&
+            record.metadata?.unit_id === selectedChapterId,
+        ) ??
+        downloadRecords.find(
+          (record) =>
+            record.metadata?.unit_id === selectedChapterId && record.title === details.title,
+        ) ??
+        null)
+      : null;
+  const selectedChapterDownloadCompleted =
+    selectedChapterDownload?.status === "completed" ? selectedChapterDownload : null;
+  const selectedChapterDownloadActive =
+    selectedChapterDownload && isActiveDownload(selectedChapterDownload)
+      ? selectedChapterDownload
+      : null;
+
+  const openBookReaderStream = async () => {
+    if (!details || !bookUnitUrl || downloadActionBusy) {
+      return;
+    }
+    setDownloadActionBusy(true);
+    setDownloadActionError(null);
+    try {
+      // Stream/fetch via proxy local e abre no BookReader integrado.
+      const proxyUrl = await buildProxyUrl({ url: bookUnitUrl });
+      setBookReaderSource({
+        itemId: details.id,
+        title: details.title,
+        format: bookFormat,
+        url: proxyUrl,
+        filePath: bookUnitUrl,
+      });
+    } catch (error) {
+      setDownloadActionError(
+        errorMessage(error, "Não foi possível abrir o livro agora."),
+      );
+    } finally {
+      setDownloadActionBusy(false);
+    }
+  };
+
+  const openOfflineDownload = async (
+    record: DownloadRecord,
+    fallbackTitle?: string,
+  ) => {
+    if (downloadActionBusy) {
+      return;
+    }
+    setDownloadActionBusy(true);
+    setDownloadActionError(null);
+    try {
+      const url = await getDownloadFileUrl(record.id);
+      setBookReaderSource({
+        itemId: record.metadata?.item_id?.trim() || details?.id || record.id,
+        title: record.title || fallbackTitle || details?.title || "Livro",
+        format: guessFormatFromRecord(record),
+        url,
+        downloadId: record.id,
+        filePath: record.file_path ?? undefined,
+      });
+    } catch (error) {
+      setDownloadActionError(
+        errorMessage(error, "Não foi possível abrir o arquivo offline."),
+      );
+    } finally {
+      setDownloadActionBusy(false);
+    }
+  };
+
+  const startBookDownload = async () => {
+    if (!details || !bookUnit || !bookUnitUrl || downloadActionBusy) {
+      return;
+    }
+    setDownloadActionBusy(true);
+    setDownloadActionError(null);
+    try {
+      const record = await createDownload({
+        title: details.title,
+        media_type: details.media_type,
+        source_url: bookUnitUrl,
+        provider: activeProviderId,
+        item_id: details.id,
+        unit_id: bookUnit.id,
+        format: bookFormat,
+        source_kind: "file",
+        engine: "http",
+      });
+      setDownloadRecords((previous) => [
+        record,
+        ...previous.filter((item) => item.id !== record.id),
+      ]);
+      setDownloadsRefreshToken((token) => token + 1);
+    } catch (error) {
+      setDownloadActionError(
+        errorMessage(error, "Não foi possível iniciar o download do livro."),
+      );
+    } finally {
+      setDownloadActionBusy(false);
+    }
+  };
+
+  const startChapterDownload = async () => {
+    if (!details || !activeProviderId || !selectedChapterId || downloadActionBusy) {
+      return;
+    }
+    setDownloadActionBusy(true);
+    setDownloadActionError(null);
+    try {
+      const response = await getPagesResponse(activeProviderId, selectedChapterId, undefined, {
+        mirror: selectedMirrorId,
+        language: selectedLanguage || null,
+      });
+      const pages = response.pages
+        .map((page) => ({
+          url: page.image_url?.trim() ?? "",
+          headers: page.headers ?? {},
+        }))
+        .filter((page) => /^https?:\/\//i.test(page.url));
+      if (pages.length === 0) {
+        throw new Error("Este capítulo não possui páginas de imagem baixáveis.");
+      }
+      const unit = units.find((item) => item.id === selectedChapterId);
+      const record = await createDownload({
+        title: details.title,
+        media_type: details.media_type,
+        source_url: pages[0].url,
+        headers: pages[0].headers,
+        pages,
+        provider: activeProviderId,
+        item_id: details.id,
+        unit_id: selectedChapterId,
+        chapter_title: unit ? unitTitle(unit) : selectedChapterId,
+        source_kind: "manga",
+        engine: "manga",
+        format: "cbz",
+      });
+      setDownloadRecords((previous) => [
+        record,
+        ...previous.filter((item) => item.id !== record.id),
+      ]);
+      setDownloadsRefreshToken((token) => token + 1);
+    } catch (error) {
+      setDownloadActionError(
+        errorMessage(error, "Não foi possível baixar este capítulo."),
+      );
+    } finally {
+      setDownloadActionBusy(false);
+    }
+  };
+
+  const openSampleBook = async () => {
+    if (sampleBookBusy) {
+      return;
+    }
+    setSampleBookBusy(true);
+    setDownloadActionError(null);
+    try {
+      const { source } = await fetchSampleLocalBook();
+      setBookReaderSource(source);
+    } catch (error) {
+      setDownloadActionError(
+        errorMessage(error, "Não foi possível baixar o livro de exemplo."),
+      );
+    } finally {
+      setSampleBookBusy(false);
+    }
+  };
+
+  const searchBookByTitle = async () => {
+    if (!activeProviderId || !activeMediaId || titleFallbackBusy) {
+      return;
+    }
+    setTitleFallbackBusy(true);
+    setUnitsLoading(true);
+    setUnitsError(null);
+    setDownloadActionError(null);
+    try {
+      const [unitsResult, progressResult] = await Promise.allSettled([
+        getChaptersResponse(activeProviderId, activeMediaId, undefined, {
+          language: selectedLanguage || null,
+          byTitle: true,
+        }),
+        getProgressForMedia(activeMediaId),
+      ]);
+      if (progressResult.status === "fulfilled") {
+        savedProgressRef.current = progressResult.value;
+      }
+      if (unitsResult.status !== "fulfilled") {
+        const reason = unitsResult.reason;
+        if (isAbortError(reason)) {
+          return;
+        }
+        if (reason instanceof ApiError && reason.diagnostics.length > 0) {
+          setRuntimeDiagnostics((previous) => mergeDiagnostics(previous, reason.diagnostics));
+        }
+        setUnitsError(
+          errorMessage(reason, "Não foi possível buscar o livro por título em outro espelho."),
+        );
+        return;
+      }
+      const response = unitsResult.value;
+      const loadedUnits = sortUnitsByLanguage(response.units, selectedLanguage);
+      setUnits(loadedUnits);
+      if (response.diagnostics && response.diagnostics.length > 0) {
+        setRuntimeDiagnostics((previous) =>
+          mergeDiagnostics(previous, response.diagnostics ?? []),
+        );
+      }
+      setSelectedChapterId(null);
+      setResolvedPages([]);
+      setPagesError(null);
+      setPagesLoading(false);
+      setCurrentPage(1);
+      currentPageRef.current = 1;
+      const readableUnitsForTitle = loadedUnits.filter((unit) => !isDownloadUnit(unit));
+      if (readableUnitsForTitle.length > 0) {
+        const requested =
+          initialUnitId && readableUnitsForTitle.some((unit) => unit.id === initialUnitId)
+            ? initialUnitId
+            : null;
+        const saved =
+          savedProgressRef.current.find((progress) =>
+            readableUnitsForTitle.some((unit) => unit.id === progress.unit_id),
+          )?.unit_id ?? null;
+        const chosen = requested ?? saved ?? readableUnitsForTitle[0].id;
+        setPagesLoading(true);
+        setSelectedChapterId(chosen);
+      }
+    } catch (error) {
+      setUnitsError(
+        errorMessage(error, "Não foi possível buscar o livro por título em outro espelho."),
+      );
+    } finally {
+      setUnitsLoading(false);
+      setTitleFallbackBusy(false);
+    }
+  };
 
   const backButton = (
     <button
@@ -1061,6 +1679,19 @@ export default function Read({
       Voltar
     </button>
   );
+
+  if (bookReaderSource) {
+    return (
+      <BookReader
+        key={`${bookReaderSource.itemId}:${bookReaderSource.url ?? bookReaderSource.downloadId ?? bookReaderSource.filePath ?? ""}`}
+        source={bookReaderSource}
+        onBack={() => {
+          setBookReaderSource(null);
+          setDownloadsRefreshToken((token) => token + 1);
+        }}
+      />
+    );
+  }
 
   if (detailsLoading && !details) {
     return (
@@ -1118,6 +1749,31 @@ export default function Read({
     resolution?.diagnostics ?? [],
     runtimeDiagnostics,
   );
+  const hasAlternativeSource = (resolution?.sources.length ?? 0) > 1;
+  const displayedSourcesError = sanitizeReaderError(
+    sourcesError,
+    combinedDiagnostics,
+    hasAlternativeSource,
+  );
+  const displayedUnitsError = sanitizeReaderError(
+    unitsError,
+    combinedDiagnostics,
+    hasAlternativeSource,
+  );
+  const displayedPagesError = sanitizeReaderError(
+    pagesError,
+    combinedDiagnostics,
+    hasAlternativeSource,
+  );
+  const bookFailureDetails = isBookType
+    ? describeBookMirrorFailures(combinedDiagnostics, activeMediaId ?? mediaId)
+    : [];
+  const bookUnitsErrorText =
+    isBookType && unitsError
+      ? bookFailureDetails.length > 0
+        ? `Não foi possível carregar os capítulos. ${bookFailureDetails.join("; ")}.`
+        : (displayedUnitsError ?? unitsError)
+      : (displayedUnitsError ?? unitsError);
   const hasIgnoredOff = combinedDiagnostics.some(
     (diagnostic) => diagnostic.status === "ignored_off",
   );
@@ -1140,7 +1796,7 @@ export default function Read({
         tone="error"
         icon={TriangleAlert}
         title="Não foi possível carregar as extensões de leitura"
-        description={sourcesError}
+        description={displayedSourcesError ?? sourcesError}
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
             {mentionsMirrorHint(sourcesError) && extensionsShortcut}
@@ -1206,11 +1862,36 @@ export default function Read({
         }
         description={
           providerLacksReading
-            ? `${unitsError} Escolha outra fonte de leitura acima ou instale um plugin de leitura compatível.`
-            : unitsError
+            ? `${bookUnitsErrorText ?? unitsError ?? ""} Escolha outra fonte de leitura acima ou instale um plugin de leitura compatível.`
+            : (bookUnitsErrorText ?? "Não foi possível carregar os capítulos.")
         }
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
+            {isBookType && activeProviderId && activeMediaId && (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={titleFallbackBusy || unitsLoading}
+                onClick={() => {
+                  void searchBookByTitle();
+                }}
+              >
+                {titleFallbackBusy ? (
+                  <LoaderCircle size={15} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw size={15} aria-hidden="true" />
+                )}
+                Buscar por título em outro espelho
+              </button>
+            )}
+            {isBookType && (
+              <LocalBookButton
+                onSelect={(source) => {
+                  setBookReaderSource(source);
+                }}
+                onError={setDownloadActionError}
+              />
+            )}
             {mentionsMirrorHint(unitsError) && extensionsShortcut}
             <button
               type="button"
@@ -1231,6 +1912,147 @@ export default function Read({
         title="Nenhum capítulo disponível"
         description="O provedor não retornou capítulos, páginas ou formatos para esta obra."
       />
+    );
+  } else if (isBookType && bookUnit && bookUnitUrl) {
+    const activeDownload =
+      activeBookDownload &&
+      (isActiveDownload(activeBookDownload) || activeBookDownload.status === "failed")
+        ? activeBookDownload
+        : null;
+    const progressPercent =
+      activeDownload && activeDownload.total_bytes > 0
+        ? Math.max(
+            0,
+            Math.min(
+              100,
+              (activeDownload.downloaded_bytes / activeDownload.total_bytes) * 100,
+            ),
+          )
+        : 0;
+    readerContent = (
+      <section className="panel p-5 sm:p-6" aria-label="Opções do livro">
+        <div className="flex items-start gap-3">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded border border-white/80 bg-white/[0.06] text-white">
+            <BookOpen size={20} aria-hidden="true" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-bold text-white">
+              {completedBookDownload
+                ? "Livro disponível offline"
+                : "Ler agora ou baixar para ler offline"}
+            </h2>
+            <p className="mt-1 text-sm leading-relaxed text-white/65">
+              {completedBookDownload
+                ? "O arquivo já está salvo no dispositivo. Abra direto no leitor integrado, sem precisar de internet."
+                : "O leitor integrado abre EPUB, PDF, MOBI e CBZ com sumário, temas, tipografia e progresso salvo. Baixe para continuar lendo sem conexão."}
+            </p>
+            <p className="mt-2 text-[11px] font-medium uppercase tracking-wider text-white/45">
+              Formato: {bookFormat.toUpperCase()} · {unitTitle(bookUnit)}
+            </p>
+
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              {completedBookDownload ? (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={downloadActionBusy}
+                  onClick={() => {
+                    void openOfflineDownload(completedBookDownload);
+                  }}
+                >
+                  {downloadActionBusy ? (
+                    <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Download size={16} aria-hidden="true" />
+                  )}
+                  Abrir offline
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className={completedBookDownload ? "btn-secondary" : "btn-primary"}
+                disabled={downloadActionBusy}
+                onClick={() => {
+                  void openBookReaderStream();
+                }}
+              >
+                {downloadActionBusy ? (
+                  <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <BookOpen size={16} aria-hidden="true" />
+                )}
+                Ler agora
+              </button>
+              {!completedBookDownload && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={
+                    downloadActionBusy ||
+                    Boolean(activeDownload && isActiveDownload(activeDownload))
+                  }
+                  onClick={() => {
+                    void startBookDownload();
+                  }}
+                >
+                  {activeDownload && isActiveDownload(activeDownload) ? (
+                    <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Download size={16} aria-hidden="true" />
+                  )}
+                  {activeDownload && isActiveDownload(activeDownload)
+                    ? "Baixando..."
+                    : activeDownload?.status === "failed"
+                      ? "Tentar baixar novamente"
+                      : "Baixar"}
+                </button>
+              )}
+              {completedBookDownload && (
+                <span className="inline-flex min-h-10 items-center gap-1.5 rounded-sm border border-white bg-white px-3 text-xs font-bold uppercase tracking-wider text-black">
+                  {formatDownloadBytes(
+                    Math.max(
+                      completedBookDownload.total_bytes,
+                      completedBookDownload.downloaded_bytes,
+                    ),
+                  )}
+                </span>
+              )}
+            </div>
+
+            {activeDownload && isActiveDownload(activeDownload) && (
+              <div className="mt-4" aria-live="polite">
+                <div className="flex items-center justify-between text-xs text-white/70">
+                  <span>{downloadStatusLabel(activeDownload.status)}</span>
+                  <span className="tabular-nums">
+                    {formatDownloadBytes(activeDownload.downloaded_bytes)}
+                    {activeDownload.total_bytes > 0
+                      ? ` / ${formatDownloadBytes(activeDownload.total_bytes)}`
+                      : ""}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-2 w-full overflow-hidden rounded-sm border border-white/40 bg-white/[0.04]">
+                  <div
+                    className="h-full bg-white transition-[width] duration-300"
+                    style={{ width: `${progressPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {activeDownload?.status === "failed" && activeDownload.error && (
+              <p className="mt-3 text-xs text-white/70" role="alert">
+                Falha no download: {activeDownload.error}
+              </p>
+            )}
+            {downloadActionError && (
+              <p className="mt-3 flex items-start gap-1.5 text-xs text-white/80" role="alert">
+                <CircleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                {downloadActionError}
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
     );
   } else if (readableUnits.length === 0) {
     const safeDownloads = downloadUnits
@@ -1275,7 +2097,7 @@ export default function Read({
         tone="error"
         icon={TriangleAlert}
         title="Não foi possível carregar as páginas"
-        description={pagesError}
+        description={displayedPagesError ?? pagesError}
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
             {mentionsMirrorHint(pagesError) && extensionsShortcut}
@@ -1447,7 +2269,7 @@ export default function Read({
   );
 
   const sourceSelector =
-    resolution && resolution.sources.length > 0 ? (
+    resolution && (resolution.sources.length > 0 || mirrorOptions.length > 0) ? (
       <SourceSelector
         label="Fonte de leitura"
         description={
@@ -1460,13 +2282,58 @@ export default function Read({
         onSelect={(nextProviderId) => {
           void handleSelectSource(nextProviderId);
         }}
+        mirrorOptions={mirrorOptions}
+        selectedMirrorId={selectedMirrorId}
+        onSelectMirror={(option) => {
+          void handleSelectMirror(option);
+        }}
+        activeLabel={activeMirrorLabel}
         busy={sourceBusy}
       />
     ) : null;
 
+  const languageSelector = (
+    <section className="panel p-4 sm:p-5" aria-label="Filtro de idioma">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-sm font-bold uppercase tracking-wider text-white/85">Idioma</h2>
+          <p className="mt-1 text-xs leading-relaxed text-white/55">
+            Prioriza resultados e capítulos no idioma escolhido e propaga o filtro aos provedores
+            que suportam idioma (Open Library, Archive, LibGen, Comick).
+          </p>
+        </div>
+        <label className="relative min-w-[12rem]">
+          <span className="sr-only">Selecionar idioma</span>
+          <select
+            value={normalizeLanguage(selectedLanguage)}
+            onChange={(event) => {
+              void handleSelectLanguage(event.target.value);
+            }}
+            aria-label="Idioma"
+            disabled={sourceBusy}
+            className="h-11 w-full appearance-none rounded border border-white/80 bg-black/80 pl-3.5 pr-9 text-sm font-semibold text-white outline-none transition hover:border-white focus:border-white disabled:opacity-50"
+          >
+            {LANGUAGE_OPTIONS.map((option) => (
+              <option key={option.value || "all"} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <ChevronDown
+            size={16}
+            className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-white/50"
+            aria-hidden="true"
+          />
+        </label>
+      </div>
+    </section>
+  );
+
   const diagnosticsPanel = resolution ? (
     <SourceDiagnosticsPanel
       diagnostics={combinedDiagnostics}
+      activeLabel={activeMirrorLabel}
+      activeMirrorId={selectedMirrorId}
       emptyMessage="Os espelhos das extensões de leitura aparecerão aqui durante a busca por páginas."
     />
   ) : null;
@@ -1514,8 +2381,43 @@ export default function Read({
         <p className="mt-2.5 line-clamp-3 max-w-4xl text-sm leading-relaxed text-white/65 lg:hidden">
           {details.synopsis?.trim() || "Sem sinopse disponível para este título."}
         </p>
+        {details.cache_warning?.trim() && (
+          <p
+            role="status"
+            className="mt-2.5 inline-flex max-w-2xl items-start gap-2 rounded-sm border border-white/50 bg-white/[0.04] px-3 py-2 text-xs leading-relaxed text-white/75"
+          >
+            <CircleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            {details.cache_warning}
+          </p>
+        )}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <LocalBookButton
+            onSelect={(source) => {
+              setBookReaderSource(source);
+            }}
+            onError={setDownloadActionError}
+          />
+          {isBookType && (
+            <button
+              type="button"
+              className="btn-secondary min-h-11 px-3.5 text-xs"
+              disabled={sampleBookBusy}
+              onClick={() => {
+                void openSampleBook();
+              }}
+            >
+              {sampleBookBusy ? (
+                <LoaderCircle size={15} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <BookOpen size={15} aria-hidden="true" />
+              )}
+              Baixar e testar livro de exemplo
+            </button>
+          )}
+        </div>
       </header>
 
+      {languageSelector && <div className="mb-4">{languageSelector}</div>}
       {sourceSelector && <div className="mb-4">{sourceSelector}</div>}
       {diagnosticsPanel && <div className="mb-4">{diagnosticsPanel}</div>}
 
@@ -1589,6 +2491,52 @@ export default function Read({
                   </span>
                 </span>
 
+                {isMangaType && selectedChapterId && (
+                  <>
+                    {selectedChapterDownloadCompleted ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void openOfflineDownload(selectedChapterDownloadCompleted);
+                        }}
+                        disabled={downloadActionBusy}
+                        className="btn-primary min-h-11 px-3 text-xs"
+                        title="Abrir capítulo baixado no leitor offline"
+                      >
+                        {downloadActionBusy ? (
+                          <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Download size={14} aria-hidden="true" />
+                        )}
+                        Abrir offline
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void startChapterDownload();
+                        }}
+                        disabled={downloadActionBusy || Boolean(selectedChapterDownloadActive)}
+                        className="btn-secondary min-h-11 px-3 text-xs"
+                        title="Baixar este capítulo para leitura offline"
+                      >
+                        {downloadActionBusy ||
+                        selectedChapterDownloadActive?.status === "downloading" ||
+                        selectedChapterDownloadActive?.status === "queued" ? (
+                          <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Download size={14} aria-hidden="true" />
+                        )}
+                        {selectedChapterDownloadActive
+                          ? downloadStatusLabel(selectedChapterDownloadActive.status)
+                          : selectedChapterDownload?.status === "failed"
+                            ? "Tentar baixar"
+                            : "Baixar"}
+                      </button>
+                    )}
+                  </>
+                )}
+
                 {hasTextPages && totalPages > 0 && (
                   <div
                     role="group"
@@ -1654,6 +2602,35 @@ export default function Read({
                   Role para ler; a página atual é detectada automaticamente.
                 </span>
               )}
+            </div>
+          )}
+
+          {(downloadActionError || (isMangaType && selectedChapterDownloadActive)) && (
+            <div
+              className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-white/50 bg-white/[0.04] px-3 py-2 text-xs text-white/80"
+              role={downloadActionError ? "alert" : "status"}
+              aria-live="polite"
+            >
+              {downloadActionError ? (
+                <span className="inline-flex items-start gap-1.5">
+                  <CircleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                  {downloadActionError}
+                </span>
+              ) : selectedChapterDownloadActive ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <LoaderCircle
+                    size={14}
+                    className={cn(
+                      selectedChapterDownloadActive.status !== "failed" && "animate-spin",
+                    )}
+                    aria-hidden="true"
+                  />
+                  Capítulo {downloadStatusLabel(selectedChapterDownloadActive.status).toLowerCase()}
+                  {selectedChapterDownloadActive.total_bytes > 0
+                    ? ` · ${formatDownloadBytes(selectedChapterDownloadActive.downloaded_bytes)} / ${formatDownloadBytes(selectedChapterDownloadActive.total_bytes)}`
+                    : ""}
+                </span>
+              ) : null}
             </div>
           )}
 

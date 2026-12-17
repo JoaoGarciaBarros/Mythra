@@ -477,6 +477,17 @@ input[type="range"].mythra-range:focus-visible::-webkit-slider-thumb {
   text-align: left;
 }
 
+/* Leitor de livros integrado (foliate-js + pdf.js) */
+foliate-view {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.book-reader iframe {
+  border: 0;
+}
+
 /* Área segura para a navegação inferior em WebViews/Android. */
 .pb-safe {
   padding-bottom: var(--safe-bottom);

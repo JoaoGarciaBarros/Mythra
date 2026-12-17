@@ -3,7 +3,7 @@
   "name": "Livros & HQs",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Livros & Quadrinhos PT-BR/EN: busca e leitura via Open Library, Internet Archive (busca JSON e PDF direto), Gutendex, Standard Ebooks (HTML/CSS) e Google Books mantido desativado por quota/HTTP 429.",
+  "description": "Nicho Livros & Quadrinhos PT-BR/EN: Open Library, Internet Archive (busca JSON com cláusula de idioma opcional + PDF direto), Standard Ebooks (HTML/CSS) e LibGen/libgen.la (busca HTML regex, detalhes e download PDF/EPUB via /ads.php -> /get.php -> booksdl.lc) ativos. Google Books (HTTP 429), libgen.is (DNS/timeout) e Z-Library (DiamWall HTTP 513/517) desativados.",
   "capabilities": [
     "metadata",
     "reading"
@@ -19,18 +19,18 @@
       "name": "openlibrary",
       "enabled": true,
       "validation_status": "validated",
-      "last_validated_at": "2026-12-16T18:40:11.275Z",
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
       "media_types": [
         "book"
       ],
-      "url_template": "https://openlibrary.org/search.json?q={query}&limit=20",
+      "url_template": "https://openlibrary.org/search.json?q={query}&limit=20&language={language_iso}",
       "endpoints": {
         "search": {
           "fallbacks": [
             {
-              "url_template": "https://openlibrary.org/search.json?q={query}&limit=20",
+              "url_template": "https://openlibrary.org/search.json?q={query}&limit=20&language={language_iso}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "json_path",
                 "root_path": "/docs",
@@ -40,7 +40,8 @@
                   "synopsis": "first_sentence.0",
                   "id": "key",
                   "external_ids.openlibrary": "key",
-                  "external_ids.ia": "ia.0"
+                  "external_ids.ia": "ia.0",
+                  "language": "language.0"
                 }
               }
             }
@@ -51,7 +52,7 @@
             {
               "url_template": "https://openlibrary.org/search.json?q={id}&limit=1",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "json_path",
                 "root_path": "/docs",
@@ -61,30 +62,66 @@
                   "id": "key",
                   "synopsis": "first_sentence.0",
                   "poster_url": "https://covers.openlibrary.org/b/id/{cover_i}-L.jpg",
-                  "external_ids.openlibrary": "key"
+                  "external_ids.openlibrary": "key",
+                  "language": "language.0"
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://archive.org/metadata/{ia_id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/files",
+                "fields": {
+                  "id": "name",
+                  "title": "name",
+                  "download_url": "https://archive.org/download/{metadata.identifier}/{name}"
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://archive.org/download/{ia_id}/{ia_id}.pdf",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "(?s)(?P<content>%PDF-.{0,2048})",
+                "fields": {
+                  "content": "content"
                 }
               }
             }
           ]
         }
-      }
+      },
+      "note": "Teste real com fallback DoH: openlibrary.org/search.json respondeu HTTP 200 (frankenstein, 3.410 resultados); &language={language_iso} é omitido quando vazio/Todos; validação com timeout 15s + 1 retry de 500ms."
     },
     {
       "id": "archive",
       "name": "archive",
       "enabled": true,
-      "validation_status": "pending",
+      "validation_status": "validated",
       "media_types": [
         "book"
       ],
-      "url_template": "https://archive.org/advancedsearch.php?q={query}&output=json",
+      "url_template": "https://archive.org/advancedsearch.php?q={query}%20AND%20language%3A%28{language_name}%29&output=json",
       "endpoints": {
         "search": {
           "fallbacks": [
             {
-              "url_template": "https://archive.org/advancedsearch.php?q={query}&output=json",
+              "url_template": "https://archive.org/advancedsearch.php?q={query}%20AND%20language%3A%28{language_name}%29&output=json",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 12000,
               "extractor": {
                 "type": "json_path",
                 "root_path": "/response/docs",
@@ -92,7 +129,8 @@
                   "external_ids.ia": "identifier",
                   "id": "identifier",
                   "poster_url": "https://archive.org/services/img/{identifier}",
-                  "title": "title"
+                  "title": "title",
+                  "language": "language"
                 }
               }
             }
@@ -103,7 +141,7 @@
             {
               "url_template": "https://archive.org/metadata/{id}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 12000,
               "extractor": {
                 "type": "json_path",
                 "root_path": "",
@@ -123,7 +161,7 @@
             {
               "url_template": "https://archive.org/metadata/{id}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 12000,
               "extractor": {
                 "type": "json_path",
                 "root_path": "/files",
@@ -141,7 +179,7 @@
             {
               "url_template": "https://archive.org/download/{ia_id}/{ia_id}.pdf",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 12000,
               "extractor": {
                 "type": "regex",
                 "pattern": "(?s)(?P<content>%PDF-.{0,2048})",
@@ -152,65 +190,15 @@
             }
           ]
         }
-      }
-    },
-    {
-      "id": "gutendex",
-      "name": "gutendex",
-      "enabled": true,
-      "validation_status": "pending",
-      "media_types": [
-        "book"
-      ],
-      "url_template": "https://gutendex.com/books?search={query}",
-      "endpoints": {
-        "search": {
-          "fallbacks": [
-            {
-              "url_template": "https://gutendex.com/books?search={query}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "json_path",
-                "root_path": "/results",
-                "fields": {
-                  "id": "id",
-                  "title": "title",
-                  "poster_url": "/formats/image~1jpeg",
-                  "synopsis": "subjects.0",
-                  "external_ids.gutendex": "id"
-                }
-              }
-            }
-          ]
-        },
-        "details": {
-          "fallbacks": [
-            {
-              "url_template": "https://gutendex.com/books/{id}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "json_path",
-                "root_path": "",
-                "fields": {
-                  "id": "id",
-                  "title": "title",
-                  "poster_url": "/formats/image~1jpeg",
-                  "synopsis": "subjects.0",
-                  "external_ids.gutendex": "id"
-                }
-              }
-            }
-          ]
-        }
-      }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "note": "Teste real com fallback DoH: cláusula AND language:({language_name}) é omitida quando o idioma está vazio/Todos; URL de teste fixa https://archive.org/advancedsearch.php?q=dom+casmurro&rows=5&output=json respondeu HTTP 200; busca canônica frankenstein também respondeu HTTP 200."
     },
     {
       "id": "standardebooks",
       "name": "standardebooks",
       "enabled": true,
-      "validation_status": "pending",
+      "validation_status": "validated",
       "media_types": [
         "book"
       ],
@@ -309,13 +297,15 @@
             }
           ]
         }
-      }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "note": "Teste real com DoH: standardebooks.org/ebooks?query=frankenstein respondeu HTTP 200 com HTML de resultados; mantido ativo/validado."
     },
     {
       "id": "google-books",
       "name": "google-books",
       "enabled": false,
-      "validation_status": "pending",
+      "validation_status": "failed",
       "note": "Desativado: API pública retorna HTTP 429 (quota) com frequência; habilite manualmente se possuir chave.",
       "media_types": [
         "book"
@@ -357,6 +347,273 @@
                   "title": "volumeInfo.title",
                   "external_ids.google": "id",
                   "id": "id"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "last_error": "HTTP 429"
+    },
+    {
+      "id": "libgen",
+      "name": "libgen",
+      "enabled": true,
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://libgen.la/index.php?req={query}&columns%5B%5D=t&columns%5B%5D=a&columns%5B%5D=s&columns%5B%5D=y&columns%5B%5D=p&columns%5B%5D=i&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&topics%5B%5D=l&topics%5B%5D=c&topics%5B%5D=f&topics%5B%5D=a&topics%5B%5D=m&topics%5B%5D=r&topics%5B%5D=s&res=25&filesuns=all",
+      "note": "Espelho vivo LibGen validado ao vivo: libgen.la responde a busca HTML index.php?req={query}... em ~1,2–2,2 s (25 resultados; Clean Code com pdf/epub/mobi/azw3; Dom Casmurro com epub/pdf/txt, 15 em português) e /ads.php?md5={md5} em ~0,8 s; libgen.li fica como fallback (mesmo site, porém lento: 4–13 s). Filtro de idioma no servidor não funciona: language:English/Portuguese retorna 0 e lang=English/Portuguese é ignorado; o idioma é extraído por linha para o filtro/ordenação do runtime. O extrator regex da busca captura o md5 puro (id, tanto em /ads.php?md5= quanto em /get.php?md5=), título, ano e idioma; detalhes em /ads.php?md5={id} (título, capa /covers, autor, ano) e download get.php?md5=...&key=... -> HTTP 307 -> cdn2/cdn3.booksdl.lc (PDF %PDF-1.4 e EPUB PK/application/epub+zip verificados com HTTP 206). Timeout de validação 15s + retry 500ms. libgen.vg serve o mesmo site mas levou 7–17 s; libgen.is/.rs/.st expiram por timeout; libgen.gs NXDOMAIN; libgen.xyz/.pw/.me/randombook retornam página anti-bot/parking.",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://libgen.la/index.php?req={query}&columns%5B%5D=t&columns%5B%5D=a&columns%5B%5D=s&columns%5B%5D=y&columns%5B%5D=p&columns%5B%5D=i&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&topics%5B%5D=l&topics%5B%5D=c&topics%5B%5D=f&topics%5B%5D=a&topics%5B%5D=m&topics%5B%5D=r&topics%5B%5D=s&res=25&filesuns=all",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "(?s)<tr>\\s*<td>.*?href=\"edition\\.php\\?id=\\d+\"[^>]*>(?P<title>[^<]+).*?</a>.*?</td>\\s*<td>.*?</td>\\s*<td>.*?</td>\\s*<td>\\s*<nobr>(?P<year>[^<]*)</nobr>\\s*</td>\\s*<td>(?P<language>[^<]*)</td>.*?md5=(?P<id>[a-f0-9]{32}).*?</tr>",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "year": "year",
+                  "language": "language"
+                }
+              }
+            },
+            {
+              "url_template": "https://libgen.li/index.php?req={query}&columns%5B%5D=t&columns%5B%5D=a&columns%5B%5D=s&columns%5B%5D=y&columns%5B%5D=p&columns%5B%5D=i&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&topics%5B%5D=l&topics%5B%5D=c&topics%5B%5D=f&topics%5B%5D=a&topics%5B%5D=m&topics%5B%5D=r&topics%5B%5D=s&res=25&filesuns=all",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "(?s)<tr>\\s*<td>.*?href=\"edition\\.php\\?id=\\d+\"[^>]*>(?P<title>[^<]+).*?</a>.*?</td>\\s*<td>.*?</td>\\s*<td>.*?</td>\\s*<td>\\s*<nobr>(?P<year>[^<]*)</nobr>\\s*</td>\\s*<td>(?P<language>[^<]*)</td>.*?md5=(?P<id>[a-f0-9]{32}).*?</tr>",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "year": "year",
+                  "language": "language"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://libgen.la/ads.php?md5={id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "(?s)href=\"get\\.php\\?md5=(?P<id>[a-f0-9]{32})&key=[^\"]+(?:.*?<a href=\"(?P<poster_url>/(?:comics)?covers/[^\"]+\\.jpg)\")?.*?Title:\\s*(?P<title>[^<]*)<br>.*?Author\\(s\\):\\s*(?P<synopsis>[^<]*)<br>.*?Year:\\s*(?P<year>[^<]*)<br>",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "synopsis": "synopsis",
+                  "poster_url": "poster_url",
+                  "year": "year"
+                }
+              }
+            },
+            {
+              "url_template": "https://libgen.li/ads.php?md5={id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "(?s)href=\"get\\.php\\?md5=(?P<id>[a-f0-9]{32})&key=[^\"]+(?:.*?<a href=\"(?P<poster_url>/(?:comics)?covers/[^\"]+\\.jpg)\")?.*?Title:\\s*(?P<title>[^<]*)<br>.*?Author\\(s\\):\\s*(?P<synopsis>[^<]*)<br>.*?Year:\\s*(?P<year>[^<]*)<br>",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "synopsis": "synopsis",
+                  "poster_url": "poster_url",
+                  "year": "year"
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://libgen.la/ads.php?md5={id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "<a href=\"(?P<download_url>get\\.php\\?md5=(?P<id>[a-f0-9]{32})&key=[^\"]+)\"><h2>(?P<title>[^<]+)</h2></a>",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "download_url": "download_url"
+                }
+              }
+            },
+            {
+              "url_template": "https://libgen.li/ads.php?md5={id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "regex",
+                "pattern": "<a href=\"(?P<download_url>get\\.php\\?md5=(?P<id>[a-f0-9]{32})&key=[^\"]+)\"><h2>(?P<title>[^<]+)</h2></a>",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "download_url": "download_url"
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://libgen.la/ads.php?md5={unit_id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "table[width='700']",
+                "fields": {
+                  "content": {
+                    "selector": "table[width='700']",
+                    "attribute": "html"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://libgen.li/ads.php?md5={unit_id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "table[width='700']",
+                "fields": {
+                  "content": {
+                    "selector": "table[width='700']",
+                    "attribute": "html"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "libgen-is",
+      "name": "libgen.is",
+      "enabled": false,
+      "validation_status": "failed",
+      "last_error": "DNS/Conexão recusada",
+      "note": "Espelho .is solicitado na auditoria está fora do ar por timeout/DNS; o espelho vivo libgen.li/libgen.la foi cadastrado como mirror libgen.",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://libgen.is/index.php?req={query}",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://libgen.is/index.php?req={query}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "#tablelibgen tbody tr",
+                "fields": {
+                  "id": {
+                    "selector": "td:nth-child(9) a[href^='/ads.php?md5=']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "td:nth-child(1) a[href^='edition.php']"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://libgen.is{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "title"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "z-library",
+      "name": "z-library",
+      "enabled": false,
+      "validation_status": "failed",
+      "last_error": "HTTP 517",
+      "note": "Z-Library bloqueada por DiamWall (HTTP 513/517 + captcha JS; curl resetava conexão e o Chromium ficava no desafio). Sem login não foi possível verificar busca, filtro de idioma, metadados/capa nem limites de download; downloads do Z-Library exigem conta/login e cotas diárias. Mantido enabled:false.",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://z-library.sk/",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://z-library.sk/",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "title"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://z-library.sk/",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "title"
+                  }
                 }
               }
             }

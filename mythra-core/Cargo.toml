@@ -20,7 +20,8 @@ futures-util = "0.3"
 # 0.12 + rustls-tls usa rustls com o provedor `ring` e raízes webpki: sem OpenSSL
 # nem ferramentas nativas (cmake/NASM), facilitando builds Windows/Linux/Android.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "fs", "time"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "fs", "io-util", "time"] }
 
 # Serialização e erros
 serde = { version = "1", features = ["derive"] }
@@ -36,7 +37,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 
 # Leitura: sanitização de HTML de livros e extração de blocos para paginação.
-ammonia = "4.2"
 ego-tree = "0.11"
 scraper = "0.29"
 

@@ -14,6 +14,9 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, Row, Transaction};
 
 use super::{StorageRepository, StoredPluginMirror, SyncChange, SyncOrigin, SyncRecord};
+use crate::downloads::{
+    BookProgress, DownloadEngine, DownloadMetadata, DownloadRecord, DownloadStatus,
+};
 use crate::error::{MythraError, Result};
 use crate::models::{now_rfc3339, MediaItem, WatchProgress, COMPLETION_THRESHOLD};
 
@@ -80,6 +83,33 @@ CREATE TABLE IF NOT EXISTS plugin_mirrors (
     config_json       TEXT NOT NULL,
     updated_at        TEXT NOT NULL,
     PRIMARY KEY (plugin_id, mirror_id)
+);
+
+CREATE TABLE IF NOT EXISTS downloads (
+    id               TEXT PRIMARY KEY NOT NULL,
+    title            TEXT NOT NULL,
+    media_type       TEXT NOT NULL,
+    source_url       TEXT NOT NULL,
+    file_path        TEXT,
+    total_bytes      INTEGER NOT NULL DEFAULT 0,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL CHECK (status IN ('queued', 'downloading', 'paused', 'completed', 'failed')),
+    error            TEXT,
+    created_at       TEXT NOT NULL,
+    engine           TEXT NOT NULL DEFAULT 'http' CHECK (engine IN ('http', 'hls', 'manga', 'torrent')),
+    metadata_json    TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_downloads_created_at
+    ON downloads (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS book_progress (
+    item_id    TEXT PRIMARY KEY NOT NULL,
+    file_path  TEXT NOT NULL,
+    format     TEXT NOT NULL,
+    location   TEXT NOT NULL,
+    percent    REAL NOT NULL,
+    updated_at TEXT NOT NULL
 );
 "#;
 
@@ -576,6 +606,180 @@ impl StorageRepository for SqliteStorage {
         })
         .await
     }
+
+    async fn insert_download(&self, download: &DownloadRecord) -> Result<()> {
+        let record = normalize_download(download)?;
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO downloads \
+                    (id, title, media_type, source_url, file_path, total_bytes, downloaded_bytes, status, error, created_at, engine, metadata_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    record.id,
+                    record.title,
+                    record.media_type,
+                    record.source_url,
+                    record.file_path,
+                    record.total_bytes,
+                    record.downloaded_bytes,
+                    record.status.as_str(),
+                    record.error,
+                    record.created_at,
+                    record.engine.as_str(),
+                    serde_json::to_string(&record.metadata).unwrap_or_else(|_| "{}".to_owned()),
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_download(&self, download: &DownloadRecord) -> Result<()> {
+        let record = normalize_download(download)?;
+        self.run(move |connection| {
+            let affected = connection.execute(
+                "UPDATE downloads SET \
+                    title = ?2, media_type = ?3, source_url = ?4, file_path = ?5, \
+                    total_bytes = ?6, downloaded_bytes = ?7, status = ?8, error = ?9, \
+                    engine = ?10, metadata_json = ?11 \
+                 WHERE id = ?1",
+                params![
+                    record.id,
+                    record.title,
+                    record.media_type,
+                    record.source_url,
+                    record.file_path,
+                    record.total_bytes,
+                    record.downloaded_bytes,
+                    record.status.as_str(),
+                    record.error,
+                    record.engine.as_str(),
+                    serde_json::to_string(&record.metadata).unwrap_or_else(|_| "{}".to_owned()),
+                ],
+            )?;
+            if affected == 0 {
+                return Err(MythraError::NotFound(format!(
+                    "download '{}' não existe",
+                    record.id
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>> {
+        let id = id.trim().to_owned();
+        ensure_non_empty("download.id", &id)?;
+        self.run(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, title, media_type, source_url, file_path, total_bytes, \
+                        downloaded_bytes, status, error, created_at, engine, metadata_json \
+                 FROM downloads WHERE id = ?1",
+            )?;
+            let mut rows = statement.query_map(params![id], row_to_download)?;
+            match rows.next() {
+                Some(row) => Ok(Some(row?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        self.run(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, title, media_type, source_url, file_path, total_bytes, \
+                        downloaded_bytes, status, error, created_at, engine, metadata_json \
+                 FROM downloads ORDER BY created_at DESC, rowid DESC",
+            )?;
+            let rows = statement.query_map([], row_to_download)?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            Ok(items)
+        })
+        .await
+    }
+
+    async fn delete_download(&self, id: &str) -> Result<Option<DownloadRecord>> {
+        let id = id.trim().to_owned();
+        ensure_non_empty("download.id", &id)?;
+        self.run(move |connection| {
+            let existing = {
+                let mut statement = connection.prepare(
+                    "SELECT id, title, media_type, source_url, file_path, total_bytes, \
+                            downloaded_bytes, status, error, created_at, engine, metadata_json \
+                     FROM downloads WHERE id = ?1",
+                )?;
+                let mut rows = statement.query_map(params![id], row_to_download)?;
+                match rows.next() {
+                    Some(row) => Some(row?),
+                    None => None,
+                }
+            };
+            if existing.is_some() {
+                connection.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+            }
+            Ok(existing)
+        })
+        .await
+    }
+
+    async fn save_book_progress(&self, progress: &BookProgress) -> Result<BookProgress> {
+        let normalized = progress.clone().normalized()?;
+        let saved = normalized.clone();
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO book_progress (item_id, file_path, format, location, percent, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(item_id) DO UPDATE SET \
+                    file_path = excluded.file_path, \
+                    format = excluded.format, \
+                    location = excluded.location, \
+                    percent = excluded.percent, \
+                    updated_at = excluded.updated_at",
+                params![
+                    normalized.item_id,
+                    normalized.file_path,
+                    normalized.format,
+                    normalized.location,
+                    normalized.percent,
+                    normalized.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(saved)
+    }
+
+    async fn get_book_progress(&self, item_id: &str) -> Result<Option<BookProgress>> {
+        let item_id = item_id.trim().to_owned();
+        ensure_non_empty("book_progress.item_id", &item_id)?;
+        self.run(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT item_id, file_path, format, location, percent, updated_at \
+                 FROM book_progress WHERE item_id = ?1",
+            )?;
+            let mut rows = statement.query_map(params![item_id], |row| {
+                Ok(BookProgress {
+                    item_id: row.get(0)?,
+                    file_path: row.get(1)?,
+                    format: row.get(2)?,
+                    location: row.get(3)?,
+                    percent: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })?;
+            match rows.next() {
+                Some(row) => Ok(Some(row?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
 }
 
 fn configure(connection: &Connection) -> Result<()> {
@@ -590,6 +794,12 @@ fn configure(connection: &Connection) -> Result<()> {
     ensure_column(connection, "favorites", "tmdb_id", "TEXT")?;
     ensure_column(connection, "favorites", "imdb_id", "TEXT")?;
     ensure_column(connection, "favorites", "anilist_id", "TEXT")?;
+    ensure_column(
+        connection,
+        "downloads",
+        "engine",
+        "TEXT NOT NULL DEFAULT 'http'",
+    )?;
     Ok(())
 }
 
@@ -635,6 +845,41 @@ fn row_to_progress(row: &Row<'_>) -> rusqlite::Result<WatchProgress> {
         progress_seconds_or_page: row.get(2)?,
         total: row.get(3)?,
         updated_at: row.get(4)?,
+    })
+}
+
+fn normalize_download(download: &DownloadRecord) -> Result<DownloadRecord> {
+    let mut record = download.clone();
+    record.id = record.id.trim().to_owned();
+    record.title = record.title.trim().to_owned();
+    record.media_type = record.media_type.trim().to_ascii_lowercase();
+    record.source_url = record.source_url.trim().to_owned();
+    ensure_non_empty("download.id", &record.id)?;
+    ensure_non_empty("download.title", &record.title)?;
+    ensure_non_empty("download.media_type", &record.media_type)?;
+    record.total_bytes = record.total_bytes.max(0);
+    record.downloaded_bytes = record.downloaded_bytes.max(0);
+    Ok(record)
+}
+
+fn row_to_download(row: &Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    let status_raw: String = row.get(7)?;
+    let engine_raw: String = row.get(10)?;
+    let metadata_raw: String = row.get(11)?;
+    let metadata = serde_json::from_str::<DownloadMetadata>(&metadata_raw).unwrap_or_default();
+    Ok(DownloadRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        media_type: row.get(2)?,
+        source_url: row.get(3)?,
+        file_path: row.get(4)?,
+        total_bytes: row.get(5)?,
+        downloaded_bytes: row.get(6)?,
+        status: DownloadStatus::parse(&status_raw).unwrap_or(DownloadStatus::Failed),
+        error: row.get(8)?,
+        created_at: row.get(9)?,
+        engine: DownloadEngine::parse(&engine_raw).unwrap_or_default(),
+        metadata,
     })
 }
 
@@ -803,6 +1048,8 @@ mod tests {
             alternative_titles: Vec::new(),
             year: None,
             rating: None,
+            language: None,
+            cache_warning: None,
             media_type: MediaType::Movie,
             provider_id: "test".to_owned(),
         }
@@ -914,6 +1161,107 @@ mod tests {
         assert!(storage.delete_progress("m1", "u1").await.unwrap());
         assert!(!storage.delete_progress("m1", "u1").await.unwrap());
         assert_eq!(storage.get_progress("m1").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_downloads_table_gets_engine_column_with_http_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("legacy.db");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE downloads ( \
+                        id TEXT PRIMARY KEY NOT NULL, \
+                        title TEXT NOT NULL, \
+                        media_type TEXT NOT NULL, \
+                        source_url TEXT NOT NULL, \
+                        file_path TEXT, \
+                        total_bytes INTEGER NOT NULL DEFAULT 0, \
+                        downloaded_bytes INTEGER NOT NULL DEFAULT 0, \
+                        status TEXT NOT NULL, \
+                        error TEXT, \
+                        created_at TEXT NOT NULL, \
+                        metadata_json TEXT NOT NULL DEFAULT '{}' \
+                    ); \
+                    INSERT INTO downloads (id, title, media_type, source_url, status, created_at) \
+                    VALUES ('old-1', 'Antigo', 'book', 'https://example.com/a.pdf', 'completed', '2026-01-01T00:00:00Z');",
+                )
+                .unwrap();
+        }
+        let storage = SqliteStorage::open(&database).await.unwrap();
+        let record = storage.get_download("old-1").await.unwrap().unwrap();
+        assert_eq!(record.engine, DownloadEngine::Http);
+        assert_eq!(
+            storage
+                .get_download("old-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .engine
+                .as_str(),
+            "http"
+        );
+    }
+
+    #[tokio::test]
+    async fn downloads_and_book_progress_roundtrip() {
+        let storage = SqliteStorage::open_in_memory().await.unwrap();
+        let download = DownloadRecord {
+            id: "dl-1".to_owned(),
+            title: "Livro Teste".to_owned(),
+            media_type: "book".to_owned(),
+            source_url: "https://example.com/livro.pdf".to_owned(),
+            file_path: None,
+            total_bytes: 100,
+            downloaded_bytes: 25,
+            status: DownloadStatus::Downloading,
+            error: None,
+            created_at: "2026-12-17T12:00:00.000Z".to_owned(),
+            engine: DownloadEngine::Http,
+            metadata: DownloadMetadata {
+                format: Some("pdf".to_owned()),
+                ..DownloadMetadata::default()
+            },
+        };
+        storage.insert_download(&download).await.unwrap();
+        let loaded = storage.get_download("dl-1").await.unwrap().unwrap();
+        assert_eq!(loaded.status, DownloadStatus::Downloading);
+        assert_eq!(loaded.metadata.format.as_deref(), Some("pdf"));
+
+        let mut completed = loaded.clone();
+        completed.status = DownloadStatus::Completed;
+        completed.downloaded_bytes = 100;
+        completed.file_path = Some("C:/tmp/livro.pdf".to_owned());
+        storage.update_download(&completed).await.unwrap();
+        assert_eq!(storage.list_downloads().await.unwrap().len(), 1);
+        assert_eq!(
+            storage.get_download("dl-1").await.unwrap().unwrap().status,
+            DownloadStatus::Completed
+        );
+        let removed = storage.delete_download("dl-1").await.unwrap().unwrap();
+        assert_eq!(removed.title, "Livro Teste");
+        assert!(storage.list_downloads().await.unwrap().is_empty());
+
+        let progress = BookProgress {
+            item_id: "book-1".to_owned(),
+            file_path: "C:/tmp/livro.pdf".to_owned(),
+            format: "PDF".to_owned(),
+            location: "page:12".to_owned(),
+            percent: 42.5,
+            updated_at: String::new(),
+        };
+        let saved = storage.save_book_progress(&progress).await.unwrap();
+        assert_eq!(saved.format, "pdf");
+        assert_eq!(saved.percent, 42.5);
+        assert!(!saved.updated_at.is_empty());
+        let stored = storage.get_book_progress("book-1").await.unwrap().unwrap();
+        assert_eq!(stored.location, "page:12");
+        assert!(storage
+            .get_book_progress("missing")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

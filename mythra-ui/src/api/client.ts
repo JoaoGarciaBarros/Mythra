@@ -21,8 +21,12 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
+  BookProgress,
   ChaptersResponse,
   ContentUnit,
+  CreateDownloadPayload,
+  DownloadRecord,
+  DownloadsResponse,
   EpisodesResponse,
   FavoritesResponse,
   HealthResponse,
@@ -438,7 +442,32 @@ export function getProviders(signal?: AbortSignal): Promise<ProviderCatalog> {
 export interface SearchMediaOptions {
   /** Quando informado, consulta apenas esses provedores (`?provider=id1,id2`). */
   providerIds?: string[];
+  /** Idioma preferido (`pt-BR`, `en`, `es`, `ja`). */
+  language?: string | null;
   signal?: AbortSignal;
+}
+
+export interface ActionRequestOptions {
+  /** Espelho/sub-provedor escolhido manualmente (`?mirror=`). */
+  mirror?: string | null;
+  /** Idioma preferido (`?lang=`). */
+  language?: string | null;
+  /** Força busca por título em outro espelho (capítulos de livros). */
+  byTitle?: boolean;
+}
+
+function appendActionOptions(search: URLSearchParams, options?: ActionRequestOptions): void {
+  const mirror = options?.mirror?.trim();
+  if (mirror) {
+    search.set("mirror", mirror);
+  }
+  const language = options?.language?.trim();
+  if (language) {
+    search.set("lang", language);
+  }
+  if (options?.byTitle) {
+    search.set("by_title", "true");
+  }
 }
 
 export async function searchMedia(
@@ -453,6 +482,9 @@ export async function searchMedia(
   }
   if (options.providerIds && options.providerIds.length > 0) {
     search.set("provider", options.providerIds.join(","));
+  }
+  if (options.language && options.language.trim()) {
+    search.set("lang", options.language.trim());
   }
   const response = await request<SearchResponse>(`/api/search?${search.toString()}`, {
     signal: options.signal,
@@ -480,11 +512,13 @@ export function resolveSources(
   id: string,
   preferredProvider?: string | null,
   signal?: AbortSignal,
+  options: ActionRequestOptions = {},
 ): Promise<SourceResolution> {
   const query = new URLSearchParams();
   if (preferredProvider && preferredProvider.trim()) {
     query.set("preferred", preferredProvider.trim());
   }
+  appendActionOptions(query, options);
   const suffix = query.toString() ? `?${query.toString()}` : "";
   return request<SourceResolution>(
     `/api/sources/${encodeURIComponent(provider)}/${encodeURIComponent(id)}${suffix}`,
@@ -519,9 +553,13 @@ export function getStreamsResponse(
   provider: string,
   episodeId: string,
   signal?: AbortSignal,
+  options: ActionRequestOptions = {},
 ): Promise<StreamsResponse> {
+  const query = new URLSearchParams();
+  appendActionOptions(query, options);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
   return request<StreamsResponse>(
-    `/api/streams/${encodeURIComponent(provider)}/${encodeURIComponent(episodeId)}`,
+    `/api/streams/${encodeURIComponent(provider)}/${encodeURIComponent(episodeId)}${suffix}`,
     { signal },
   );
 }
@@ -555,9 +593,13 @@ export function getChaptersResponse(
   provider: string,
   id: string,
   signal?: AbortSignal,
+  options: ActionRequestOptions = {},
 ): Promise<ChaptersResponse> {
+  const query = new URLSearchParams();
+  appendActionOptions(query, options);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
   return request<ChaptersResponse>(
-    `/api/chapters/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
+    `/api/chapters/${encodeURIComponent(provider)}/${encodeURIComponent(id)}${suffix}`,
     { signal },
   );
 }
@@ -566,9 +608,13 @@ export function getPagesResponse(
   provider: string,
   chapterId: string,
   signal?: AbortSignal,
+  options: ActionRequestOptions = {},
 ): Promise<PagesResponse> {
+  const query = new URLSearchParams();
+  appendActionOptions(query, options);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
   return request<PagesResponse>(
-    `/api/pages/${encodeURIComponent(provider)}/${encodeURIComponent(chapterId)}`,
+    `/api/pages/${encodeURIComponent(provider)}/${encodeURIComponent(chapterId)}${suffix}`,
     { signal },
   );
 }
@@ -615,6 +661,53 @@ export function saveProgress(
   return request<WatchProgress>("/api/progress", {
     method: "POST",
     body: JSON.stringify(payload),
+    keepalive: options.keepalive ?? false,
+  });
+}
+
+/* ------------------------------------------------------------------------- */
+/* Downloads offline + progresso do leitor de livros                         */
+/* ------------------------------------------------------------------------- */
+
+export async function getDownloads(signal?: AbortSignal): Promise<DownloadRecord[]> {
+  const response = await request<DownloadsResponse>("/api/downloads", { signal });
+  return response.downloads;
+}
+
+export function createDownload(payload: CreateDownloadPayload): Promise<DownloadRecord> {
+  return request<DownloadRecord>("/api/downloads", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteDownload(id: string, removeFile = true): Promise<void> {
+  const query = buildQuery({ remove_file: removeFile ? "true" : "false" });
+  return request<void>(`/api/downloads/${encodeURIComponent(id)}${query}`, {
+    method: "DELETE",
+  });
+}
+
+export async function getDownloadFileUrl(id: string): Promise<string> {
+  const baseUrl = await resolveApiBaseUrl();
+  return `${baseUrl}/api/downloads/${encodeURIComponent(id)}/file`;
+}
+
+export async function getBookProgress(
+  itemId: string,
+  signal?: AbortSignal,
+): Promise<BookProgress | null> {
+  const encoded = encodeURIComponent(itemId);
+  return request<BookProgress | null>(`/api/books/progress/${encoded}`, { signal });
+}
+
+export function saveBookProgress(
+  progress: BookProgress,
+  options: { keepalive?: boolean } = {},
+): Promise<BookProgress> {
+  return request<BookProgress>("/api/books/progress", {
+    method: "POST",
+    body: JSON.stringify(progress),
     keepalive: options.keepalive ?? false,
   });
 }
@@ -766,6 +859,14 @@ export function deletePluginMirror(
   return request<InstalledPluginInfo>(
     `/api/plugins/${encodeURIComponent(pluginId)}/mirrors/${encodeURIComponent(mirrorId)}`,
     { method: "DELETE" },
+  );
+}
+
+/** Limpa `deleted_mirrors` e restaura os espelhos oficiais padrão do plugin. */
+export function restoreDefaultMirrors(pluginId: string): Promise<InstalledPluginInfo> {
+  return request<InstalledPluginInfo>(
+    `/api/plugins/${encodeURIComponent(pluginId)}/mirrors/restore`,
+    { method: "POST", body: JSON.stringify({}) },
   );
 }
 
@@ -1003,7 +1104,7 @@ export function rememberMediaProvider(mediaId: string, providerId: string): void
 
 /**
  * Descobre o provedor de uma mídia: primeiro pelo mapa local, depois pelo
- * prefixo do ID (ex.: `gutendex:84` → `gutendex`).
+ * prefixo do ID (ex.: `anilist:154587` → `anilist`).
  */
 export function inferProviderId(mediaId: string): string {
   const remembered = readProviderMap()[mediaId];

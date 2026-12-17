@@ -24,6 +24,7 @@ pub use sqlite::SqliteStorage;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::downloads::{BookProgress, DownloadRecord};
 use crate::error::Result;
 use crate::models::{MediaItem, WatchProgress};
 
@@ -175,4 +176,25 @@ pub trait StorageRepository: Send + Sync {
 
     /// Lista os espelhos persistidos de um plugin em ordem determinística.
     async fn list_plugin_mirrors(&self, plugin_id: &str) -> Result<Vec<StoredPluginMirror>>;
+
+    /// Insere um novo download na fila.
+    async fn insert_download(&self, download: &DownloadRecord) -> Result<()>;
+
+    /// Atualiza o estado/progresso de um download existente.
+    async fn update_download(&self, download: &DownloadRecord) -> Result<()>;
+
+    /// Recupera um download pelo id.
+    async fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>>;
+
+    /// Lista downloads do mais recente para o mais antigo.
+    async fn list_downloads(&self) -> Result<Vec<DownloadRecord>>;
+
+    /// Remove um download; retorna o registro removido se existia.
+    async fn delete_download(&self, id: &str) -> Result<Option<DownloadRecord>>;
+
+    /// Salva/atualiza o progresso de leitura de um livro.
+    async fn save_book_progress(&self, progress: &BookProgress) -> Result<BookProgress>;
+
+    /// Lê o progresso de leitura salvo de um livro.
+    async fn get_book_progress(&self, item_id: &str) -> Result<Option<BookProgress>>;
 }

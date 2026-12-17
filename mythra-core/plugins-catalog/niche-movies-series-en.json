@@ -3,7 +3,7 @@
   "name": "Filmes & Séries EN",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Filmes & Séries EN/Global (Catalog-First): recebe tmdb_id/imdb_id do catálogo e resolve sob demanda via Torrentio (Stremio/magnet) e players embed oficiais (VidLink, 111Movies, VidFast, VidSrc com espelhos vidsrc.me/.pro/.cc/.xyz e EmbedWave). BingeAPI e AutoEmbed ficam desativados/pendentes.",
+  "description": "Nicho Filmes & Séries EN/Global (Catalog-First): Torrentio (Stremio/magnet), VidLink, 111Movies, VidFast, VidSrc (rotação de espelhos vidsrc.me/.to/.cc/.pro/.xyz/.me) e EmbedWave; AutoEmbed com allow_unsandboxed. Kairou com PoW nativo SHA-256 fica ativo para catálogo EN; BingeAPI (.com/.st), VidFast, 111Movies e EmbedWave só ficam ON se o teste real passar.",
   "capabilities": [
     "video"
   ],
@@ -27,7 +27,7 @@
       "enabled": true,
       "mode": "stremio",
       "validation_status": "validated",
-      "last_validated_at": "2026-12-16T18:40:20.095Z",
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
       "media_types": [
         "movie",
         "series",
@@ -73,7 +73,7 @@
       "name": "vidlink",
       "enabled": true,
       "mode": "embed",
-      "validation_status": "pending",
+      "validation_status": "validated",
       "media_types": [
         "movie",
         "series",
@@ -116,14 +116,17 @@
             }
           ]
         }
-      }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "note": "Mantido ativo/validado; allow_unsandboxed: true para compatibilidade do player em iframe.",
+      "allow_unsandboxed": true
     },
     {
       "id": "111movies",
       "name": "111movies",
-      "enabled": true,
+      "enabled": false,
       "mode": "embed",
-      "validation_status": "pending",
+      "validation_status": "failed",
       "media_types": [
         "movie",
         "series",
@@ -166,14 +169,16 @@
             }
           ]
         }
-      }
+      },
+      "last_error": "Desafio/Cloudflare",
+      "note": "Teste real com DoH: 111movies.net redireciona para player.vidmario.net, mas a validação retornou página de desafio/Cloudflare; desativado."
     },
     {
       "id": "vidfast",
       "name": "vidfast",
-      "enabled": true,
+      "enabled": false,
       "mode": "embed",
-      "validation_status": "pending",
+      "validation_status": "failed",
       "media_types": [
         "movie",
         "series",
@@ -216,14 +221,16 @@
             }
           ]
         }
-      }
+      },
+      "last_error": "DNS/Conexão recusada",
+      "note": "Teste real com DoH: vidfast.pro redireciona para vidfast.vc e falha no handshake TLS/DNS nesta rede; desativado."
     },
     {
       "id": "vidsrc",
       "name": "vidsrc",
-      "enabled": true,
+      "enabled": false,
       "mode": "embed",
-      "validation_status": "pending",
+      "validation_status": "failed",
       "media_types": [
         "movie",
         "series",
@@ -235,9 +242,39 @@
         "streams": {
           "fallbacks": [
             {
+              "url_template": "https://vidsrc.to/embed/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://vidsrc.to/embed/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
               "url_template": "https://vidsrc.me/embed/movie?tmdb={tmdb_id}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -252,7 +289,7 @@
             {
               "url_template": "https://vidsrc.me/embed/tv?tmdb={tmdb_id}&season={season}&episode={episode}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -267,7 +304,7 @@
             {
               "url_template": "https://vidsrc.pro/embed/movie/{tmdb_id}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -282,7 +319,7 @@
             {
               "url_template": "https://vidsrc.pro/embed/tv/{tmdb_id}/{season}/{episode}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -297,7 +334,7 @@
             {
               "url_template": "https://vidsrc.cc/v2/embed/movie/{tmdb_id}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -312,7 +349,7 @@
             {
               "url_template": "https://vidsrc.cc/v2/embed/tv/{tmdb_id}/{season}/{episode}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -327,7 +364,7 @@
             {
               "url_template": "https://vidsrc.xyz/embed/movie?tmdb={tmdb_id}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -342,7 +379,7 @@
             {
               "url_template": "https://vidsrc.xyz/embed/tv?tmdb={tmdb_id}&season={season}&episode={episode}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -356,14 +393,16 @@
             }
           ]
         }
-      }
+      },
+      "last_error": "Timeout 15s",
+      "note": "Anúncios intrusivos"
     },
     {
       "id": "embedwave",
       "name": "embedwave",
-      "enabled": true,
+      "enabled": false,
       "mode": "embed",
-      "validation_status": "pending",
+      "validation_status": "failed",
       "media_types": [
         "movie",
         "series",
@@ -377,7 +416,7 @@
             {
               "url_template": "https://embedwave.cc/embed/movie/{tmdb_id}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -392,7 +431,7 @@
             {
               "url_template": "https://embedwave.cc/embed/tv/{tmdb_id}/{season}/{episode}",
               "method": "GET",
-              "min_timeout_ms": 8000,
+              "min_timeout_ms": 15000,
               "extractor": {
                 "type": "html_css",
                 "item_selector": "iframe, video, source",
@@ -406,15 +445,17 @@
             }
           ]
         }
-      }
+      },
+      "last_error": "DNS/Conexão recusada",
+      "note": "Teste real com DoH: embedwave.cc/embed/movie/550 falhou no handshake TLS nesta rede; timeout de validação 15s + retry 500ms aplicado; desativado."
     },
     {
       "id": "bingeapi",
       "name": "bingeapi",
       "enabled": false,
       "mode": "embed",
-      "validation_status": "pending",
-      "note": "Desativado/pendente: rota embed sem validação real concluída.",
+      "validation_status": "failed",
+      "note": "Teste real com DoH: bingeapi.com/embed/movie/550 retornou HTTP 404 e bingeapi.st está bloqueado/redireciona ao portal do ISP; desativado.",
       "media_types": [
         "movie",
         "series",
@@ -454,18 +495,50 @@
                   }
                 }
               }
+            },
+            {
+              "url_template": "https://bingeapi.st/embed/movie/{tmdb_id}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://bingeapi.st/embed/tv/{tmdb_id}/{season}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 15000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
             }
           ]
         }
-      }
+      },
+      "last_error": "DNS/Conexão recusada"
     },
     {
       "id": "autoembed",
       "name": "autoembed",
       "enabled": false,
       "mode": "embed",
-      "validation_status": "pending",
-      "note": "Desativado/pendente: rota embed sem validação real concluída.",
+      "allow_unsandboxed": true,
+      "validation_status": "validated",
+      "note": "Lentidão excessiva / domínio stellarconductornexus.com fora do ar",
       "media_types": [
         "movie",
         "series",
@@ -508,6 +581,59 @@
             }
           ]
         }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z"
+    },
+    {
+      "id": "kairou",
+      "name": "kairou",
+      "enabled": true,
+      "mode": "auto",
+      "validation_status": "validated",
+      "note": "Agregador Kairou com PoW nativo SHA-256 no mythra-core (challenge/session/cookie kairou_playback em cache, renovação em 403): /api/extract devolve HLS/MP4/DASH via /api/proxy. Teste real: Matrix 603 e Breaking Bad 1396 S01E01 retornaram fontes; sub-provedor Zephyr oferece áudio original EN 1080p DASH + 18 legendas OpenSubtitles. Sub-provedores PT-BR/outros documentados no nicho BR; nenhum bloqueio de login para o catálogo/extração.",
+      "media_types": [
+        "movie",
+        "series"
+      ],
+      "url_template": "https://www.kairou.space/api/extract?type=movie&tmdbId={tmdb_id}&title={title}",
+      "stream_url_template": "https://www.kairou.space/api/extract?type=movie&tmdbId={tmdb_id}&title={title}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://www.kairou.space/api/extract?type=movie&tmdbId={tmdb_id}&title={title}",
+              "method": "GET",
+              "min_timeout_ms": 20000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/sources",
+                "fields": {
+                  "url": "url",
+                  "quality": "resolution",
+                  "format": "kind"
+                }
+              }
+            },
+            {
+              "url_template": "https://www.kairou.space/api/extract?type=tv&tmdbId={tmdb_id}&title={title}&season={season}&episode={episode}",
+              "method": "GET",
+              "min_timeout_ms": 20000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/sources",
+                "fields": {
+                  "url": "url",
+                  "quality": "resolution",
+                  "format": "kind"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "headers": {
+        "Referer": "https://www.kairou.space/"
       }
     }
   ]

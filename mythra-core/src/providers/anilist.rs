@@ -28,8 +28,8 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::error::{MythraError, Result};
-use crate::models::{MediaItem, MediaType};
-use crate::traits::MetadataProvider;
+use crate::models::{ContentUnit, MediaItem, MediaType};
+use crate::traits::{MetadataProvider, RequestOptions};
 
 /// Identificador do provedor no registro e em `MediaItem.provider_id`.
 pub const PROVIDER_ID: &str = "anilist";
@@ -49,6 +49,7 @@ query ($search: String, $type: MediaType) {
   Page(page: 1, perPage: 12) {
     media(search: $search, type: $type, isAdult: false) {
       id
+      idMal
       title { romaji english native }
       description(asHtml: false)
       coverImage { large }
@@ -66,6 +67,7 @@ const DETAIL_QUERY: &str = r#"
 query ($id: Int) {
   Media(id: $id) {
     id
+    idMal
     title { romaji english native }
     description(asHtml: false)
     coverImage { large }
@@ -210,7 +212,7 @@ impl MetadataProvider for AniListProvider {
     fn supports(&self, media_type: Option<MediaType>) -> bool {
         matches!(
             media_type,
-            None | Some(MediaType::Anime) | Some(MediaType::Manga) | Some(MediaType::Book)
+            None | Some(MediaType::Anime) | Some(MediaType::Manga)
         )
     }
 
@@ -222,10 +224,17 @@ impl MetadataProvider for AniListProvider {
             ));
         }
 
+        // AniList cobre animes e mangás; light novels (`NOVEL`) não entram
+        // como livros no catálogo de leitura para não poluir a busca `book`
+        // (os catálogos de livros são Open Library, Archive, Standard Ebooks
+        // também).
+        if media_type == Some(MediaType::Book) {
+            return Ok(Vec::new());
+        }
         let types: &[&str] = match media_type {
             None => &["ANIME", "MANGA"],
             Some(MediaType::Anime) => &["ANIME"],
-            Some(MediaType::Manga) | Some(MediaType::Book) => &["MANGA"],
+            Some(MediaType::Manga) => &["MANGA"],
             Some(other) => {
                 return Err(MythraError::UnsupportedMediaType(format!(
                     "AniList não fornece metadados para '{other}'"
@@ -252,8 +261,11 @@ impl MetadataProvider for AniListProvider {
                         let Some(item) = map_item(raw_item) else {
                             continue;
                         };
-                        // O filtro `book` consulta MANGA e mantém só NOVEL; o
-                        // filtro `manga` descarta NOVEL; `anime` mantém ANIME.
+                        // `manga` mantém MANGA/ONE_SHOT; `anime` mantém ANIME.
+                        // Light novels nunca são injetados como livros.
+                        if item.media_type == MediaType::Book {
+                            continue;
+                        }
                         if let Some(requested) = media_type {
                             if item.media_type != requested {
                                 continue;
@@ -285,6 +297,15 @@ impl MetadataProvider for AniListProvider {
         Ok(items)
     }
 
+    async fn search_with_options(
+        &self,
+        query: &str,
+        media_type: Option<MediaType>,
+        _options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.search(query, media_type).await
+    }
+
     async fn get_details(&self, id: &str) -> Result<MediaItem> {
         let anilist_id = parse_anilist_id(id)?;
         let payload = json!({
@@ -304,6 +325,54 @@ impl MetadataProvider for AniListProvider {
                 "AniList retornou metadados incompletos para a mídia {anilist_id}"
             ))
         })
+    }
+
+    fn supports_episode_catalog(&self) -> bool {
+        true
+    }
+
+    async fn get_episodes(&self, media_id: &str) -> Result<Vec<ContentUnit>> {
+        let anilist_id = parse_anilist_id(media_id)?;
+        let payload = json!({
+            "query": DETAIL_QUERY,
+            "variables": { "id": anilist_id }
+        });
+        let not_found = format!("AniList não encontrou a mídia {anilist_id}");
+        let data: DetailData = self.post_graphql(payload, Some(not_found)).await?;
+        let Some(media) = data.media else {
+            return Err(MythraError::NotFound(format!(
+                "AniList não encontrou a mídia {anilist_id}"
+            )));
+        };
+        let format = media
+            .format
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let total = if format == "MOVIE" {
+            1
+        } else {
+            media.episodes.unwrap_or(1).clamp(1, 5_000)
+        };
+        Ok((1..=total)
+            .map(|number| ContentUnit::Episode {
+                id: format!("{PROVIDER_ID}:{anilist_id}:S01E{number}"),
+                season: 1,
+                number: number as f32,
+                title: if total == 1 && format == "MOVIE" {
+                    media
+                        .title
+                        .as_ref()
+                        .and_then(|title| title.english.clone().or_else(|| title.romaji.clone()))
+                        .unwrap_or_else(|| "Filme".to_owned())
+                } else {
+                    format!("Episódio {number}")
+                },
+                air_date: None,
+                synopsis: None,
+                thumbnail_url: None,
+            })
+            .collect())
     }
 }
 
@@ -368,6 +437,8 @@ struct FuzzyDateDto {
 struct AniListItem {
     #[serde(default)]
     id: u64,
+    #[serde(rename = "idMal", default)]
+    id_mal: Option<u64>,
     #[serde(default)]
     title: Option<TitleDto>,
     #[serde(default)]
@@ -380,6 +451,8 @@ struct AniListItem {
     format: Option<String>,
     #[serde(rename = "startDate", default)]
     start_date: Option<FuzzyDateDto>,
+    #[serde(default)]
+    episodes: Option<u32>,
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -408,12 +481,14 @@ fn map_item(item: AniListItem) -> Option<MediaItem> {
 
     let AniListItem {
         id,
+        id_mal,
         title,
         description,
         cover_image,
         banner_image,
         format,
         start_date,
+        episodes: _,
     } = item;
 
     let title_dto = title.unwrap_or(TitleDto {
@@ -442,6 +517,10 @@ fn map_item(item: AniListItem) -> Option<MediaItem> {
     let mut external_ids = HashMap::new();
     external_ids.insert("anilist".to_owned(), id.to_string());
     external_ids.insert("anilist_id".to_owned(), id.to_string());
+    if let Some(mal_id) = id_mal.filter(|value| *value > 0) {
+        external_ids.insert("mal".to_owned(), mal_id.to_string());
+        external_ids.insert("mal_id".to_owned(), mal_id.to_string());
+    }
 
     Some(MediaItem {
         id: format!("{PROVIDER_ID}:{id}"),
@@ -456,6 +535,8 @@ fn map_item(item: AniListItem) -> Option<MediaItem> {
         alternative_titles: titles,
         year,
         rating: None,
+        language: None,
+        cache_warning: None,
         media_type,
         provider_id: PROVIDER_ID.to_owned(),
     })
@@ -507,6 +588,7 @@ mod tests {
     fn anime_json(id: u64) -> Value {
         json!({
             "id": id,
+            "idMal": 52991,
             "title": {"romaji": "Sousou no Frieren", "english": "Frieren: Beyond Journey's End", "native": "葬送のフリーレン"},
             "description": "Uma maga elfa viaja pelo mundo.",
             "coverImage": {"large": "https://img.example/anime.jpg"},
@@ -642,13 +724,23 @@ mod tests {
         let client = Client::builder().no_proxy().build().unwrap();
         let provider = AniListProvider::with_endpoint(client, &endpoint).unwrap();
 
-        // Sem filtro: consulta ANIME + MANGA e retorna todos os tipos mapeados.
+        // Sem filtro: consulta ANIME + MANGA e retorna apenas anime/mangá
+        // (light novels não são injetados como livros).
         let all = provider.search("frieren", None).await.unwrap();
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|item| item.media_type != MediaType::Book));
 
         let anime = all.iter().find(|item| item.id == "anilist:1").unwrap();
         assert_eq!(anime.media_type, MediaType::Anime);
         assert_eq!(anime.title, "Frieren: Beyond Journey's End");
+        assert!(anime
+            .alternative_titles
+            .iter()
+            .any(|title| title == "Sousou no Frieren"));
+        assert_eq!(
+            anime.external_ids.get("mal").map(String::as_str),
+            Some("52991")
+        );
         assert_eq!(anime.provider_id, "anilist");
         assert_eq!(
             anime.external_ids.get("anilist").map(String::as_str),
@@ -670,10 +762,7 @@ mod tests {
         let one_shot = all.iter().find(|item| item.id == "anilist:3").unwrap();
         assert_eq!(one_shot.media_type, MediaType::Manga);
         assert_eq!(one_shot.title, "Berserk");
-
-        let novel = all.iter().find(|item| item.id == "anilist:4").unwrap();
-        assert_eq!(novel.media_type, MediaType::Book);
-        assert_eq!(novel.title, "Re:ZERO -Starting Life in Another World-");
+        assert!(all.iter().all(|item| item.id != "anilist:4"));
 
         // Requisições: duas buscas, tipos ANIME e MANGA, query do contrato.
         {
@@ -700,20 +789,14 @@ mod tests {
             }
         }
 
-        // Filtro book: consulta MANGA e mantém apenas NOVEL.
+        // Filtro book: AniList não fornece livros e não dispara requisição.
+        let requests_before_book = requests.lock().unwrap().len();
         let books = provider
             .search("re zero", Some(MediaType::Book))
             .await
             .unwrap();
-        assert_eq!(books.len(), 1);
-        assert_eq!(books[0].id, "anilist:4");
-        assert_eq!(books[0].media_type, MediaType::Book);
-        {
-            let log = requests.lock().unwrap();
-            let last = log.last().unwrap();
-            assert_eq!(last["variables"]["type"], "MANGA");
-            assert_eq!(last["variables"]["search"], "re zero");
-        }
+        assert!(books.is_empty());
+        assert_eq!(requests.lock().unwrap().len(), requests_before_book);
 
         // Filtro manga: mantém MANGA/ONE_SHOT e descarta NOVEL.
         let mangas = provider
@@ -749,10 +832,37 @@ mod tests {
         assert!(provider.supports(None));
         assert!(provider.supports(Some(MediaType::Anime)));
         assert!(provider.supports(Some(MediaType::Manga)));
-        assert!(provider.supports(Some(MediaType::Book)));
+        assert!(!provider.supports(Some(MediaType::Book)));
         assert!(!provider.supports(Some(MediaType::Movie)));
         assert!(!provider.supports(Some(MediaType::Series)));
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn episodes_are_synthesized_from_anilist_episode_count_for_direct_resolution() {
+        let (endpoint, _requests, server) = spawn_mock().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let provider = AniListProvider::with_endpoint(client, &endpoint).unwrap();
+        assert!(provider.supports_episode_catalog());
+        let episodes = MetadataProvider::get_episodes(&provider, "anilist:1")
+            .await
+            .unwrap();
+        assert_eq!(episodes.len(), 28);
+        match &episodes[0] {
+            ContentUnit::Episode {
+                id, season, number, ..
+            } => {
+                assert_eq!(id, "anilist:1:S01E1");
+                assert_eq!(*season, 1);
+                assert_eq!(*number, 1.0);
+            }
+            other => panic!("esperava episódio, recebeu {other:?}"),
+        }
+        match episodes.last().unwrap() {
+            ContentUnit::Episode { number, .. } => assert_eq!(*number, 28.0),
+            other => panic!("esperava episódio, recebeu {other:?}"),
+        }
         server.abort();
     }
 

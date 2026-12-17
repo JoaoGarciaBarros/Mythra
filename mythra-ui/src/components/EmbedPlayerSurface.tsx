@@ -58,6 +58,7 @@ export default function EmbedPlayerSurface({
 
   const showWarning = failed || slow;
   const embedUrl = resolveEmbedUrl(source.url);
+  const allowUnsandboxed = source.allow_unsandboxed === true;
 
   return (
     <div className="relative h-full w-full bg-black">
@@ -67,7 +68,7 @@ export default function EmbedPlayerSurface({
         title={`Player embed: ${source.quality || "fonte externa"}`}
         allowFullScreen
         referrerPolicy="origin"
-        sandbox={EMBED_IFRAME_SANDBOX}
+        sandbox={allowUnsandboxed ? undefined : EMBED_IFRAME_SANDBOX}
         allow="autoplay; encrypted-media; fullscreen; picture-in-picture; presentation"
         loading="eager"
         onLoad={() => {
@@ -78,14 +79,25 @@ export default function EmbedPlayerSurface({
         className="h-full w-full border-0"
       />
       <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-center justify-between gap-2">
-        <span className="pointer-events-auto inline-flex items-center gap-1.5 rounded-sm border border-white/80 bg-black/65 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/85 backdrop-blur-sm">
-          {!loaded && !failed ? (
-            <LoaderCircle size={12} className="animate-spin" aria-hidden="true" />
-          ) : showWarning ? (
-            <TriangleAlert size={12} aria-hidden="true" />
-          ) : null}
-          Modo Embed
-        </span>
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 rounded-sm border border-white/80 bg-black/65 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/85 backdrop-blur-sm">
+            {!loaded && !failed ? (
+              <LoaderCircle size={12} className="animate-spin" aria-hidden="true" />
+            ) : showWarning ? (
+              <TriangleAlert size={12} aria-hidden="true" />
+            ) : null}
+            Modo Embed
+          </span>
+          {allowUnsandboxed && (
+            <span
+              role="note"
+              className="inline-flex items-center gap-1.5 rounded-sm border border-white/80 bg-black/70 px-2.5 py-1 text-[10px] font-medium text-white/80 backdrop-blur-sm"
+            >
+              <TriangleAlert size={12} aria-hidden="true" />
+              Player sem sandbox por compatibilidade
+            </span>
+          )}
+        </div>
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
           {showWarning && (
             <span className="rounded-sm border border-white/80 bg-black/70 px-2 py-1 text-[10px] text-white/80 backdrop-blur-sm">

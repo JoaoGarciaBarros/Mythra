@@ -1,8 +1,11 @@
+import { useState } from "react";
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
   CircleAlert,
   Clock3,
+  Copy,
   EyeOff,
   Puzzle,
   RefreshCw,
@@ -16,6 +19,10 @@ export interface SourceDiagnosticsPanelProps {
   diagnostics: MirrorDiagnostic[];
   /** Título exibido no cabeçalho colapsável. */
   title?: string;
+  /** Provedor/espelho atualmente selecionado (exibido claramente no cabeçalho). */
+  activeLabel?: string | null;
+  /** Id do espelho ativo (destaca a linha correspondente). */
+  activeMirrorId?: string | null;
   /** Texto auxiliar quando ainda não há nenhuma consulta. */
   emptyMessage?: string;
   className?: string;
@@ -74,6 +81,51 @@ function visualFor(status: string): DiagnosticVisual {
   }
 }
 
+function buildDiagnosticLog(diagnostics: MirrorDiagnostic[]): string {
+  return diagnostics
+    .map((diagnostic) => {
+      const snippet = (diagnostic.response_snippet ?? diagnostic.reason ?? "")
+        .replace(/\s+/g, " ")
+        .slice(0, 300);
+      return [
+        `plugin_id=${diagnostic.plugin_id}`,
+        `mirror_id=${diagnostic.mirror_id}`,
+        `action=${diagnostic.action}`,
+        `status=${diagnostic.status}`,
+        `http_status=${diagnostic.http_status ?? "-"}`,
+        `tempo_ms=${diagnostic.elapsed_ms}`,
+        `url=${diagnostic.request_url?.trim() || "(nao requisitada)"}`,
+        `erro_resposta=${snippet || "-"}`,
+      ].join(" | ");
+    })
+    .join("\n");
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // tenta o fallback abaixo
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "true");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function actionLabel(action: string): string {
   switch (action) {
     case "streams":
@@ -101,9 +153,12 @@ function actionLabel(action: string): string {
 export default function SourceDiagnosticsPanel({
   diagnostics,
   title = "Diagnóstico de fontes",
+  activeLabel,
+  activeMirrorId,
   emptyMessage = "Nenhum espelho foi consultado ainda para esta mídia.",
   className,
 }: SourceDiagnosticsPanelProps) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
   const consulted = diagnostics.filter((item) => item.status !== "ignored_off").length;
   const ignored = diagnostics.filter((item) => item.status === "ignored_off").length;
   const failed = diagnostics.filter(
@@ -125,6 +180,11 @@ export default function SourceDiagnosticsPanel({
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-2">
+          {activeLabel?.trim() && (
+            <span className="hidden max-w-[11rem] truncate rounded-sm border border-white bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-black sm:inline">
+              Ativo: {activeLabel.trim()}
+            </span>
+          )}
           <span className="hidden text-[10px] font-medium text-white/55 min-[380px]:inline">
             {consulted} espelho(s) · {ignored} OFF · {failed} falha(s)
           </span>
@@ -144,6 +204,9 @@ export default function SourceDiagnosticsPanel({
             {diagnostics.map((diagnostic) => {
               const visual = visualFor(diagnostic.status);
               const Icon = visual.icon;
+              const active =
+                Boolean(activeMirrorId && diagnostic.mirror_id === activeMirrorId) ||
+                Boolean(activeLabel && diagnostic.mirror_name === activeLabel);
               const mirrorLabel =
                 diagnostic.mirror_name && diagnostic.mirror_name !== diagnostic.mirror_id
                   ? `${diagnostic.mirror_name} (${diagnostic.mirror_id})`
@@ -151,7 +214,12 @@ export default function SourceDiagnosticsPanel({
               return (
                 <li
                   key={`${diagnostic.plugin_id}:${diagnostic.mirror_id}:${diagnostic.action}:${diagnostic.status}`}
-                  className="rounded border border-white/30 bg-white/[0.02] px-2.5 py-2 text-[11px] leading-relaxed"
+                  className={cn(
+                    "rounded border px-2.5 py-2 text-[11px] leading-relaxed",
+                    active
+                      ? "border-white bg-white/[0.08]"
+                      : "border-white/30 bg-white/[0.02]",
+                  )}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
@@ -166,6 +234,11 @@ export default function SourceDiagnosticsPanel({
                     <span className="min-w-0 break-all font-mono font-semibold text-white/90">
                       {mirrorLabel}
                     </span>
+                    {active && (
+                      <span className="rounded-sm border border-white bg-white px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-black">
+                        ativo
+                      </span>
+                    )}
                     <span className="text-white/40" aria-hidden="true">
                       ·
                     </span>
@@ -190,13 +263,51 @@ export default function SourceDiagnosticsPanel({
                   {diagnostic.reason && (
                     <p className="mt-1 break-words text-white/70">{diagnostic.reason}</p>
                   )}
+                  {diagnostic.request_url && (
+                    <p className="mt-1 break-all font-mono text-[10px] text-white/45">
+                      URL: {diagnostic.request_url}
+                    </p>
+                  )}
+                  {diagnostic.response_snippet && (
+                    <p className="mt-1 break-words font-mono text-[10px] text-white/55">
+                      Resposta/erro: {diagnostic.response_snippet.slice(0, 300)}
+                    </p>
+                  )}
                 </li>
               );
             })}
           </ul>
         )}
 
-        <div className="mt-3 flex justify-end">
+        <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+          {copyState === "copied" && (
+            <span className="text-[11px] font-medium text-white/75" role="status">
+              Log copiado para a área de transferência.
+            </span>
+          )}
+          {copyState === "error" && (
+            <span className="text-[11px] font-medium text-white/75" role="alert">
+              Não foi possível copiar o log.
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={diagnostics.length === 0}
+            onClick={() => {
+              void copyTextToClipboard(buildDiagnosticLog(diagnostics)).then((ok) => {
+                setCopyState(ok ? "copied" : "error");
+                window.setTimeout(() => setCopyState("idle"), 2500);
+              });
+            }}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-sm border border-white/70 bg-white/[0.04] px-3 text-[11px] font-semibold text-white/85 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {copyState === "copied" ? (
+              <Check size={13} aria-hidden="true" />
+            ) : (
+              <Copy size={13} aria-hidden="true" />
+            )}
+            Copiar log
+          </button>
           <a
             href="#/plugins"
             className="inline-flex min-h-11 items-center gap-1.5 rounded-sm border border-white/70 bg-white/[0.04] px-3 text-[11px] font-semibold text-white/85 transition hover:border-white hover:bg-white/10 hover:text-white"

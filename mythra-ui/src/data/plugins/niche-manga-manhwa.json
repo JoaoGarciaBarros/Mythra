@@ -3,7 +3,7 @@
   "name": "Mangá & Manhwa",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Mangá, Manhwa & Manhua PT-BR/EN: busca, detalhes, capítulos e páginas via Comick (JSON em api.comick.io), Mangapill e WeebCentral (HTML/CSS), com MangaDex (JSON) desativado por proteção PoW/Anubis.",
+  "description": "Nicho Mangá, Manhwa & Manhua PT-BR/EN: Mangapill e WeebCentral (HTML/CSS) ativos/validados; Comick (api.comick.io) usa fallback DoH e fica desativado se continuar sem resposta; Mangafire (VRF/URL + respostas cifradas), Sakuramangas (Cloudflare Precursor + payloads cifrados/worker) e MangaDex (PoW/Anubis) desativados com o motivo real.",
   "capabilities": [
     "metadata",
     "reading"
@@ -18,8 +18,8 @@
     {
       "id": "comick",
       "name": "comick",
-      "enabled": true,
-      "validation_status": "pending",
+      "enabled": false,
+      "validation_status": "failed",
       "media_types": [
         "manga",
         "manhwa"
@@ -69,7 +69,7 @@
         "chapters": {
           "fallbacks": [
             {
-              "url_template": "https://api.comick.io/comic/{id}/chapters?lang=en&limit=100",
+              "url_template": "https://api.comick.io/comic/{id}/chapters?lang={lang}&limit=100",
               "method": "GET",
               "min_timeout_ms": 8000,
               "extractor": {
@@ -78,7 +78,8 @@
                 "fields": {
                   "id": "hid",
                   "number": "chap",
-                  "title": "title"
+                  "title": "title",
+                  "language": "lang"
                 }
               }
             }
@@ -100,13 +101,15 @@
             }
           ]
         }
-      }
+      },
+      "last_error": "DNS/Conexão recusada",
+      "note": "Teste real com fallback DoH em api.comick.io/v1.0/search?q=frieren&limit=5: timeout de 15s sem resposta nesta rede; desativado conforme critério de bloqueio."
     },
     {
       "id": "mangapill",
       "name": "mangapill",
       "enabled": true,
-      "validation_status": "pending",
+      "validation_status": "validated",
       "media_types": [
         "manga",
         "manhwa"
@@ -209,13 +212,15 @@
             }
           ]
         }
-      }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "note": "Teste real com DoH: mangapill.com/search?q=frieren&type=&status respondeu HTTP 200; mantido ativo/validado."
     },
     {
       "id": "weebcentral",
       "name": "weebcentral",
       "enabled": true,
-      "validation_status": "pending",
+      "validation_status": "validated",
       "media_types": [
         "manga",
         "manhwa"
@@ -318,13 +323,15 @@
             }
           ]
         }
-      }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "note": "Teste real com DoH: weebcentral.com/search/data?text=frieren respondeu HTTP 200 com HTML de resultados; mantido ativo/validado."
     },
     {
       "id": "mangadex",
       "name": "mangadex",
       "enabled": false,
-      "validation_status": "pending",
+      "validation_status": "failed",
       "note": "Desativado: API protegida por desafio PoW/Anubis (HTTP 401/403); requer navegador real para obter cookie de sessão.",
       "media_types": [
         "manga",
@@ -416,6 +423,205 @@
                 "root_path": "/chapter/data",
                 "fields": {},
                 "image_url_template": "{baseUrl}/data/{chapter.hash}/{item}"
+              }
+            }
+          ]
+        }
+      },
+      "last_error": "Desafio/Cloudflare"
+    },
+    {
+      "id": "mangafire",
+      "name": "mangafire",
+      "enabled": false,
+      "validation_status": "failed",
+      "last_error": "HTTP 403",
+      "note": "Mangafire SPA (React) validado no Chromium com Cloudflare jsd/cf_clearance: busca /browse?keyword=... e API /api/v2/titles?keyword=...&content_ratings[]=safe...; detalhes /title/{key} e /api/v2/titles/{key}; capítulos /api/v2/titles/{key}/chapters?language=all|en|pt-br|es|ja&order=desc&page=1&limit=20&with_total=1; páginas /api/v2/chapters/{id} (corpo cifrado). Idiomas observados em One Piece: PT-BR (flag br), EN (gb), ES (es), JP (jp). Imagens do leitor em https://k99.mfcdn3.xyz/mf/{hash}/h/p.jpg (CDN acessível direto: HTTP 200 image/jpeg, 1.3 MB). Token VRF é gerado por interceptor ofuscado no chunk polyfill-mxrg1ndtBlNeMmVb.js e vinculado à URL, impossível de reproduzir em templates; desativado.",
+      "media_types": [
+        "manga",
+        "manhwa"
+      ],
+      "url_template": "https://mangafire.to/api/v2/titles?keyword={query}&limit=20",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://mangafire.to/api/v2/titles?keyword={query}&limit=20",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/data",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "synopsis": "description",
+                  "poster_url": "poster.medium",
+                  "language": "language"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://mangafire.to/api/v2/titles/{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "synopsis": "description",
+                  "poster_url": "poster.large"
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://mangafire.to/api/v2/titles/{id}/chapters?language={lang}&order=asc&page=1&limit=100",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/data",
+                "fields": {
+                  "id": "id",
+                  "title": "name",
+                  "number": "number",
+                  "language": "language"
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "https://mangafire.to/api/v2/chapters/{unit_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/data/pages",
+                "fields": {
+                  "image_url": "url"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "sakuramangas",
+      "name": "sakuramangas",
+      "enabled": false,
+      "validation_status": "failed",
+      "last_error": "HTTP 403",
+      "note": "Sakuramangas.org é site PHP próprio (não WordPress/Madara), PT-BR. Teste no Chromium: home/obras/obra carregam após desafio Cloudflare; busca HTML GET /obras/?busca={query}&ordem=3 (ex.: one piece retornou One Piece, One Piece Colorido etc.) e endpoint /dist/sakura/models/obras/obras__buscar.php (payload cifrado); obra /obras/{slug} chama ..__obf__manga_info.php (JSON com título/autor/sinopse) e ..__obf__manga_capitulos.php (_enc); capítulos em /obras/{slug}/{num}; capítulo chama __xtron__capitulos__info.php e __xtron__capitulos__read.php (encryptedUrls/encryptedImageKey/encryptedEphemeralKey/behavior_payload) decifrados por worker __hydra/capitulo/sextant_lz4lq.js. Login /login/ não é exigido para navegar, mas o bloqueio Cloudflare + payloads cifrados impedem o runtime nativo/templates; desativado.",
+      "media_types": [
+        "manga",
+        "manhwa"
+      ],
+      "url_template": "https://sakuramangas.org/obras/?busca={query}&ordem=3",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://sakuramangas.org/obras/?busca={query}&ordem=3",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "div.manga-grid-card",
+                "fields": {
+                  "id": {
+                    "selector": "a.card-img-wrapper",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "a.card-img-wrapper",
+                    "attribute": "title"
+                  },
+                  "poster_url": {
+                    "selector": "img",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://sakuramangas.org{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "html",
+                "fields": {
+                  "id": {
+                    "selector": "link[rel='canonical']",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "h1.h1-titulo-mobile"
+                  },
+                  "poster_url": {
+                    "selector": "meta[property='og:image']",
+                    "attribute": "content"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://sakuramangas.org{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "div.chapter-item.parent",
+                "fields": {
+                  "id": {
+                    "selector": "a.a-scan",
+                    "attribute": "href"
+                  },
+                  "title": {
+                    "selector": "a.a-scan"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "pages": {
+          "fallbacks": [
+            {
+              "url_template": "{id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "img",
+                "fields": {
+                  "image_url": {
+                    "selector": "img",
+                    "attribute": "src"
+                  }
+                }
               }
             }
           ]

@@ -44,6 +44,8 @@ export interface VideoPlayerProps {
   title?: string;
   /** Inicia reprodução automaticamente ao carregar a primeira fonte (padrão: false). */
   autoPlay?: boolean;
+  /** Informa a fonte atualmente selecionada no player (para download offline). */
+  onSourceChange?: (source: StreamSource | null) => void;
 }
 
 interface SubtitleState {
@@ -123,6 +125,7 @@ export default function VideoPlayer({
   onProgress,
   title,
   autoPlay = false,
+  onSourceChange,
 }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -158,6 +161,10 @@ export default function VideoPlayer({
   useEffect(() => {
     onProgressRef.current = onProgress;
   }, [onProgress]);
+
+  useEffect(() => {
+    onSourceChange?.(source);
+  }, [onSourceChange, source]);
 
   const seekTo = useCallback((time: number) => {
     const video = videoRef.current;

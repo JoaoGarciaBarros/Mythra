@@ -68,7 +68,7 @@ use crate::models::MediaType;
 /// Além dos placeholders básicos (`query`, `id`, `unit_id`, `page`), o runtime
 /// preenche IDs externos encadeados (`imdb_id`, `tmdb_id`, `ia_id`) e dados do
 /// episódio (`season`, `episode`, `media_type`).
-pub const ALLOWED_PLACEHOLDERS: [&str; 16] = [
+pub const ALLOWED_PLACEHOLDERS: [&str; 20] = [
     "query",
     "id",
     "media_id",
@@ -85,6 +85,10 @@ pub const ALLOWED_PLACEHOLDERS: [&str; 16] = [
     "title",
     "alternative_titles",
     "year",
+    "language",
+    "lang",
+    "language_iso",
+    "language_name",
 ];
 
 /// IDs canônicos aceitos em `requires_ids` de um manifesto.
@@ -95,7 +99,7 @@ pub const DIRECT_ID_PLACEHOLDERS: [&str; 3] = ["tmdb_id", "imdb_id", "anilist_id
 pub const DEFAULT_ENDPOINT_TIMEOUT_MS: u64 = 8_000;
 
 /// IDs reservados aos provedores nativos — não podem ser usados por plugins.
-pub const RESERVED_PLUGIN_IDS: [&str; 4] = ["anilist", "cinemeta", "gutendex", "mythra"];
+pub const RESERVED_PLUGIN_IDS: [&str; 3] = ["anilist", "cinemeta", "mythra"];
 
 /// Headers que um plugin não pode definir como padrão (hop-by-hop / gerenciados
 /// pelo cliente HTTP).
@@ -398,6 +402,10 @@ pub struct MirrorConfig {
     pub enabled: bool,
     #[serde(default)]
     pub mode: MirrorMode,
+    /// Permite ao player renderizar o iframe sem `sandbox` (players que
+    /// bloqueiam frames sandboxed, ex.: AutoEmbed).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_unsandboxed: bool,
     #[serde(default)]
     pub validation_status: ValidationStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -672,6 +680,7 @@ impl PluginManifest {
                             endpoints: HashMap::new(),
                             custom: false,
                             mode: MirrorMode::Auto,
+                            allow_unsandboxed: false,
                             note: None,
                         },
                     );
@@ -1473,6 +1482,7 @@ fn validate_semantic_field(action: PluginAction, key: &str) -> Result<()> {
             "media_type",
             "alternative_titles",
             "year",
+            "language",
         ],
         PluginAction::Episodes => &["id", "title", "season", "number", "air_date"],
         PluginAction::Chapters => &[
@@ -1482,6 +1492,7 @@ fn validate_semantic_field(action: PluginAction, key: &str) -> Result<()> {
             "number",
             "scanlator",
             "download_url",
+            "language",
         ],
         PluginAction::Streams => &["url", "quality", "format"],
         PluginAction::Pages => &["image_url", "content", "index"],
@@ -1601,7 +1612,7 @@ mod tests {
         }
 
         let mut manifest = PluginManifest::from_json(&valid_json()).unwrap();
-        manifest.id = "gutendex".into();
+        manifest.id = "mythra".into();
         assert!(manifest.validate().is_err());
     }
 
@@ -1720,13 +1731,67 @@ mod tests {
             .iter()
             .map(|mirror| mirror.id.as_str())
             .collect();
-        assert_eq!(br_ids, vec!["superflixapi", "pomfy", "superflixapi-lat"]);
+        assert_eq!(
+            br_ids,
+            vec![
+                "superflixapi",
+                "pomfy",
+                "superflixapi-lat",
+                "coruja",
+                "tucano",
+                "gaviao",
+                "zephyr",
+                "jade",
+                "kairou"
+            ]
+        );
+        let coruja = movies_br
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "coruja")
+            .unwrap();
+        assert!(coruja.enabled);
+        assert_eq!(coruja.mode, MirrorMode::Embed);
+        assert_eq!(coruja.validation_status, ValidationStatus::Validated);
+        assert!(!coruja.allow_unsandboxed);
+        let coruja_specs = coruja.specs_for(PluginAction::Streams);
+        let coruja_urls: Vec<&str> = coruja_specs
+            .iter()
+            .map(|spec| spec.url_template.as_str())
+            .collect();
+        assert!(coruja_urls.contains(&"https://v2.watchplay.shop/movie/{tmdb_id}"));
+        assert!(
+            coruja_urls.contains(&"https://v2.watchplay.shop/tvshow/{tmdb_id}/{season}/{episode}")
+        );
+        for id in ["tucano", "gaviao", "zephyr", "jade"] {
+            let mirror = movies_br
+                .mirrors
+                .iter()
+                .find(|mirror| mirror.id == id)
+                .unwrap();
+            assert!(!mirror.enabled, "{id} deve ficar desativado");
+            assert_eq!(mirror.validation_status, ValidationStatus::Failed, "{id}");
+            assert!(mirror.note.as_deref().is_some_and(|note| !note.is_empty()));
+        }
+        let kairou_br = movies_br
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "kairou")
+            .unwrap();
+        assert!(kairou_br.enabled);
+        assert_eq!(kairou_br.validation_status, ValidationStatus::Validated);
+        assert_eq!(kairou_br.mode, MirrorMode::Auto);
+        assert!(kairou_br
+            .specs_for(PluginAction::Streams)
+            .iter()
+            .all(|spec| spec.url_template.contains("kairou.space/api/extract")));
         let superflix = movies_br
             .mirrors
             .iter()
             .find(|mirror| mirror.id == "superflixapi")
             .unwrap();
-        assert!(superflix.enabled);
+        assert!(!superflix.enabled);
+        assert_eq!(superflix.validation_status, ValidationStatus::Failed);
         assert_eq!(superflix.mode, MirrorMode::Embed);
         let superflix_specs = superflix.specs_for(PluginAction::Streams);
         let superflix_urls: Vec<&str> = superflix_specs
@@ -1742,7 +1807,8 @@ mod tests {
             .iter()
             .find(|mirror| mirror.id == "pomfy")
             .unwrap();
-        assert!(pomfy.enabled);
+        assert!(!pomfy.enabled);
+        assert_eq!(pomfy.validation_status, ValidationStatus::Failed);
         assert_eq!(pomfy.mode, MirrorMode::Embed);
         assert!(pomfy
             .specs_for(PluginAction::Streams)
@@ -1756,7 +1822,7 @@ mod tests {
             .unwrap();
         assert!(!lat.enabled);
         assert_eq!(lat.mode, MirrorMode::Embed);
-        assert_eq!(lat.validation_status, ValidationStatus::Pending);
+        assert_eq!(lat.validation_status, ValidationStatus::Failed);
         assert!(lat
             .specs_for(PluginAction::Streams)
             .iter()
@@ -1791,9 +1857,22 @@ mod tests {
                 "vidsrc",
                 "embedwave",
                 "bingeapi",
-                "autoembed"
+                "autoembed",
+                "kairou"
             ]
         );
+        let kairou_en = movies_en
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "kairou")
+            .unwrap();
+        assert!(kairou_en.enabled);
+        assert_eq!(kairou_en.validation_status, ValidationStatus::Validated);
+        assert_eq!(kairou_en.mode, MirrorMode::Auto);
+        assert!(kairou_en
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("PoW") && note.contains("Matrix")));
         let torrentio = movies_en
             .mirrors
             .iter()
@@ -1811,28 +1890,36 @@ mod tests {
             &"https://torrentio.strem.fun/stream/series/{imdb_id}:{season}:{episode}.json"
         ));
 
-        for id in ["vidlink", "111movies", "vidfast", "vidsrc", "embedwave"] {
-            let mirror = movies_en
-                .mirrors
-                .iter()
-                .find(|mirror| mirror.id == id)
-                .unwrap();
-            assert!(mirror.enabled, "{id} deve estar habilitado");
-            assert_eq!(mirror.mode, MirrorMode::Embed, "{id} deve ser embed");
-        }
+        let vidlink = movies_en
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "vidlink")
+            .unwrap();
+        assert!(vidlink.enabled);
+        assert_eq!(vidlink.mode, MirrorMode::Embed);
+        assert_eq!(vidlink.validation_status, ValidationStatus::Validated);
         let vidsrc = movies_en
             .mirrors
             .iter()
             .find(|mirror| mirror.id == "vidsrc")
             .unwrap();
+        assert!(!vidsrc.enabled);
+        assert_eq!(vidsrc.validation_status, ValidationStatus::Failed);
+        assert_eq!(vidsrc.note.as_deref(), Some("Anúncios intrusivos"));
         let vidsrc_serialized = serde_json::to_string(vidsrc).unwrap();
-        for host in ["vidsrc.me", "vidsrc.pro", "vidsrc.cc", "vidsrc.xyz"] {
+        for host in [
+            "vidsrc.me",
+            "vidsrc.to",
+            "vidsrc.pro",
+            "vidsrc.cc",
+            "vidsrc.xyz",
+        ] {
             assert!(
                 vidsrc_serialized.contains(host),
                 "espelho oficial {host} ausente no vidsrc"
             );
         }
-        for id in ["bingeapi", "autoembed"] {
+        for id in ["111movies", "vidfast", "vidsrc", "embedwave", "bingeapi"] {
             let mirror = movies_en
                 .mirrors
                 .iter()
@@ -1840,8 +1927,26 @@ mod tests {
                 .unwrap();
             assert!(!mirror.enabled, "{id} deve estar desativado");
             assert_eq!(mirror.mode, MirrorMode::Embed);
-            assert_eq!(mirror.validation_status, ValidationStatus::Pending);
+            assert_eq!(mirror.validation_status, ValidationStatus::Failed);
+            assert!(mirror.note.as_deref().is_some_and(|note| !note.is_empty()));
         }
+        let autoembed = movies_en
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "autoembed")
+            .unwrap();
+        assert!(!autoembed.enabled);
+        assert_eq!(
+            autoembed.note.as_deref(),
+            Some("Lentidão excessiva / domínio stellarconductornexus.com fora do ar")
+        );
+        let vidlink = movies_en
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "vidlink")
+            .unwrap();
+        assert!(vidlink.enabled);
+        assert!(vidlink.allow_unsandboxed);
         let en_serialized = serde_json::to_string(&movies_en).unwrap();
         for forbidden in [
             "tvmaze",
@@ -1875,14 +1980,50 @@ mod tests {
             .collect();
         assert_eq!(
             manga_ids,
-            vec!["comick", "mangapill", "weebcentral", "mangadex"]
+            vec![
+                "comick",
+                "mangapill",
+                "weebcentral",
+                "mangadex",
+                "mangafire",
+                "sakuramangas"
+            ]
         );
+        for id in ["mangafire", "sakuramangas"] {
+            let mirror = manga.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
+            assert!(!mirror.enabled, "{id} deve ficar desativado");
+            assert_eq!(mirror.validation_status, ValidationStatus::Failed, "{id}");
+            assert!(mirror.note.as_deref().is_some_and(|note| !note.is_empty()));
+        }
+        let mangafire = manga
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "mangafire")
+            .unwrap();
+        assert!(mangafire
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("VRF") && note.contains("mfcdn3")));
+        let sakuramangas = manga
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "sakuramangas")
+            .unwrap();
+        assert!(sakuramangas
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("Cloudflare") && note.contains("sextant")));
         let comick = manga
             .mirrors
             .iter()
             .find(|mirror| mirror.id == "comick")
             .unwrap();
-        assert!(comick.enabled);
+        assert!(!comick.enabled);
+        assert_eq!(comick.validation_status, ValidationStatus::Failed);
+        assert!(comick
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("DoH")));
         assert!(comick
             .specs_for(PluginAction::Search)
             .iter()
@@ -1913,7 +2054,7 @@ mod tests {
             .find(|mirror| mirror.id == "mangadex")
             .unwrap();
         assert!(!mangadex.enabled);
-        assert_eq!(mangadex.validation_status, ValidationStatus::Pending);
+        assert_eq!(mangadex.validation_status, ValidationStatus::Failed);
         assert!(mangadex
             .note
             .as_deref()
@@ -1957,11 +2098,57 @@ mod tests {
             vec![
                 "openlibrary",
                 "archive",
-                "gutendex",
                 "standardebooks",
-                "google-books"
+                "google-books",
+                "libgen",
+                "libgen-is",
+                "z-library"
             ]
         );
+        let libgen = books
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "libgen")
+            .unwrap();
+        assert!(libgen.enabled);
+        assert_eq!(libgen.validation_status, ValidationStatus::Validated);
+        let libgen_search = &libgen.specs_for(PluginAction::Search)[0];
+        assert!(libgen_search
+            .url_template
+            .contains("libgen.la/index.php?req={query}"));
+        assert!(matches!(
+            libgen_search.extractor,
+            ExtractorRule::Regex { .. }
+        ));
+        let libgen_details = &libgen.specs_for(PluginAction::Details)[0];
+        assert!(matches!(
+            libgen_details.extractor,
+            ExtractorRule::Regex { .. }
+        ));
+        let libgen_chapters = &libgen.specs_for(PluginAction::Chapters)[0];
+        assert!(matches!(
+            libgen_chapters.extractor,
+            ExtractorRule::Regex { .. }
+        ));
+        assert!(libgen
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("booksdl.lc") && note.contains("language:")));
+        for id in ["libgen-is", "z-library"] {
+            let mirror = books.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
+            assert!(!mirror.enabled, "{id} deve ficar desativado");
+            assert_eq!(mirror.validation_status, ValidationStatus::Failed, "{id}");
+            assert!(mirror.note.as_deref().is_some_and(|note| !note.is_empty()));
+        }
+        let zlibrary = books
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "z-library")
+            .unwrap();
+        assert!(zlibrary
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("DiamWall") && note.contains("login")));
         let openlibrary = books
             .mirrors
             .iter()
@@ -1990,22 +2177,25 @@ mod tests {
         assert!(archive
             .specs_for(PluginAction::Search)
             .iter()
-            .any(|spec| spec.url_template
-                == "https://archive.org/advancedsearch.php?q={query}&output=json"));
+            .any(|spec| spec
+                .url_template
+                .contains("https://archive.org/advancedsearch.php?q={query}&output=json")
+                || spec.url_template.contains(
+                    "https://archive.org/advancedsearch.php?q={query}%20AND%20language%3A%28{language_name}%29&output=json",
+                )));
+        assert!(archive
+            .specs_for(PluginAction::Search)
+            .iter()
+            .any(|spec| match &spec.extractor {
+                ExtractorRule::JsonPath { fields, .. } => fields
+                    .get("external_ids.ia")
+                    .is_some_and(|value| value == "identifier"),
+                _ => false,
+            }));
         assert!(archive
             .specs_for(PluginAction::Pages)
             .iter()
             .any(|spec| spec.url_template == "https://archive.org/download/{ia_id}/{ia_id}.pdf"));
-        let gutendex = books
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "gutendex")
-            .unwrap();
-        assert!(gutendex.enabled);
-        assert!(gutendex
-            .specs_for(PluginAction::Search)
-            .iter()
-            .any(|spec| spec.url_template == "https://gutendex.com/books?search={query}"));
         let standardebooks = books
             .mirrors
             .iter()
@@ -2025,10 +2215,105 @@ mod tests {
             .find(|mirror| mirror.id == "google-books")
             .unwrap();
         assert!(!google.enabled);
-        assert_eq!(google.validation_status, ValidationStatus::Pending);
+        assert_eq!(google.validation_status, ValidationStatus::Failed);
         let books_serialized = serde_json::to_string(&books).unwrap();
         assert!(!books_serialized.contains("getcomics"));
         assert!(!books_serialized.contains("standardebooks.org/feeds/opds"));
+
+        let anime =
+            PluginManifest::from_json(include_str!("../../plugins-catalog/niche-anime.json"))
+                .expect("manifesto de anime deve ser válido");
+        assert_eq!(anime.id, "niche-anime");
+        assert_eq!(anime.capabilities, vec![PluginCapability::Video]);
+        assert_eq!(anime.requires_ids, vec!["anilist_id".to_owned()]);
+        assert_eq!(
+            anime.direct_id_placeholders(PluginAction::Streams),
+            vec!["anilist_id"]
+        );
+        let anime_ids: Vec<&str> = anime
+            .mirrors
+            .iter()
+            .map(|mirror| mirror.id.as_str())
+            .collect();
+        assert_eq!(
+            anime_ids,
+            vec![
+                "aniflow",
+                "aniflow-embed",
+                "megaplay",
+                "anibd",
+                "megaplay-su",
+                "anineko",
+                "hianime",
+                "kairou",
+                "goyabu"
+            ]
+        );
+        let goyabu = anime
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "goyabu")
+            .unwrap();
+        assert!(!goyabu.enabled, "goyabu deve ficar desativado");
+        assert_eq!(goyabu.validation_status, ValidationStatus::Failed);
+        assert!(goyabu.note.as_deref().is_some_and(|note| !note.is_empty()));
+        let kairou_anime = anime
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "kairou")
+            .unwrap();
+        assert!(kairou_anime.enabled);
+        assert_eq!(kairou_anime.validation_status, ValidationStatus::Validated);
+        assert_eq!(kairou_anime.mode, MirrorMode::Auto);
+        assert!(kairou_anime
+            .specs_for(PluginAction::Streams)
+            .iter()
+            .all(
+                |spec| spec.url_template.contains("kairou.space/api/extract")
+                    && spec.url_template.contains("anilistId={anilist_id}")
+                    && spec.url_template.contains("episode={episode}")
+            ));
+        assert!(kairou_anime.note.as_deref().is_some_and(|note| {
+            note.contains("Sakura Anime") && note.contains("Frieren") && note.contains("PoW")
+        }));
+        for id in ["aniflow", "aniflow-embed", "megaplay", "kairou"] {
+            let mirror = anime.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
+            assert!(mirror.enabled, "{id} deve estar habilitado");
+            assert!(mirror
+                .specs_for(PluginAction::Streams)
+                .iter()
+                .all(|spec| spec.url_template.contains("{anilist_id}")
+                    || spec.url_template.contains("{episode}")));
+        }
+        for id in ["anibd", "megaplay-su", "anineko", "hianime", "goyabu"] {
+            let mirror = anime.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
+            assert!(
+                !mirror.enabled,
+                "{id} deve ficar desativado após teste real"
+            );
+            assert_eq!(mirror.validation_status, ValidationStatus::Failed);
+            assert!(mirror.note.as_deref().is_some_and(|note| !note.is_empty()));
+        }
+        let aniflow = anime
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == "aniflow")
+            .unwrap();
+        assert_eq!(aniflow.mode, MirrorMode::Auto);
+        assert!(aniflow
+            .specs_for(PluginAction::Streams)
+            .iter()
+            .all(|spec| spec.url_template.contains("api.aniflow.cc")
+                && spec.url_template.contains("anilistId={anilist_id}")
+                && spec.url_template.contains("episode={episode}")));
+        for id in ["aniflow-embed", "megaplay"] {
+            let mirror = anime.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
+            assert_eq!(
+                mirror.mode,
+                MirrorMode::Embed,
+                "{id} deve usar fallback embed"
+            );
+        }
     }
 
     #[test]

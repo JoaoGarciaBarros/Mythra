@@ -7,9 +7,9 @@
 //! servidor através de um `RwLock`, permitindo instalar, ativar, desativar e
 //! remover provedores em tempo de execução sem reiniciar o processo.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State as AxumState};
@@ -36,6 +36,13 @@ use crate::traits::{DirectUnitContext, MetadataProvider, ReadingProvider, VideoP
 const STATE_FILE_NAME: &str = ".state.json";
 const MAX_REMOTE_MANIFEST_BYTES: usize = 256 * 1024;
 const INSTALLER_TIMEOUT_SECS: u64 = 20;
+/// Revisão da migração que reconcilia o estado persistido dos espelhos com os
+/// manifestos oficiais (`niche-*`). Ao carregar uma revisão antiga, o estado
+/// do SQLite/JSON dos espelhos oficiais é resetado para os valores canônicos
+/// do manifesto (ex.: provedores `enabled: false` não ficam presos em ON).
+const CURRENT_MIRROR_STATE_REVISION: u32 = 4;
+const VALIDATION_TIMEOUT_SECS: u64 = 15;
+const VALIDATION_RETRY_DELAY_MS: u64 = 500;
 
 /// Resumo público de um plugin instalado, retornado por `GET /api/plugins`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +103,8 @@ pub struct AddMirrorInput {
     pub extractor: Option<ExtractorRule>,
     #[serde(default)]
     pub mode: Option<MirrorMode>,
+    #[serde(default)]
+    pub allow_unsandboxed: Option<bool>,
 }
 
 /// Entrada para editar um espelho (`PATCH /mirrors/{id}`).
@@ -115,6 +124,8 @@ pub struct UpdateMirrorInput {
     pub media_types: Option<Vec<MediaType>>,
     #[serde(default)]
     pub mode: Option<MirrorMode>,
+    #[serde(default)]
+    pub allow_unsandboxed: Option<bool>,
 }
 
 /// Resultado de uma etapa do diagnóstico de um plugin.
@@ -194,11 +205,21 @@ impl InstalledPlugin {
     }
 }
 
-/// Estado persistido em `.state.json`: apenas os IDs desativados.
+/// Estado persistido em `.state.json`: IDs de plugins desativados e a revisão
+/// da última migração aplicada aos espelhos dos manifestos oficiais.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PluginStateFile {
     #[serde(default)]
     disabled: BTreeSet<String>,
+    #[serde(default)]
+    mirror_state_revision: u32,
+    /// Espelhos excluídos manualmente pelo usuário (`plugin_id -> mirror_ids`).
+    /// Uma reconciliação futura do catálogo oficial não ressuscita esses IDs.
+    #[serde(default)]
+    deleted_mirrors: BTreeMap<String, BTreeSet<String>>,
+    /// Overrides ON/OFF persistidos imediatamente também no `.state.json`.
+    #[serde(default)]
+    disabled_mirrors: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Gerencia o ciclo de vida dos plugins externos e sua presença no registro.
@@ -208,6 +229,34 @@ pub struct PluginManager {
     client: Client,
     storage: Option<Arc<dyn StorageRepository>>,
     installed: RwLock<HashMap<String, InstalledPlugin>>,
+    deleted_mirrors: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    disabled_mirrors: Mutex<BTreeMap<String, BTreeSet<String>>>,
+}
+
+fn official_manifest_json(plugin_id: &str) -> Option<&'static str> {
+    match plugin_id {
+        "niche-anime" => Some(include_str!("../../plugins-catalog/niche-anime.json")),
+        "niche-books-comics" => Some(include_str!(
+            "../../plugins-catalog/niche-books-comics.json"
+        )),
+        "niche-manga-manhwa" => Some(include_str!(
+            "../../plugins-catalog/niche-manga-manhwa.json"
+        )),
+        "niche-movies-series-br" => Some(include_str!(
+            "../../plugins-catalog/niche-movies-series-br.json"
+        )),
+        "niche-movies-series-en" => Some(include_str!(
+            "../../plugins-catalog/niche-movies-series-en.json"
+        )),
+        _ => None,
+    }
+}
+
+fn official_manifest(plugin_id: &str) -> Option<PluginManifest> {
+    let raw = official_manifest_json(plugin_id)?;
+    let mut manifest = PluginManifest::from_json(raw).ok()?;
+    manifest.materialize_legacy_mirrors();
+    Some(manifest)
 }
 
 impl PluginManager {
@@ -238,7 +287,12 @@ impl PluginManager {
                 ))
             })?;
 
-        let disabled = read_disabled_state(&directory).await;
+        let state_file = read_plugin_state(&directory).await;
+        let disabled = state_file.disabled;
+        let reset_official_mirror_state =
+            state_file.mirror_state_revision < CURRENT_MIRROR_STATE_REVISION;
+        let deleted_mirrors = state_file.deleted_mirrors;
+        let disabled_mirrors = state_file.disabled_mirrors;
 
         let manager = Self {
             directory,
@@ -246,6 +300,8 @@ impl PluginManager {
             client,
             storage,
             installed: RwLock::new(HashMap::new()),
+            deleted_mirrors: Mutex::new(deleted_mirrors),
+            disabled_mirrors: Mutex::new(disabled_mirrors),
         };
 
         let mut paths = collect_manifest_paths(&manager.directory).await?;
@@ -286,63 +342,195 @@ impl PluginManager {
 
             let materialized = manifest.materialize_legacy_mirrors();
             let mut persist_manifest = materialized;
-            if let Some(storage) = &manager.storage {
-                match storage.list_plugin_mirrors(&manifest.id).await {
-                    Ok(stored) if !stored.is_empty() => {
-                        let mut changed = false;
-                        for record in stored {
-                            let mut config =
-                                serde_json::from_str::<MirrorConfig>(&record.config_json)
-                                    .unwrap_or_else(|_| MirrorConfig {
-                                        id: record.mirror_id.clone(),
-                                        name: record.name.clone(),
-                                        enabled: record.enabled,
-                                        validation_status: ValidationStatus::Pending,
-                                        last_validated_at: None,
-                                        last_error: None,
-                                        media_types: manifest.media_types.clone(),
-                                        headers: HashMap::new(),
-                                        action: None,
-                                        url_template: None,
-                                        stream_url_template: None,
-                                        endpoints: HashMap::new(),
-                                        custom: true,
-                                        mode: MirrorMode::Auto,
-                                        note: None,
-                                    });
-                            config.id = record.mirror_id.clone();
-                            config.name = record.name.clone();
-                            config.enabled = record.enabled;
-                            config.validation_status = match record.validation_status.as_str() {
-                                "validated" => ValidationStatus::Validated,
-                                "failed" => ValidationStatus::Failed,
-                                _ => ValidationStatus::Pending,
-                            };
-                            config.last_validated_at = record.last_validated_at.clone();
-                            config.last_error = record.last_error.clone();
-                            if let Some(existing) = manifest
-                                .mirrors
-                                .iter_mut()
-                                .find(|mirror| mirror.id == record.mirror_id)
-                            {
-                                *existing = config;
-                                changed = true;
-                            } else if manifest.mirrors.iter().all(|mirror| mirror.id != config.id) {
-                                manifest.mirrors.push(config);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            persist_manifest = true;
+            let plugin_id = manifest.id.clone();
+            let migrate_official_mirrors =
+                reset_official_mirror_state && plugin_id.starts_with("niche-");
+            let deleted_for_plugin = manager
+                .deleted_mirrors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&plugin_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(official) = official_manifest(&plugin_id) {
+                if migrate_official_mirrors {
+                    // Reset seletivo: o manifesto oficial embutido é a fonte
+                    // canônica de ON/OFF/status/URLs; preserva apenas espelhos
+                    // customizados do usuário e nunca ressuscita IDs em
+                    // `deleted_mirrors`.
+                    let custom_mirrors: Vec<MirrorConfig> = manifest
+                        .mirrors
+                        .iter()
+                        .filter(|mirror| mirror.custom)
+                        .cloned()
+                        .collect();
+                    let mut next = official;
+                    next.mirrors
+                        .retain(|mirror| !deleted_for_plugin.contains(&mirror.id));
+                    for custom in custom_mirrors {
+                        if !deleted_for_plugin.contains(&custom.id)
+                            && next.mirrors.iter().all(|mirror| mirror.id != custom.id)
+                        {
+                            next.mirrors.push(custom);
                         }
                     }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(
-                            plugin = %manifest.id,
-                            %error,
-                            "não foi possível carregar espelhos persistidos no SQLite"
-                        );
+                    manifest = next;
+                    persist_manifest = true;
+                } else {
+                    // Reconciliação não destrutiva: aplica definições oficiais
+                    // atualizadas sem descartar toggles/validação do usuário e
+                    // sem reintroduzir espelhos explicitamente excluídos.
+                    let previous_state: HashMap<
+                        String,
+                        (bool, ValidationStatus, Option<String>, Option<String>),
+                    > = manifest
+                        .mirrors
+                        .iter()
+                        .map(|mirror| {
+                            (
+                                mirror.id.clone(),
+                                (
+                                    mirror.enabled,
+                                    mirror.validation_status,
+                                    mirror.last_validated_at.clone(),
+                                    mirror.last_error.clone(),
+                                ),
+                            )
+                        })
+                        .collect();
+                    let before = manifest.mirrors.len();
+                    manifest
+                        .mirrors
+                        .retain(|mirror| !deleted_for_plugin.contains(&mirror.id));
+                    let mut changed = manifest.mirrors.len() != before;
+                    for official_mirror in official.mirrors {
+                        if deleted_for_plugin.contains(&official_mirror.id) {
+                            continue;
+                        }
+                        let mut merged = official_mirror.clone();
+                        if let Some((enabled, status, last_at, last_error)) =
+                            previous_state.get(&official_mirror.id)
+                        {
+                            merged.enabled = *enabled;
+                            merged.validation_status = *status;
+                            merged.last_validated_at = last_at.clone();
+                            merged.last_error = last_error.clone();
+                        }
+                        if let Some(existing) = manifest
+                            .mirrors
+                            .iter_mut()
+                            .find(|mirror| mirror.id == official_mirror.id)
+                        {
+                            if *existing != merged {
+                                *existing = merged;
+                                changed = true;
+                            }
+                        } else {
+                            manifest.mirrors.push(merged);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        persist_manifest = true;
+                    }
+                }
+            } else {
+                let before = manifest.mirrors.len();
+                manifest
+                    .mirrors
+                    .retain(|mirror| !deleted_for_plugin.contains(&mirror.id));
+                if manifest.mirrors.len() != before {
+                    persist_manifest = true;
+                }
+            }
+
+            if !migrate_official_mirrors {
+                if let Some(storage) = &manager.storage {
+                    match storage.list_plugin_mirrors(&manifest.id).await {
+                        Ok(stored) if !stored.is_empty() => {
+                            let mut changed = false;
+                            for record in stored {
+                                let mut config =
+                                    serde_json::from_str::<MirrorConfig>(&record.config_json)
+                                        .unwrap_or_else(|_| MirrorConfig {
+                                            id: record.mirror_id.clone(),
+                                            name: record.name.clone(),
+                                            enabled: record.enabled,
+                                            validation_status: ValidationStatus::Pending,
+                                            last_validated_at: None,
+                                            last_error: None,
+                                            media_types: manifest.media_types.clone(),
+                                            headers: HashMap::new(),
+                                            action: None,
+                                            url_template: None,
+                                            stream_url_template: None,
+                                            endpoints: HashMap::new(),
+                                            custom: true,
+                                            mode: MirrorMode::Auto,
+                                            allow_unsandboxed: false,
+                                            note: None,
+                                        });
+                                config.id = record.mirror_id.clone();
+                                config.name = record.name.clone();
+                                config.enabled = record.enabled;
+                                config.validation_status = match record.validation_status.as_str() {
+                                    "validated" => ValidationStatus::Validated,
+                                    "failed" => ValidationStatus::Failed,
+                                    _ => ValidationStatus::Pending,
+                                };
+                                config.last_validated_at = record.last_validated_at.clone();
+                                config.last_error = record.last_error.clone();
+                                if let Some(existing) = manifest
+                                    .mirrors
+                                    .iter_mut()
+                                    .find(|mirror| mirror.id == record.mirror_id)
+                                {
+                                    // O manifesto atual é a fonte canônica para
+                                    // URL, modo, endpoints e flags novas; do
+                                    // SQLite aplicamos apenas o estado editável
+                                    // (ON/OFF e validação).
+                                    existing.enabled = config.enabled;
+                                    existing.validation_status = config.validation_status;
+                                    existing.last_validated_at = config.last_validated_at;
+                                    existing.last_error = config.last_error;
+                                    changed = true;
+                                } else if deleted_for_plugin.contains(&config.id) {
+                                    let _ = storage
+                                        .delete_plugin_mirror(&manifest.id, &config.id)
+                                        .await;
+                                } else if manifest
+                                    .mirrors
+                                    .iter()
+                                    .all(|mirror| mirror.id != config.id)
+                                {
+                                    manifest.mirrors.push(config);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                persist_manifest = true;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                plugin = %manifest.id,
+                                %error,
+                                "não foi possível carregar espelhos persistidos no SQLite"
+                            );
+                        }
+                    }
+                }
+                let disabled_for_plugin = manager
+                    .disabled_mirrors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&plugin_id)
+                    .cloned()
+                    .unwrap_or_default();
+                for mirror in &mut manifest.mirrors {
+                    if disabled_for_plugin.contains(&mirror.id) {
+                        mirror.enabled = false;
                     }
                 }
             }
@@ -353,7 +541,22 @@ impl PluginManager {
                     }
                 }
             }
-            if manager.storage.is_some() {
+            if let Some(storage) = &manager.storage {
+                // Remove linhas órfãs no SQLite (ex.: espelhos excluídos,
+                // removidos do catálogo oficial ou em `deleted_mirrors`).
+                if let Ok(stored) = storage.list_plugin_mirrors(&manifest.id).await {
+                    for record in stored {
+                        if !manifest
+                            .mirrors
+                            .iter()
+                            .any(|mirror| mirror.id == record.mirror_id)
+                        {
+                            let _ = storage
+                                .delete_plugin_mirror(&manifest.id, &record.mirror_id)
+                                .await;
+                        }
+                    }
+                }
                 for mirror in &manifest.mirrors {
                     if let Err(error) = manager.persist_mirror_storage(&manifest.id, mirror).await {
                         tracing::warn!(
@@ -382,6 +585,18 @@ impl PluginManager {
 
         let count = loaded.len();
         *manager.installed.write().await = loaded;
+
+        if reset_official_mirror_state {
+            manager
+                .disabled_mirrors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|plugin_id, _| !plugin_id.starts_with("niche-"));
+            let installed = manager.installed.read().await;
+            if let Err(error) = manager.persist_state(&installed).await {
+                tracing::warn!(%error, "não foi possível persistir a revisão de estado dos plugins");
+            }
+        }
 
         tracing::info!(
             directory = %manager.directory.display(),
@@ -865,6 +1080,7 @@ impl PluginManager {
                 enabled: true,
             },
         );
+        self.clear_plugin_mirror_state(&plugin_id);
 
         // Remove eventual id desativado remanescente no arquivo de estado.
         if let Err(error) = self.persist_state(&installed).await {
@@ -1022,6 +1238,7 @@ impl PluginManager {
         }
 
         installed.remove(id);
+        self.clear_plugin_mirror_state(id);
 
         if let Some(storage) = &self.storage {
             if let Ok(stored) = storage.list_plugin_mirrors(id).await {
@@ -1177,6 +1394,7 @@ impl PluginManager {
             endpoints,
             custom: true,
             mode: input.mode.unwrap_or_default(),
+            allow_unsandboxed: input.allow_unsandboxed.unwrap_or(false),
             note: None,
         };
         let previous_mirrors = plugin.manifest.mirrors.clone();
@@ -1202,7 +1420,11 @@ impl PluginManager {
             let _ = self.register_if_enabled(&plugin.manifest, enabled).await;
             return Err(error);
         }
-        Ok(plugin.info())
+        self.forget_deleted_mirror(plugin_id, &mirror.id);
+        self.set_disabled_mirror_override(plugin_id, &mirror.id, true);
+        let info = plugin.info();
+        self.persist_state(&installed).await?;
+        Ok(info)
     }
 
     /// Edita nome, estado on/off, URL/template, headers ou media_types de um
@@ -1238,6 +1460,10 @@ impl PluginManager {
             }
             if let Some(mode) = input.mode {
                 mirror.mode = mode;
+                content_changed = true;
+            }
+            if let Some(allow_unsandboxed) = input.allow_unsandboxed {
+                mirror.allow_unsandboxed = allow_unsandboxed;
                 content_changed = true;
             }
             if let Some(name) = input.name {
@@ -1350,7 +1576,10 @@ impl PluginManager {
             let _ = self.register_if_enabled(&plugin.manifest, enabled).await;
             return Err(error);
         }
-        Ok(plugin.info())
+        self.set_disabled_mirror_override(plugin_id, mirror_id, updated_mirror.enabled);
+        let info = plugin.info();
+        self.persist_state(&installed).await?;
+        Ok(info)
     }
 
     /// Remove um sub-provedor/espelho do manifesto e do estado persistido.
@@ -1394,7 +1623,11 @@ impl PluginManager {
         if let Some(storage) = &self.storage {
             let _ = storage.delete_plugin_mirror(plugin_id, mirror_id).await;
         }
-        Ok(plugin.info())
+        self.record_deleted_mirror(plugin_id, mirror_id);
+        self.set_disabled_mirror_override(plugin_id, mirror_id, true);
+        let info = plugin.info();
+        self.persist_state(&installed).await?;
+        Ok(info)
     }
 
     /// Executa o teste real isolado de um espelho e persiste o resultado no
@@ -1424,17 +1657,9 @@ impl PluginManager {
             (plugin.manifest.clone(), mirror)
         };
 
-        let outcome = match tokio::time::timeout(
-            Duration::from_secs(10),
-            self.run_mirror_validation(&manifest, &mirror),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(MythraError::Upstream(
-                "timeout de validação do espelho (10s)".to_owned(),
-            )),
-        };
+        let outcome = self
+            .run_mirror_validation_with_retry(&manifest, &mirror)
+            .await;
         let now = now_rfc3339();
         let (validation_status, last_error, ok, message, http_status, streams_found, pages_found) =
             match outcome {
@@ -1522,6 +1747,46 @@ impl PluginManager {
         Ok(reports)
     }
 
+    /// Executa uma tentativa de validação com timeout de 15 s; erros de
+    /// transporte/timeout têm direito a 1 retry curto (500 ms).
+    async fn run_mirror_validation_with_retry(
+        &self,
+        manifest: &PluginManifest,
+        mirror: &MirrorConfig,
+    ) -> Result<MirrorValidationOutcome> {
+        match self.run_mirror_validation_attempt(manifest, mirror).await {
+            Err(error) if matches!(error, MythraError::Upstream(_)) => {
+                tracing::debug!(
+                    plugin = %manifest.id,
+                    mirror = %mirror.id,
+                    %error,
+                    "validação falhou por transporte/timeout; repetindo após 500 ms"
+                );
+                tokio::time::sleep(Duration::from_millis(VALIDATION_RETRY_DELAY_MS)).await;
+                self.run_mirror_validation_attempt(manifest, mirror).await
+            }
+            other => other,
+        }
+    }
+
+    async fn run_mirror_validation_attempt(
+        &self,
+        manifest: &PluginManifest,
+        mirror: &MirrorConfig,
+    ) -> Result<MirrorValidationOutcome> {
+        match tokio::time::timeout(
+            Duration::from_secs(VALIDATION_TIMEOUT_SECS),
+            self.run_mirror_validation(manifest, mirror),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(MythraError::Upstream(format!(
+                "timeout de validação do espelho ({VALIDATION_TIMEOUT_SECS}s)"
+            ))),
+        }
+    }
+
     async fn run_mirror_validation(
         &self,
         manifest: &PluginManifest,
@@ -1556,7 +1821,11 @@ impl PluginManager {
 
         // 1) Espelhos de stream/embed (vídeo).
         if mirror.declares_action(PluginAction::Streams) {
-            let (item, unit) = canonical_video_test(&effective_types);
+            let (item, unit) = if is_kairou_mirror(mirror) {
+                kairou_video_test(&effective_types)
+            } else {
+                canonical_video_test(&effective_types)
+            };
             let streams = provider.validate_catalog_streams(&item, &unit).await?;
             let first_url = streams
                 .first()
@@ -1678,7 +1947,16 @@ impl PluginManager {
         let first_chapter = chapters.first().ok_or_else(|| {
             MythraError::InvalidResponse("Seletor vazio: nenhum capítulo extraído".to_owned())
         })?;
-        if check_pages {
+        // Unidades com `download_url` são formatos de download direto (PDF/EPUB)
+        // no leitor; não precisam de endpoint `pages` para serem validadas.
+        let download_only = matches!(
+            first_chapter,
+            crate::models::ContentUnit::Chapter {
+                download_url: Some(url),
+                ..
+            } if !url.trim().is_empty()
+        );
+        if check_pages && !download_only {
             let pages = ReadingProvider::get_pages(provider, first_chapter.id()).await?;
             if pages.is_empty() {
                 return Err(MythraError::InvalidResponse(
@@ -1696,6 +1974,17 @@ impl PluginManager {
                 pages_found: Some(pages.len()),
             });
         }
+        if check_pages && download_only {
+            return Ok(MirrorValidationOutcome {
+                message: format!(
+                    "Leitura validada: {} capítulo(s) com download direto no primeiro capítulo.",
+                    chapters.len()
+                ),
+                http_status: Some(200),
+                streams_found: None,
+                pages_found: None,
+            });
+        }
         Ok(MirrorValidationOutcome {
             message: format!("Capítulos validados ({} capítulo(s)).", chapters.len()),
             http_status: Some(200),
@@ -1708,13 +1997,183 @@ impl PluginManager {
         self.directory.join(format!("{id}.json"))
     }
 
+    fn record_deleted_mirror(&self, plugin_id: &str, mirror_id: &str) {
+        let mut guard = self
+            .deleted_mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .insert(mirror_id.to_owned());
+    }
+
+    fn forget_deleted_mirror(&self, plugin_id: &str, mirror_id: &str) {
+        let mut guard = self
+            .deleted_mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(set) = guard.get_mut(plugin_id) {
+            set.remove(mirror_id);
+            if set.is_empty() {
+                guard.remove(plugin_id);
+            }
+        }
+    }
+
+    fn clear_plugin_mirror_state(&self, plugin_id: &str) {
+        self.deleted_mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(plugin_id);
+        self.disabled_mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(plugin_id);
+    }
+
+    fn set_disabled_mirror_override(&self, plugin_id: &str, mirror_id: &str, enabled: bool) {
+        let mut guard = self
+            .disabled_mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if enabled {
+            if let Some(set) = guard.get_mut(plugin_id) {
+                set.remove(mirror_id);
+                if set.is_empty() {
+                    guard.remove(plugin_id);
+                }
+            }
+        } else {
+            guard
+                .entry(plugin_id.to_owned())
+                .or_default()
+                .insert(mirror_id.to_owned());
+        }
+    }
+
+    /// Restaura os espelhos oficiais padrão do plugin e limpa `deleted_mirrors`
+    /// (e overrides ON/OFF) para que provedores oficiais possam voltar.
+    pub async fn restore_default_mirrors(&self, plugin_id: &str) -> Result<InstalledPluginInfo> {
+        validate_plugin_id(plugin_id)?;
+        let mut installed = self.installed.write().await;
+        if !installed.contains_key(plugin_id) {
+            return Err(MythraError::NotFound(format!(
+                "plugin '{plugin_id}' não está instalado"
+            )));
+        }
+        self.clear_plugin_mirror_state(plugin_id);
+        if let Some(official) = official_manifest(plugin_id) {
+            let custom_mirrors: Vec<MirrorConfig> = installed
+                .get(plugin_id)
+                .map(|plugin| {
+                    plugin
+                        .manifest
+                        .mirrors
+                        .iter()
+                        .filter(|mirror| mirror.custom)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut next = official;
+            for custom in custom_mirrors {
+                if next.mirrors.iter().all(|mirror| mirror.id != custom.id) {
+                    next.mirrors.push(custom);
+                }
+            }
+            let previous_manifest = installed
+                .get(plugin_id)
+                .map(|plugin| plugin.manifest.clone())
+                .expect("plugin verificado acima");
+            {
+                let plugin = installed
+                    .get_mut(plugin_id)
+                    .expect("plugin verificado acima");
+                plugin.manifest = next;
+            }
+            if let Err(error) = installed
+                .get(plugin_id)
+                .expect("plugin verificado acima")
+                .manifest
+                .validate()
+            {
+                if let Some(plugin) = installed.get_mut(plugin_id) {
+                    plugin.manifest = previous_manifest;
+                }
+                return Err(error);
+            }
+            let manifest = installed
+                .get(plugin_id)
+                .expect("plugin verificado acima")
+                .manifest
+                .clone();
+            let enabled = installed
+                .get(plugin_id)
+                .expect("plugin verificado acima")
+                .enabled;
+            if let Err(error) = self.write_manifest(plugin_id, &manifest).await {
+                if let Some(plugin) = installed.get_mut(plugin_id) {
+                    plugin.manifest = previous_manifest;
+                }
+                return Err(error);
+            }
+            if let Err(error) = self.register_if_enabled(&manifest, enabled).await {
+                if let Some(plugin) = installed.get_mut(plugin_id) {
+                    plugin.manifest = previous_manifest.clone();
+                }
+                let _ = self.write_manifest(plugin_id, &previous_manifest).await;
+                return Err(error);
+            }
+            if let Some(storage) = &self.storage {
+                if let Ok(stored) = storage.list_plugin_mirrors(plugin_id).await {
+                    for record in stored {
+                        if !manifest
+                            .mirrors
+                            .iter()
+                            .any(|mirror| mirror.id == record.mirror_id)
+                        {
+                            let _ = storage
+                                .delete_plugin_mirror(plugin_id, &record.mirror_id)
+                                .await;
+                        }
+                    }
+                }
+                for mirror in &manifest.mirrors {
+                    let _ = self.persist_mirror_storage(plugin_id, mirror).await;
+                }
+            }
+        }
+        self.persist_state(&installed).await?;
+        let info = installed
+            .get(plugin_id)
+            .map(InstalledPlugin::info)
+            .ok_or_else(|| {
+                MythraError::NotFound(format!("plugin '{plugin_id}' não está instalado"))
+            })?;
+        Ok(info)
+    }
+
     async fn persist_state(&self, installed: &HashMap<String, InstalledPlugin>) -> Result<()> {
+        let deleted_mirrors = self
+            .deleted_mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let disabled_mirrors = self
+            .disabled_mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let state = PluginStateFile {
             disabled: installed
                 .iter()
                 .filter(|(_, plugin)| !plugin.enabled)
                 .map(|(id, _)| id.clone())
                 .collect(),
+            mirror_state_revision: CURRENT_MIRROR_STATE_REVISION,
+            deleted_mirrors,
+            disabled_mirrors,
         };
         let serialized = serde_json::to_string_pretty(&state).map_err(|error| {
             MythraError::Storage(format!(
@@ -1799,7 +2258,7 @@ fn short_error_message(error: &MythraError) -> String {
         MythraError::Upstream(message) => {
             let lower = message.to_ascii_lowercase();
             if lower.contains("timeout") || lower.contains("timed out") {
-                "Timeout 10s".to_owned()
+                format!("Timeout {VALIDATION_TIMEOUT_SECS}s")
             } else if lower.contains("dns")
                 || lower.contains("connect")
                 || lower.contains("recus")
@@ -1867,8 +2326,79 @@ fn test_media_item(
             .collect(),
         year: Some(year),
         rating: None,
+        language: None,
+        cache_warning: None,
         media_type,
         provider_id: "test-catalog".to_owned(),
+    }
+}
+
+fn is_kairou_mirror(mirror: &MirrorConfig) -> bool {
+    mirror.id.eq_ignore_ascii_case("kairou")
+        || mirror
+            .specs_for(PluginAction::Streams)
+            .iter()
+            .any(|spec| spec.url_template.contains("kairou.space"))
+}
+
+fn kairou_video_test(media_types: &[MediaType]) -> (MediaItem, DirectUnitContext) {
+    if media_types.is_empty() || media_types.contains(&MediaType::Movie) {
+        (
+            test_media_item(
+                "tmdb:603",
+                "Matrix",
+                MediaType::Movie,
+                Some("603"),
+                Some("tt0133093"),
+                None,
+                &["The Matrix"],
+                1999,
+            ),
+            DirectUnitContext {
+                unit_id: Some("tmdb:603".to_owned()),
+                season: Some(1),
+                episode: Some(1.0),
+                title: Some("Matrix".to_owned()),
+            },
+        )
+    } else if media_types.contains(&MediaType::Series) {
+        (
+            test_media_item(
+                "tmdb:tv:1396",
+                "Breaking Bad",
+                MediaType::Series,
+                Some("1396"),
+                Some("tt0903747"),
+                None,
+                &["Breaking Bad"],
+                2008,
+            ),
+            DirectUnitContext {
+                unit_id: Some("tmdb:tv:1396:S01E01".to_owned()),
+                season: Some(1),
+                episode: Some(1.0),
+                title: Some("Piloto".to_owned()),
+            },
+        )
+    } else {
+        (
+            test_media_item(
+                "anilist:154587",
+                "Frieren: Beyond Journey's End",
+                MediaType::Anime,
+                None,
+                None,
+                Some("154587"),
+                &["Frieren: Beyond Journey's End", "Sousou no Frieren"],
+                2023,
+            ),
+            DirectUnitContext {
+                unit_id: Some("anilist:154587:S01E01".to_owned()),
+                season: Some(1),
+                episode: Some(1.0),
+                title: Some("The Journey's End".to_owned()),
+            },
+        )
     }
 }
 
@@ -1955,7 +2485,7 @@ fn canonical_reading_test(media_type: MediaType) -> (MediaItem, DirectUnitContex
         ),
         _ => {
             let mut item = test_media_item(
-                "gutendex:84",
+                "book:84",
                 "Frankenstein",
                 MediaType::Book,
                 None,
@@ -2070,28 +2600,28 @@ async fn collect_manifest_paths(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-async fn read_disabled_state(directory: &Path) -> BTreeSet<String> {
+async fn read_plugin_state(directory: &Path) -> PluginStateFile {
     let path = directory.join(STATE_FILE_NAME);
     match tokio::fs::read_to_string(&path).await {
         Ok(raw) => match serde_json::from_str::<PluginStateFile>(&raw) {
-            Ok(state) => state.disabled,
+            Ok(state) => state,
             Err(error) => {
                 tracing::warn!(
                     file = %path.display(),
                     %error,
                     "arquivo de estado de plugins inválido; assumindo todos habilitados"
                 );
-                BTreeSet::new()
+                PluginStateFile::default()
             }
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PluginStateFile::default(),
         Err(error) => {
             tracing::warn!(
                 file = %path.display(),
                 %error,
                 "não foi possível ler o estado de plugins; assumindo todos habilitados"
             );
-            BTreeSet::new()
+            PluginStateFile::default()
         }
     }
 }
@@ -2244,13 +2774,21 @@ mod tests {
         assert_eq!(catalog.metadata[0].name, "Local Plugin");
 
         let registry_snapshot = registry.read().await.clone();
-        // Extensão externa não participa da busca global automática...
-        assert!(registry_snapshot
+        // Busca Catalog-First global: extensões externas de vídeo/mangá ficam
+        // fora, mas o catálogo externo de livros participa de `type=book` para
+        // que Open Library/Archive/Standard Ebooks participem de `type=book`.
+        let global_books = registry_snapshot
             .search("qualquer", Some(crate::models::MediaType::Book))
+            .await
+            .unwrap();
+        assert_eq!(global_books.len(), 1);
+        assert_eq!(global_books[0].provider_id, "local-plugin");
+        assert!(registry_snapshot
+            .search("qualquer", Some(crate::models::MediaType::Movie))
             .await
             .unwrap()
             .is_empty());
-        // ...mas pode ser consultada explicitamente por filtro de provedor.
+        // Também pode ser consultada explicitamente por filtro de provedor.
         let results = registry_snapshot
             .search_filtered(
                 "qualquer",
@@ -2681,6 +3219,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn official_manifest_migration_resets_stale_on_state_and_preserves_later_toggles() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageRepository> = Arc::new(
+            crate::storage::SqliteStorage::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let manifest = json!({
+            "id": "niche-migration-test",
+            "name": "Migração",
+            "version": "1.0.0",
+            "author": "Mythra",
+            "description": "teste de migração",
+            "capabilities": ["video"],
+            "media_types": ["movie"],
+            "requires_ids": ["tmdb_id"],
+            "mirrors": [{
+                "id": "m",
+                "name": "m",
+                "enabled": false,
+                "mode": "embed",
+                "validation_status": "validated",
+                "media_types": ["movie"],
+                "url_template": "https://example.com/movie/{tmdb_id}",
+                "endpoints": {
+                    "streams": {
+                        "fallbacks": [{
+                            "url_template": "https://example.com/movie/{tmdb_id}",
+                            "method": "GET",
+                            "extractor": {
+                                "type": "html_css",
+                                "item_selector": "video",
+                                "fields": { "url": { "selector": "video", "attribute": "src" } }
+                            }
+                        }]
+                    }
+                }
+            }]
+        });
+        tokio::fs::write(
+            directory.path().join("niche-migration-test.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(directory.path().join(".state.json"), r#"{"disabled":[]}"#)
+            .await
+            .unwrap();
+        storage
+            .upsert_plugin_mirror(&StoredPluginMirror {
+                plugin_id: "niche-migration-test".to_owned(),
+                mirror_id: "m".to_owned(),
+                name: "m".to_owned(),
+                enabled: true,
+                validation_status: "failed".to_owned(),
+                last_validated_at: None,
+                last_error: Some("estado antigo".to_owned()),
+                config_json: "{}".to_owned(),
+                updated_at: now_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+        let registry = Arc::new(RwLock::new(ProviderRegistry::new()));
+        let manager = PluginManager::load_with_storage(
+            directory.path(),
+            Arc::clone(&registry),
+            test_client(),
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap();
+        let plugins = manager.list_plugins().await;
+        let mirror = &plugins[0].mirrors[0];
+        assert!(!mirror.enabled, "manifesto oficial OFF deve prevalecer");
+        assert_eq!(mirror.validation_status, ValidationStatus::Validated);
+        let stored = storage
+            .list_plugin_mirrors("niche-migration-test")
+            .await
+            .unwrap();
+        assert!(!stored[0].enabled);
+        assert_eq!(stored[0].validation_status, "validated");
+        let state_raw = tokio::fs::read_to_string(directory.path().join(".state.json"))
+            .await
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        assert_eq!(
+            state["mirror_state_revision"],
+            json!(CURRENT_MIRROR_STATE_REVISION)
+        );
+
+        // Depois da migração, toggles do usuário continuam persistindo.
+        manager
+            .update_mirror(
+                "niche-migration-test",
+                "m",
+                UpdateMirrorInput {
+                    enabled: Some(true),
+                    ..UpdateMirrorInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        drop(manager);
+        let registry2 = Arc::new(RwLock::new(ProviderRegistry::new()));
+        let manager2 = PluginManager::load_with_storage(
+            directory.path(),
+            registry2,
+            test_client(),
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap();
+        let reloaded = manager2.list_plugins().await;
+        assert!(reloaded[0].mirrors[0].enabled);
+    }
+
+    #[tokio::test]
     async fn embed_mirror_validation_accepts_http_200_player_html_without_empty_selector_error() {
         let seen = StdArc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen_handler = StdArc::clone(&seen);
@@ -2773,5 +3429,173 @@ mod tests {
         );
 
         server.abort();
+    }
+    #[tokio::test]
+    async fn official_migration_removes_stale_mirror_from_manifest_and_sqlite() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageRepository> = Arc::new(
+            crate::storage::SqliteStorage::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let raw = include_str!("../../plugins-catalog/niche-anime.json");
+        let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut stale = value["mirrors"][0].clone();
+        stale["id"] = json!("stale-mirror");
+        stale["name"] = json!("stale-mirror");
+        value["mirrors"].as_array_mut().unwrap().push(stale);
+        tokio::fs::write(
+            directory.path().join("niche-anime.json"),
+            serde_json::to_string_pretty(&value).unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            directory.path().join(".state.json"),
+            r#"{"disabled":[],"mirror_state_revision":3}"#,
+        )
+        .await
+        .unwrap();
+        storage
+            .upsert_plugin_mirror(&StoredPluginMirror {
+                plugin_id: "niche-anime".to_owned(),
+                mirror_id: "stale-mirror".to_owned(),
+                name: "stale-mirror".to_owned(),
+                enabled: true,
+                validation_status: "failed".to_owned(),
+                last_validated_at: None,
+                last_error: Some("old".to_owned()),
+                config_json: "{}".to_owned(),
+                updated_at: now_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+        let registry = Arc::new(RwLock::new(ProviderRegistry::new()));
+        let manager = PluginManager::load_with_storage(
+            directory.path(),
+            Arc::clone(&registry),
+            test_client(),
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap();
+        let plugins = manager.list_plugins().await;
+        assert!(plugins[0]
+            .mirrors
+            .iter()
+            .all(|mirror| mirror.id != "stale-mirror"));
+        assert!(storage
+            .list_plugin_mirrors("niche-anime")
+            .await
+            .unwrap()
+            .iter()
+            .all(|mirror| mirror.mirror_id != "stale-mirror"));
+        let manifest = tokio::fs::read_to_string(directory.path().join("niche-anime.json"))
+            .await
+            .unwrap();
+        assert!(!manifest.contains("stale-mirror"));
+        let state: serde_json::Value = serde_json::from_str(
+            &tokio::fs::read_to_string(directory.path().join(".state.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            state["mirror_state_revision"],
+            json!(CURRENT_MIRROR_STATE_REVISION)
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_mirror_is_not_resurrected_until_restore_default_mirrors() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageRepository> = Arc::new(
+            crate::storage::SqliteStorage::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let raw = include_str!("../../plugins-catalog/niche-anime.json");
+        tokio::fs::write(directory.path().join("niche-anime.json"), raw)
+            .await
+            .unwrap();
+        let registry = Arc::new(RwLock::new(ProviderRegistry::new()));
+        let manager = PluginManager::load_with_storage(
+            directory.path(),
+            Arc::clone(&registry),
+            test_client(),
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap();
+        let info = manager
+            .remove_mirror("niche-anime", "kairou")
+            .await
+            .unwrap();
+        assert!(info.mirrors.iter().all(|mirror| mirror.id != "kairou"));
+        let state: serde_json::Value = serde_json::from_str(
+            &tokio::fs::read_to_string(directory.path().join(".state.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(state["deleted_mirrors"]["niche-anime"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "kairou"));
+        assert!(storage
+            .list_plugin_mirrors("niche-anime")
+            .await
+            .unwrap()
+            .iter()
+            .all(|mirror| mirror.mirror_id != "kairou"));
+        drop(manager);
+
+        let registry2 = Arc::new(RwLock::new(ProviderRegistry::new()));
+        let manager2 = PluginManager::load_with_storage(
+            directory.path(),
+            Arc::clone(&registry2),
+            test_client(),
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap();
+        let reloaded = manager2.list_plugins().await;
+        assert!(
+            reloaded[0]
+                .mirrors
+                .iter()
+                .all(|mirror| mirror.id != "kairou"),
+            "espelho excluído não pode ser ressuscitado pela reconciliação"
+        );
+        let manifest = tokio::fs::read_to_string(directory.path().join("niche-anime.json"))
+            .await
+            .unwrap();
+        assert!(!manifest.contains("\"id\": \"kairou\""));
+
+        let restored = manager2
+            .restore_default_mirrors("niche-anime")
+            .await
+            .unwrap();
+        assert!(restored.mirrors.iter().any(|mirror| mirror.id == "kairou"));
+        assert!(storage
+            .list_plugin_mirrors("niche-anime")
+            .await
+            .unwrap()
+            .iter()
+            .any(|mirror| mirror.mirror_id == "kairou"));
+        let state_after: serde_json::Value = serde_json::from_str(
+            &tokio::fs::read_to_string(directory.path().join(".state.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            state_after["deleted_mirrors"].get("niche-anime").is_none()
+                || state_after["deleted_mirrors"]["niche-anime"]
+                    .as_array()
+                    .is_some_and(|items| items.is_empty())
+        );
     }
 }

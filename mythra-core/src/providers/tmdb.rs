@@ -757,6 +757,8 @@ fn map_search_movie(dto: SearchMovieDto) -> Option<MediaItem> {
         alternative_titles,
         year: parse_year(dto.release_date.as_deref()),
         rating: rating_from(dto.vote_average),
+        language: None,
+        cache_warning: None,
         media_type: MediaType::Movie,
         provider_id: PROVIDER_ID.to_owned(),
     };
@@ -788,6 +790,8 @@ fn map_search_tv(dto: SearchTvDto) -> Option<MediaItem> {
         alternative_titles,
         year: parse_year(dto.first_air_date.as_deref()),
         rating: rating_from(dto.vote_average),
+        language: None,
+        cache_warning: None,
         media_type: MediaType::Series,
         provider_id: PROVIDER_ID.to_owned(),
     };
@@ -834,6 +838,8 @@ fn map_movie_details(dto: MovieDetailsDto, requested_id: u64) -> Result<MediaIte
         alternative_titles,
         year: parse_year(dto.release_date.as_deref()),
         rating: rating_from(dto.vote_average),
+        language: None,
+        cache_warning: None,
         media_type: MediaType::Movie,
         provider_id: PROVIDER_ID.to_owned(),
     };
@@ -873,6 +879,8 @@ fn map_tv_details(dto: TvDetailsDto, requested_id: u64) -> Result<MediaItem> {
         alternative_titles,
         year: parse_year(dto.first_air_date.as_deref()),
         rating: rating_from(dto.vote_average),
+        language: None,
+        cache_warning: None,
         media_type: MediaType::Series,
         provider_id: PROVIDER_ID.to_owned(),
     };

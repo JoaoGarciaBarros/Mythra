@@ -14,6 +14,7 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  RotateCcw,
   Trash2,
   TriangleAlert,
   X,
@@ -28,6 +29,7 @@ import {
   getPlugins,
   getSettings,
   installPlugin,
+  restoreDefaultMirrors,
   testTmdbConnection,
   togglePlugin,
   updatePluginMirror,
@@ -82,13 +84,7 @@ const NATIVE_PROVIDERS: NativeProvider[] = [
       "Fallback automático de metadados públicos de filmes e séries (IMDb) quando a TMDB API Key não está configurada.",
     capabilities: ["metadata"],
   },
-  {
-    id: "gutendex",
-    name: "Gutendex (Project Gutenberg)",
-    description:
-      "Metadados e leitura de livros em domínio público: capítulos em HTML/texto paginado e EPUB para download.",
-    capabilities: ["metadata", "reading"],
-  },
+
   {
     id: "anilist",
     name: "AniList",
@@ -162,44 +158,42 @@ const CAPABILITY_META: Record<
 const CAPABILITY_ORDER: PluginCapability[] = ["video", "reading", "metadata"];
 
 const SAMPLE_MANIFEST = `{
-  "id": "sample-gutendex",
-  "name": "Gutendex Alternativo (Exemplo)",
+  "id": "sample-openlibrary",
+  "name": "Open Library (Exemplo)",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Plugin de exemplo somente de metadados que consulta a API pública do Gutendex via JSONPath.",
+  "description": "Plugin de exemplo somente de metadados que consulta a API p?blica da Open Library via JSONPath.",
   "capabilities": ["metadata"],
   "default_media_type": "book",
+  "media_types": ["book"],
+  "base_url": "https://openlibrary.org",
   "default_headers": {
     "Accept": "application/json"
   },
   "endpoints": {
     "search": {
-      "url_template": "https://gutendex.com/books/?search={query}",
+      "url_template": "https://openlibrary.org/search.json?q={query}&limit=10",
       "method": "GET",
       "extractor": {
         "type": "json_path",
-        "root_path": "/results",
+        "root_path": "/docs",
         "fields": {
-          "id": "id",
+          "id": "key",
           "title": "title",
-          "synopsis": "summaries.0",
-          "poster_url": "/formats/image~1jpeg",
-          "external_ids.gutendex": "id"
+          "external_ids.openlibrary": "key"
         }
       }
     },
     "details": {
-      "url_template": "https://gutendex.com/books/{id}/",
+      "url_template": "https://openlibrary.org/search.json?q={id}&limit=1",
       "method": "GET",
       "extractor": {
         "type": "json_path",
-        "root_path": "",
+        "root_path": "/docs",
         "fields": {
-          "id": "id",
+          "id": "key",
           "title": "title",
-          "synopsis": "summaries.0",
-          "poster_url": "/formats/image~1jpeg",
-          "external_ids.gutendex": "id"
+          "external_ids.openlibrary": "key"
         }
       }
     }
@@ -611,7 +605,7 @@ function InstallPluginModal({ onClose, onInstalled }: InstallPluginModalProps) {
                       disabled={busy}
                       className="inline-flex min-h-11 items-center gap-1.5 rounded-sm border border-white/80 bg-white/[0.03] px-3 text-[11px] font-semibold text-white transition hover:border-white hover:bg-white/10 disabled:opacity-50"
                     >
-                      Usar exemplo (Gutendex)
+                      Usar exemplo (Open Library)
                     </button>
                     <button
                       type="button"
@@ -757,7 +751,10 @@ export default function Plugins() {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [tmdbTest, setTmdbTest] = useState<{ ok: boolean; message: string } | null>(null);
   const [mirrorPendingKeys, setMirrorPendingKeys] = useState<Set<string>>(new Set());
+  const [confirmingMirrorDeleteKey, setConfirmingMirrorDeleteKey] = useState<string | null>(null);
+  const [restoringPluginIds, setRestoringPluginIds] = useState<Set<string>>(new Set());
   const [validatingPluginIds, setValidatingPluginIds] = useState<Set<string>>(new Set());
+  const [disablingFailedPluginIds, setDisablingFailedPluginIds] = useState<Set<string>>(new Set());
   const [addingMirrorPluginId, setAddingMirrorPluginId] = useState<string | null>(null);
   const [newMirrorName, setNewMirrorName] = useState("");
   const [newMirrorUrl, setNewMirrorUrl] = useState("");
@@ -1103,6 +1100,49 @@ export default function Plugins() {
     }
   };
 
+  const handleDisableFailedMirrors = async (plugin: InstalledPluginInfo) => {
+    if (disablingFailedPluginIds.has(plugin.id)) {
+      return;
+    }
+    const failedEnabled = (plugin.mirrors ?? []).filter(
+      (mirror) => mirror.enabled && mirror.validation_status === "failed",
+    );
+    if (failedEnabled.length === 0) {
+      setFeedback({
+        tone: "success",
+        message: `"${plugin.name}" não possui provedores falhos ativos para desativar.`,
+      });
+      return;
+    }
+    setDisablingFailedPluginIds((previous) => new Set(previous).add(plugin.id));
+    let disabledCount = 0;
+    try {
+      for (const mirror of failedEnabled) {
+        const updated = await updatePluginMirror(plugin.id, mirror.id, { enabled: false });
+        replacePlugin(updated);
+        disabledCount += 1;
+      }
+      setFeedback({
+        tone: "success",
+        message: `"${plugin.name}": ${disabledCount} provedor(es) falho(s) desativado(s) (OFF).`,
+      });
+    } catch (error) {
+      setFeedback({
+        tone: "error",
+        message: errorMessage(
+          error,
+          `Não foi possível desativar os provedores falhos de "${plugin.name}".`,
+        ),
+      });
+    } finally {
+      setDisablingFailedPluginIds((previous) => {
+        const next = new Set(previous);
+        next.delete(plugin.id);
+        return next;
+      });
+    }
+  };
+
   const openAddMirror = (pluginId: string) => {
     setAddingMirrorPluginId(pluginId);
     setNewMirrorName("");
@@ -1154,21 +1194,52 @@ export default function Plugins() {
     if (mirrorPendingKeys.has(key)) {
       return;
     }
+    setConfirmingMirrorDeleteKey(null);
     markMirrorPending(key, true);
     try {
       const updated = await deletePluginMirror(plugin.id, mirror.id);
       replacePlugin(updated);
       setFeedback({
         tone: "success",
-        message: `Provedor "${mirror.name}" removido de "${plugin.name}".`,
+        message: `Provedor "${mirror.name}" excluído de "${plugin.name}".`,
       });
     } catch (error) {
       setFeedback({
         tone: "error",
-        message: errorMessage(error, `Não foi possível remover o provedor "${mirror.name}".`),
+        message: errorMessage(error, `Não foi possível excluir o provedor "${mirror.name}".`),
       });
     } finally {
       markMirrorPending(key, false);
+    }
+  };
+
+  const handleRestoreDefaultMirrors = async (plugin: InstalledPluginInfo) => {
+    if (restoringPluginIds.has(plugin.id)) {
+      return;
+    }
+    setRestoringPluginIds((previous) => new Set(previous).add(plugin.id));
+    try {
+      const updated = await restoreDefaultMirrors(plugin.id);
+      replacePlugin(updated);
+      setConfirmingMirrorDeleteKey(null);
+      setFeedback({
+        tone: "success",
+        message: `Espelhos padrão de "${plugin.name}" restaurados e lista de excluídos limpa.`,
+      });
+    } catch (error) {
+      setFeedback({
+        tone: "error",
+        message: errorMessage(
+          error,
+          `Não foi possível restaurar os espelhos padrão de "${plugin.name}".`,
+        ),
+      });
+    } finally {
+      setRestoringPluginIds((previous) => {
+        const next = new Set(previous);
+        next.delete(plugin.id);
+        return next;
+      });
     }
   };
 
@@ -1588,6 +1659,46 @@ export default function Plugins() {
                           )}
                           Validar todos
                         </button>
+                        {(plugin.mirrors ?? []).some(
+                          (mirror) => mirror.enabled && mirror.validation_status === "failed",
+                        ) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void handleDisableFailedMirrors(plugin);
+                            }}
+                            disabled={
+                              disablingFailedPluginIds.has(plugin.id) ||
+                              validatingPluginIds.has(plugin.id)
+                            }
+                            className="inline-flex min-h-11 items-center gap-1.5 rounded border border-white/60 px-3 text-xs font-semibold text-white/80 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                          >
+                            {disablingFailedPluginIds.has(plugin.id) ? (
+                              <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+                            ) : (
+                              <CircleAlert size={13} aria-hidden="true" />
+                            )}
+                            Desativar falhos
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void handleRestoreDefaultMirrors(plugin);
+                          }}
+                          disabled={
+                            restoringPluginIds.has(plugin.id) ||
+                            validatingPluginIds.has(plugin.id)
+                          }
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded border border-white/60 px-3 text-xs font-semibold text-white/80 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                        >
+                          {restoringPluginIds.has(plugin.id) ? (
+                            <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+                          ) : (
+                            <RotateCcw size={13} aria-hidden="true" />
+                          )}
+                          Restaurar espelhos padr?o
+                        </button>
                         <button
                           type="button"
                           onClick={() => openAddMirror(plugin.id)}
@@ -1662,19 +1773,47 @@ export default function Plugins() {
                                   )}
                                   Validar
                                 </button>
-                                {mirror.custom && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      void handleDeleteMirror(plugin, mirror);
-                                    }}
-                                    disabled={pending}
-                                    className="inline-flex min-h-11 items-center gap-1 rounded px-3 py-1 text-[11px] font-semibold text-white/60 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
-                                  >
-                                    <Trash2 size={12} aria-hidden="true" />
-                                    Remover
-                                  </button>
-                                )}
+                                {(() => {
+                                  const confirmKey = key;
+                                  const confirmingMirror =
+                                    confirmingMirrorDeleteKey === confirmKey;
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (confirmingMirror) {
+                                          void handleDeleteMirror(plugin, mirror);
+                                        } else {
+                                          setConfirmingMirrorDeleteKey(confirmKey);
+                                        }
+                                      }}
+                                      onBlur={() => {
+                                        if (confirmingMirror) {
+                                          setConfirmingMirrorDeleteKey(null);
+                                        }
+                                      }}
+                                      disabled={pending}
+                                      aria-label={
+                                        confirmingMirror
+                                          ? "Confirmar exclus?o do provedor " + mirror.name
+                                          : "Excluir provedor " + mirror.name
+                                      }
+                                      title={
+                                        confirmingMirror
+                                          ? "Clique novamente para confirmar a exclus?o"
+                                          : "Excluir este provedor"
+                                      }
+                                      className={
+                                        confirmingMirror
+                                          ? "inline-flex min-h-11 items-center gap-1 rounded border border-white bg-white px-3 py-1 text-[11px] font-bold text-black transition disabled:cursor-wait disabled:opacity-50"
+                                          : "inline-flex min-h-11 items-center gap-1 rounded px-3 py-1 text-[11px] font-semibold text-white/60 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                                      }
+                                    >
+                                      <Trash2 size={12} aria-hidden="true" />
+                                      {confirmingMirror ? "Confirmar exclus?o?" : "Excluir"}
+                                    </button>
+                                  );
+                                })()}
                               </span>
                             </div>
                             {(mirror.last_error || mirror.url_template) && (

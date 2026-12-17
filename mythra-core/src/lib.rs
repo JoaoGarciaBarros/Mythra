@@ -12,7 +12,7 @@
 //! * [`registry`] — registro central de provedores ativos e orquestração de buscas.
 //! * [`storage`] — persistência local-first em SQLite com gancho de sincronização.
 //! * [`proxy`] — proxy HTTP com streaming, CORS e reescrita de playlists HLS.
-//! * [`providers`] - implementações prontas (TMDB, Cinemeta, Gutendex e AniList).
+//! * [`providers`] - implementações prontas (TMDB, Cinemeta e AniList).
 //! * [`plugins`] — plugins externos declarativos (manifesto JSON + runtime
 //!   `json_path`/`html_css` + gerente persistente com registro dinâmico).
 //! * [`server`] — montagem do router Axum (API REST + proxy), reutilizada pelo
@@ -28,7 +28,9 @@
 //! O cliente HTTP usa `reqwest` com `rustls` (sem OpenSSL). O SQLite é embutido
 //! via `rusqlite/bundled`, evitando dependências externas em Desktop e Android.
 
+pub mod downloads;
 pub mod error;
+pub mod kairou;
 pub mod models;
 pub mod net;
 pub mod plugins;
@@ -39,6 +41,10 @@ pub mod server;
 pub mod storage;
 pub mod traits;
 
+pub use downloads::{
+    BookProgress, CreateDownloadRequest, DownloadEngine, DownloadManager, DownloadPage,
+    DownloadRecord, DownloadStatus,
+};
 pub use error::{MythraError, Result};
 pub use models::{
     ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource, StreamFormat, StreamKind,
@@ -55,7 +61,7 @@ pub use server::build_router;
 pub use storage::{
     SqliteStorage, StorageRepository, StoredPluginMirror, SyncChange, SyncOrigin, SyncRecord,
 };
-pub use traits::{MetadataProvider, ReadingProvider, VideoProvider};
+pub use traits::{MetadataProvider, ReadingProvider, RequestOptions, VideoProvider};
 
 use std::path::PathBuf;
 use std::time::Duration;

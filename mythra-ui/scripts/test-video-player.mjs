@@ -47,6 +47,34 @@ try {
   assert.match(embedHtml, /Trocar espelho/);
   assert.doesNotMatch(embedHtml, /<video/);
 
+  const unsandboxedEmbedHtml = renderToStaticMarkup(
+    React.createElement(VideoPlayer, {
+      title: "Teste embed sem sandbox",
+      streams: [
+        {
+          url: "https://autoembed.example/embed/movie/550",
+          quality: "embed",
+          format: "hls",
+          kind: "embed",
+          allow_unsandboxed: true,
+        },
+        {
+          url: "https://vidlink.example/movie/550",
+          quality: "embed",
+          format: "hls",
+          kind: "embed",
+        },
+      ],
+    }),
+  );
+  assert.match(unsandboxedEmbedHtml, /<iframe/);
+  assert.doesNotMatch(unsandboxedEmbedHtml, /sandbox=/);
+  assert.match(unsandboxedEmbedHtml, /allowfullscreen/i);
+  assert.match(unsandboxedEmbedHtml, /referrerpolicy="origin"/i);
+  assert.match(unsandboxedEmbedHtml, /Trocar espelho/);
+  assert.match(unsandboxedEmbedHtml, /sem sandbox/i);
+  assert.doesNotMatch(unsandboxedEmbedHtml, /<video/);
+
   const magnetUrl =
     "magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01";
   const magnetHtml = renderToStaticMarkup(
@@ -67,6 +95,87 @@ try {
   assert.match(magnetHtml, /Copiar Magnet Link/);
   assert.match(magnetHtml, /Abrir em cliente Torrent externo/);
   assert.match(magnetHtml, /href="magnet:\?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01"/);
+
+  const selectorModule = await server.ssrLoadModule("/src/components/SourceSelector.tsx");
+  const SourceSelector = selectorModule.default;
+  const buildMirrorOptions = selectorModule.buildMirrorOptions;
+  const selectorOptions = buildMirrorOptions(
+    [
+      {
+        plugin_id: "niche-movies-series-en",
+        plugin_name: "Filmes & Séries EN",
+        mirror_id: "vidlink",
+        mirror_name: "vidlink",
+        status: "ok",
+        validation_status: "validated",
+        reason: "Retornou 1 fonte(s)",
+      },
+      {
+        plugin_id: "niche-movies-series-en",
+        plugin_name: "Filmes & Séries EN",
+        mirror_id: "vidfast",
+        mirror_name: "vidfast",
+        status: "skipped",
+        validation_status: "pending",
+        reason: "Não consultado: espelho 'vidlink' selecionado manualmente",
+      },
+    ],
+    [],
+  );
+  assert.equal(selectorOptions.length, 2);
+  const selectorHtml = renderToStaticMarkup(
+    React.createElement(SourceSelector, {
+      label: "Fonte de reprodução",
+      sources: [],
+      selectedProviderId: null,
+      onSelect: () => {},
+      mirrorOptions: selectorOptions,
+      selectedMirrorId: "vidfast",
+      onSelectMirror: () => {},
+      activeLabel: "vidfast",
+    }),
+  );
+  assert.match(selectorHtml, /Todos \(Auto\)/);
+  assert.match(selectorHtml, /data-mirror-id="vidlink"/);
+  assert.match(selectorHtml, /data-mirror-id="vidfast"/);
+  assert.match(selectorHtml, /Ativo: vidfast/);
+  assert.match(selectorHtml, /aria-checked="true"[^>]*data-mirror-id="vidfast"/);
+
+  const diagnosticsModule = await server.ssrLoadModule("/src/components/SourceDiagnosticsPanel.tsx");
+  const SourceDiagnosticsPanel = diagnosticsModule.default;
+  const diagnosticsHtml = renderToStaticMarkup(
+    React.createElement(SourceDiagnosticsPanel, {
+      activeLabel: "vidfast",
+      activeMirrorId: "vidfast",
+      diagnostics: [
+        {
+          plugin_id: "niche-movies-series-en",
+          plugin_name: "Filmes & Séries EN",
+          mirror_id: "vidlink",
+          mirror_name: "vidlink",
+          action: "streams",
+          enabled: true,
+          status: "skipped",
+          elapsed_ms: 0,
+          reason: "Não consultado: espelho 'vidfast' selecionado manualmente",
+        },
+        {
+          plugin_id: "niche-movies-series-en",
+          plugin_name: "Filmes & Séries EN",
+          mirror_id: "vidfast",
+          mirror_name: "vidfast",
+          action: "streams",
+          enabled: true,
+          status: "ok",
+          elapsed_ms: 120,
+          reason: "Retornou 1 fonte(s)",
+        },
+      ],
+    }),
+  );
+  assert.match(diagnosticsHtml, /Ativo: vidfast/);
+  assert.match(diagnosticsHtml, />ativo</);
+  assert.match(diagnosticsHtml, /Retornou 1 fonte\(s\)/);
 
   console.log("VIDEO_PLAYER_EMBED_MAGNET_TESTS_OK");
 } finally {

@@ -2,10 +2,12 @@ import moviesSeriesBrManifest from "./plugins/niche-movies-series-br.json";
 import moviesSeriesEnManifest from "./plugins/niche-movies-series-en.json";
 import mangaManhwaManifest from "./plugins/niche-manga-manhwa.json";
 import booksComicsManifest from "./plugins/niche-books-comics.json";
+import animeManifest from "./plugins/niche-anime.json";
 
 export type NicheCatalogKey =
   | "movies-br"
   | "movies-en"
+  | "anime"
   | "manga-manhwa"
   | "books-comics";
 
@@ -35,6 +37,12 @@ export const NICHE_PLUGIN_CATALOG: NicheCatalogItem[] = [
     manifest: moviesSeriesEnManifest,
   },
   {
+    key: "anime",
+    label: "Animes",
+    summary: "AniFlow (HLS/JSON + embed) + MegaPlay (embed) por AniList ID · espelhos mortos desativados",
+    manifest: animeManifest,
+  },
+  {
     key: "manga-manhwa",
     label: "Mangá & Manhwa",
     summary: "Comick + Mangapill + WeebCentral (MangaDex desativado) · Metadata + Reading",
@@ -43,7 +51,7 @@ export const NICHE_PLUGIN_CATALOG: NicheCatalogItem[] = [
   {
     key: "books-comics",
     label: "Livros & HQs",
-    summary: "Open Library + Archive + Gutendex + Standard Ebooks (Google Books off) · Metadata + Reading",
+    summary: "Open Library + Archive + Standard Ebooks + LibGen (Google Books off) · Metadata + Reading",
     manifest: booksComicsManifest,
   },
 ];

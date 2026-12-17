@@ -1,0 +1,348 @@
+{
+  "id": "niche-anime",
+  "name": "Animes",
+  "version": "1.0.0",
+  "author": "Mythra",
+  "description": "Nicho Animes (AniList keyed): AniFlow (JSON/HLS + fallback embed), MegaPlay (embed) e Kairou (PoW nativo SHA-256; fontes reais HLS/MP4 de Sakura/Kaze/Hikari) ativos; AniBD, MegaPlay.su, AniNeko, HiAnime e Goyabu (Cloudflare Turnstile) desativados com o motivo real.",
+  "capabilities": [
+    "video"
+  ],
+  "default_media_type": "anime",
+  "media_types": [
+    "anime"
+  ],
+  "requires_ids": [
+    "anilist_id"
+  ],
+  "base_url": "https://api.aniflow.cc",
+  "default_headers": {
+    "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8"
+  },
+  "mirrors": [
+    {
+      "id": "aniflow",
+      "name": "aniflow",
+      "enabled": true,
+      "mode": "auto",
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://api.aniflow.cc/api/anime/play?anilistId={anilist_id}&episode={episode}&audio=jp",
+      "stream_url_template": "https://api.aniflow.cc/api/anime/play?anilistId={anilist_id}&episode={episode}&audio=jp",
+      "note": "Teste real: JSON retorna HLS válido via /api/m3u8/ani/{anilist_id}/{episode}/sub (HTTP 200 application/vnd.apple.mpegurl). Fallback de áudio: jp -> sub.",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.aniflow.cc/api/anime/play?anilistId={anilist_id}&episode={episode}&audio=jp",
+              "method": "GET",
+              "min_timeout_ms": 9000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "url": "fullM3u8Endpoint",
+                  "quality": "serverName"
+                }
+              }
+            },
+            {
+              "url_template": "https://api.aniflow.cc/api/anime/play?anilistId={anilist_id}&episode={episode}&audio=sub",
+              "method": "GET",
+              "min_timeout_ms": 9000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "url": "fullM3u8Endpoint",
+                  "quality": "serverName"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "aniflow-embed",
+      "name": "aniflow-embed",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://api.aniflow.cc/embed/anime/ani/{anilist_id}/{episode}/sub",
+      "stream_url_template": "https://api.aniflow.cc/embed/anime/ani/{anilist_id}/{episode}/sub",
+      "note": "Player HTML do AniFlow (x-frame-options ALLOWALL / frame-ancestors *) usado como fallback embed quando o HLS direto falha.",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://api.aniflow.cc/embed/anime/ani/{anilist_id}/{episode}/sub",
+              "method": "GET",
+              "min_timeout_ms": 9000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "video, iframe",
+                "fields": {
+                  "url": {
+                    "selector": "video, iframe",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "megaplay",
+      "name": "megaplay",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
+      "stream_url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
+      "headers": {
+        "Referer": "https://megaplay.buzz/"
+      },
+      "note": "Teste real: HTTP 200 HTML do player MegaPlay para AniList ID/episódio; fallback mode embed.",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
+              "method": "GET",
+              "min_timeout_ms": 9000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "anibd",
+      "name": "anibd",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "failed",
+      "last_error": "HTTP 404",
+      "note": "Desativado após teste real: endpoint api2.php retornou HTTP 404.",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://epeng.animeapps.top/api2.php?epid={anilist_id}",
+      "stream_url_template": "https://epeng.animeapps.top/api2.php?epid={anilist_id}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://epeng.animeapps.top/api2.php?epid={anilist_id}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "url": "url"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "megaplay-su",
+      "name": "megaplay-su",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "failed",
+      "last_error": "DNS/Conexão recusada",
+      "note": "Desativado após teste real: API respondeu HTTP 403 forbidden.",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}",
+      "stream_url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "url": "url"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "anineko",
+      "name": "anineko",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "failed",
+      "last_error": "DNS/Conexão recusada",
+      "note": "Desativado após teste real: host expirou por timeout e exige busca por slug/HTML.",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://anineko.to/browser?keyword={title}",
+      "stream_url_template": "https://anineko.to/browser?keyword={title}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://anineko.to/browser?keyword={title}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "hianime",
+      "name": "hianime",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "failed",
+      "last_error": "DNS/Conexão recusada",
+      "note": "Desativado após teste real: host expirou por timeout (Cloudflare) e não aceita AniList ID direto.",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://hianime.to/search?keyword={title}",
+      "stream_url_template": "https://hianime.to/search?keyword={title}",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://hianime.to/search?keyword={title}",
+              "method": "GET",
+              "min_timeout_ms": 8000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kairou",
+      "name": "kairou",
+      "enabled": true,
+      "mode": "auto",
+      "validation_status": "validated",
+      "note": "Agregador Kairou com PoW nativo SHA-256 no mythra-core (challenge/session/cookie kairou_playback em cache, renovação automática em 403): /api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado. Validação real do runtime em Frieren EP1 (AniList 154587) retornou 2 fontes HLS/MP4 reais via /api/proxy (Sakura Anime 1080p HLS + Kaze Anime 720p MP4). Testes ao vivo adicionais: Solo Leveling (151807) passou a retornar fontes (Sakura/Kaze/Ronin/Jade/Zephyr); One Piece (21) também. Sub-provedores: Kitsune/Shiro/Akira (empty), Hikari varia entre ativo/not_found, Ronin/Sora/Kuro (http_404/http_0/timeout).",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado",
+      "stream_url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado",
+              "method": "GET",
+              "min_timeout_ms": 20000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/sources",
+                "fields": {
+                  "url": "url",
+                  "quality": "resolution",
+                  "format": "kind"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "headers": {
+        "Referer": "https://www.kairou.space/"
+      }
+    },
+    {
+      "id": "goyabu",
+      "name": "goyabu",
+      "enabled": false,
+      "mode": "embed",
+      "validation_status": "failed",
+      "last_error": "HTTP 403 Cloudflare Turnstile",
+      "note": "Goyabu (anime PT-BR legendado/dublado) está atrás de Turnstile/Cloudflare em todas as rotas; busca, detalhes, episódios e player (mp4/m3u8/iframe) não puderam ser verificados por HTTP nativo. Desativado.",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://goyabu.io/",
+      "stream_url_template": "https://goyabu.io/",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://goyabu.io/",
+              "method": "GET",
+              "min_timeout_ms": 9000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

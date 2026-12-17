@@ -6,6 +6,7 @@ import {
   CircleAlert,
   Clapperboard,
   Clock,
+  Download,
   Film,
   Library,
   List,
@@ -21,6 +22,9 @@ import type { LucideIcon } from "lucide-react";
 
 import {
   ApiError,
+  createDownload,
+  getDownloadFileUrl,
+  getDownloads,
   getEpisodesResponse,
   getMediaDetails,
   getProgressForMedia,
@@ -30,10 +34,14 @@ import {
   rememberMediaProvider,
   rememberPreferredSourceProvider,
   resolveSources,
+  searchMedia,
 } from "../api/client";
 import { MythraEmblem, MythraMonogram } from "../components/MythraLogo";
 import SourceDiagnosticsPanel from "../components/SourceDiagnosticsPanel";
-import SourceSelector from "../components/SourceSelector";
+import SourceSelector, {
+  buildMirrorOptions,
+  type ProviderMirrorOption,
+} from "../components/SourceSelector";
 import StatusPanel from "../components/StatusPanel";
 import VideoPlayer from "../components/VideoPlayer";
 import { useDebouncedProgress } from "../hooks/useDebouncedProgress";
@@ -46,12 +54,15 @@ import {
   formatPercent,
   formatSavedTime,
   isCanonicalExternalKey,
+  isReadingMediaType,
   mediaTypeLabel,
   progressRatio,
+  streamKindOf,
 } from "../lib/format";
 import {
   isEpisodeUnit,
   type ContentUnit,
+  type DownloadRecord,
   type MediaItem,
   type MediaType,
   type MirrorDiagnostic,
@@ -279,6 +290,8 @@ export default function Watch({
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [sourcesReloadToken, setSourcesReloadToken] = useState(0);
   const [selectedSourceProviderId, setSelectedSourceProviderId] = useState<string | null>(null);
+  const [selectedMirrorId, setSelectedMirrorId] = useState<string | null>(null);
+  const [mirrorOptions, setMirrorOptions] = useState<ProviderMirrorOption[]>([]);
   const [sourceBusy, setSourceBusy] = useState(false);
 
   const [units, setUnits] = useState<ContentUnit[]>([]);
@@ -291,19 +304,41 @@ export default function Watch({
   const [streams, setStreams] = useState<StreamSource[]>([]);
   const [streamsLoading, setStreamsLoading] = useState(false);
   const [streamsError, setStreamsError] = useState<string | null>(null);
+  const [activeStream, setActiveStream] = useState<StreamSource | null>(null);
+  const [downloadRecords, setDownloadRecords] = useState<DownloadRecord[]>([]);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadsRefreshToken, setDownloadsRefreshToken] = useState(0);
   const [runtimeDiagnostics, setRuntimeDiagnostics] = useState<MirrorDiagnostic[]>([]);
+  const [readingVersion, setReadingVersion] = useState<MediaItem | null>(null);
 
   const [reloadToken, setReloadToken] = useState(0);
   const [streamsReloadToken, setStreamsReloadToken] = useState(0);
 
   const details: MediaItem | null = resolution?.item ?? catalogDetails;
   const activeSource =
+    resolution?.sources.find(
+      (source) =>
+        source.provider_id === selectedSourceProviderId &&
+        (!selectedMirrorId || source.mirror_id === selectedMirrorId),
+    ) ??
+    (selectedMirrorId
+      ? resolution?.sources.find(
+          (source) =>
+            source.mirror_id === selectedMirrorId ||
+            source.provider_id === selectedMirrorId,
+        )
+      : undefined) ??
     resolution?.sources.find((source) => source.provider_id === selectedSourceProviderId) ??
     resolution?.sources[0] ??
     null;
   const activeMedia = activeSource?.media ?? null;
   const activeProviderId = activeSource?.provider_id ?? null;
   const activeMediaId = activeSource?.media.id ?? null;
+  const activeMirrorLabel = selectedMirrorId
+    ? (mirrorOptions.find((option) => option.id === selectedMirrorId)?.label ??
+      selectedMirrorId)
+    : "Todos (Auto)";
 
   const savedProgressRef = useRef<WatchProgress[]>([]);
 
@@ -348,6 +383,8 @@ export default function Watch({
     setSourcesLoading(false);
     setSourcesError(null);
     setSelectedSourceProviderId(null);
+    setSelectedMirrorId(null);
+    setMirrorOptions([]);
     setUnits([]);
     setUnitsLoading(false);
     setUnitsError(null);
@@ -412,17 +449,30 @@ export default function Watch({
     setInitialTime(0);
 
     const preferred = readPreferredSourceProvider();
-    resolveSources(provider, mediaId, preferred, controller.signal)
+    resolveSources(provider, mediaId, preferred, controller.signal, {
+      mirror: selectedMirrorId,
+    })
       .then((resolved) => {
         if (cancelled || controller.signal.aborted) {
           return;
         }
         setResolution(resolved);
         setSourcesLoading(false);
+        setMirrorOptions((previous) =>
+          buildMirrorOptions(resolved.diagnostics ?? [], resolved.sources, previous),
+        );
+        const mirrorSource = selectedMirrorId
+          ? resolved.sources.find(
+              (source) =>
+                source.mirror_id === selectedMirrorId ||
+                source.provider_id === selectedMirrorId,
+            )
+          : null;
         const preferredAvailable =
           preferred !== null && resolved.sources.some((source) => source.provider_id === preferred);
         setSelectedSourceProviderId(
-          preferredAvailable ? preferred : (resolved.sources[0]?.provider_id ?? null),
+          mirrorSource?.provider_id ??
+            (preferredAvailable ? preferred : (resolved.sources[0]?.provider_id ?? null)),
         );
         setUnitsLoading(resolved.sources.length > 0);
       })
@@ -440,7 +490,15 @@ export default function Watch({
       cancelled = true;
       controller.abort();
     };
-  }, [provider, mediaId, catalogDetails?.id, catalogDetails?.provider_id, sourcesReloadToken, reloadToken]);
+  }, [
+    provider,
+    mediaId,
+    catalogDetails?.id,
+    catalogDetails?.provider_id,
+    sourcesReloadToken,
+    reloadToken,
+    selectedMirrorId,
+  ]);
 
   // Carrega episódios e progresso do provedor de reprodução selecionado.
   useEffect(() => {
@@ -543,7 +601,9 @@ export default function Watch({
     setStreamsError(null);
     setStreams([]);
 
-    getStreamsResponse(activeProviderId, selectedUnitId, controller.signal)
+    getStreamsResponse(activeProviderId, selectedUnitId, controller.signal, {
+      mirror: selectedMirrorId,
+    })
       .then((response) => {
         if (!cancelled && !controller.signal.aborted) {
           setStreams(response.streams);
@@ -573,7 +633,121 @@ export default function Watch({
       cancelled = true;
       controller.abort();
     };
-  }, [activeProviderId, selectedUnitId, streamsReloadToken]);
+  }, [activeProviderId, selectedUnitId, streamsReloadToken, selectedMirrorId]);
+
+  // Acompanha downloads da unidade atual para exibir progresso/conclusão.
+  useEffect(() => {
+    if (!details) {
+      return;
+    }
+    let cancelled = false;
+    let timer: number | undefined;
+    const itemId = details.id;
+    const load = async () => {
+      try {
+        const list = await getDownloads();
+        if (cancelled) {
+          return;
+        }
+        setDownloadRecords(list);
+        const hasActive = list.some(
+          (record) =>
+            record.metadata?.item_id === itemId &&
+            (record.status === "queued" ||
+              record.status === "downloading" ||
+              record.status === "paused"),
+        );
+        if (hasActive && !cancelled) {
+          timer = window.setTimeout(() => {
+            void load();
+          }, 1500);
+        }
+      } catch {
+        // Não bloqueia o player se a fila falhar temporariamente.
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [details, downloadsRefreshToken]);
+
+  // Mangá/manhwa/livro nunca deve exigir plugin de stream: se uma rota legada
+  // abrir um item de leitura no Watch, redireciona para o leitor.
+  useEffect(() => {
+    if (catalogDetails && isReadingMediaType(catalogDetails.media_type)) {
+      window.location.hash = `#/read/${encodeURIComponent(provider)}/${encodeURIComponent(mediaId)}`;
+    }
+  }, [catalogDetails, provider, mediaId]);
+
+  // Anime sem provedor de stream: procura a versão em mangá no catálogo para
+  // oferecer atalho direto de leitura, diferenciando anime de mangá.
+  useEffect(() => {
+    setReadingVersion(null);
+    if (
+      !details ||
+      details.media_type !== "anime" ||
+      !resolution ||
+      resolution.sources.length > 0
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    const providerIds =
+      details.provider_id === "anilist" ? ["anilist"] : undefined;
+    searchMedia(details.title, "manga", {
+      providerIds,
+      signal: controller.signal,
+    })
+      .then((items) => {
+        if (cancelled || controller.signal.aborted) {
+          return;
+        }
+        const targets = [details.title, ...(details.alternative_titles ?? [])]
+          .map((value) => value.trim().toLowerCase())
+          .filter(Boolean);
+        const matchesTitle = (candidate: MediaItem) => {
+          const title = candidate.title.trim().toLowerCase();
+          if (!title) {
+            return false;
+          }
+          if (
+            targets.some(
+              (target) =>
+                title === target || title.includes(target) || target.includes(title),
+            )
+          ) {
+            return true;
+          }
+          return (candidate.alternative_titles ?? []).some((alternative) =>
+            targets.includes(alternative.trim().toLowerCase()),
+          );
+        };
+        const match =
+          items.find((item) => matchesTitle(item)) ??
+          items.find(
+            (item) => item.media_type === "manga" || item.media_type === "manhwa",
+          ) ??
+          null;
+        setReadingVersion(match);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setReadingVersion(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [
+    details,
+    resolution,
+  ]);
 
   const handlePlayerProgress = useCallback(
     (currentTime: number, duration: number) => {
@@ -602,7 +776,7 @@ export default function Watch({
   );
 
   const handleSelectSource = async (nextProviderId: string) => {
-    if (nextProviderId === selectedSourceProviderId) {
+    if (nextProviderId === selectedSourceProviderId && !selectedMirrorId) {
       return;
     }
     setSourceBusy(true);
@@ -617,7 +791,38 @@ export default function Watch({
       setStreamsError(null);
       setStreamsLoading(false);
       setInitialTime(0);
+      setSelectedMirrorId(null);
       setSelectedSourceProviderId(nextProviderId);
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
+  const handleSelectMirror = async (option: ProviderMirrorOption | null) => {
+    const nextMirrorId = option?.id ?? null;
+    if (nextMirrorId === selectedMirrorId) {
+      return;
+    }
+    setSourceBusy(true);
+    try {
+      await flush();
+      if (option?.providerId) {
+        rememberPreferredSourceProvider(option.providerId);
+      }
+      setResolution(null);
+      setSelectedSourceProviderId(option?.providerId ?? null);
+      setSelectedMirrorId(nextMirrorId);
+      setUnits([]);
+      setUnitsError(null);
+      setUnitsLoading(false);
+      setSelectedUnitId(null);
+      setStreams([]);
+      setStreamsError(null);
+      setStreamsLoading(false);
+      setRuntimeDiagnostics([]);
+      setInitialTime(0);
+      setSourcesLoading(true);
+      setSourcesError(null);
     } finally {
       setSourceBusy(false);
     }
@@ -643,6 +848,67 @@ export default function Watch({
   };
 
   const selectedUnit = units.find((unit) => unit.id === selectedUnitId) ?? null;
+  const activeStreamKind = activeStream ? streamKindOf(activeStream) : null;
+  const canDownloadStream =
+    activeStreamKind === "hls" || activeStreamKind === "mp4";
+  const currentUnitDownload =
+    details && selectedUnitId
+      ? (downloadRecords.find(
+          (record) =>
+            record.metadata?.item_id === details.id &&
+            record.metadata?.unit_id === selectedUnitId,
+        ) ?? null)
+      : null;
+  const currentUnitDownloadProgress =
+    currentUnitDownload && currentUnitDownload.total_bytes > 0
+      ? Math.max(
+          0,
+          Math.min(
+            100,
+            (currentUnitDownload.downloaded_bytes / currentUnitDownload.total_bytes) * 100,
+          ),
+        )
+      : 0;
+
+  const handleDownloadStream = async () => {
+    if (
+      !details ||
+      !selectedUnit ||
+      !selectedUnitId ||
+      !activeStream ||
+      !canDownloadStream ||
+      downloadBusy
+    ) {
+      return;
+    }
+    setDownloadBusy(true);
+    setDownloadError(null);
+    try {
+      const record = await createDownload({
+        title: `${details.title} · ${unitMeta(selectedUnit)}`,
+        media_type: details.media_type,
+        source_url: activeStream.url,
+        headers: activeStream.headers ?? {},
+        provider: activeProviderId,
+        item_id: details.id,
+        unit_id: selectedUnitId,
+        source_kind: activeStreamKind === "hls" ? "hls" : "file",
+        engine: activeStreamKind === "hls" ? "hls" : "http",
+        format: activeStreamKind === "hls" ? "m3u8" : activeStream.format || "mp4",
+      });
+      setDownloadRecords((previous) => [
+        record,
+        ...previous.filter((item) => item.id !== record.id),
+      ]);
+      setDownloadsRefreshToken((token) => token + 1);
+    } catch (reason) {
+      setDownloadError(
+        errorMessage(reason, "Não foi possível iniciar o download desta fonte."),
+      );
+    } finally {
+      setDownloadBusy(false);
+    }
+  };
   const typeVisual = details ? TYPE_VISUALS[details.media_type] ?? TYPE_VISUALS.movie : TYPE_VISUALS.movie;
   const TypeIcon = typeVisual.icon;
   const typeLabel = details ? mediaTypeLabel(details.media_type) : "";
@@ -713,6 +979,21 @@ export default function Watch({
     );
   }
 
+  if (isReadingMediaType(details.media_type)) {
+    return (
+      <div className="mx-auto w-full max-w-[1600px] px-4 pb-14 pt-4 sm:px-6 sm:pt-6 lg:px-10">
+        {backButton}
+        <div className="mt-5">
+          <StatusPanel
+            icon={BookOpen}
+            title="Abrindo versão de leitura"
+            description="Este título é um mangá, manhwa ou livro e será aberto no leitor."
+          />
+        </div>
+      </div>
+    );
+  }
+
   /* ----------------------------- Área do player ----------------------------- */
 
   const combinedDiagnostics = mergeDiagnostics(
@@ -726,6 +1007,10 @@ export default function Watch({
     resolution !== null &&
     resolution.sources.length === 0 &&
     (hasIgnoredOff || mentionsMirrorHint(resolution.message));
+  const animeWithoutSources =
+    details.media_type === "anime" &&
+    resolution !== null &&
+    resolution.sources.length === 0;
   const extensionsShortcut = (
     <a href="#/plugins" className="btn-primary">
       <Puzzle size={15} aria-hidden="true" />
@@ -771,7 +1056,9 @@ export default function Watch({
         title={
           allMirrorsOff
             ? "Todos os espelhos estão desativados (OFF)"
-            : "Conteúdo encontrado apenas no catálogo"
+            : animeWithoutSources
+              ? "Anime sem provedor de stream ativo"
+              : "Conteúdo encontrado apenas no catálogo"
         }
         description={
           resolution.message ??
@@ -779,7 +1066,16 @@ export default function Watch({
         }
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
-            {allMirrorsOff && extensionsShortcut}
+            {readingVersion && (
+              <a
+                href={`#/read/${encodeURIComponent(readingVersion.provider_id)}/${encodeURIComponent(readingVersion.id)}`}
+                className="btn-primary"
+              >
+                <BookOpen size={15} aria-hidden="true" />
+                Abrir versão de leitura ({mediaTypeLabel(readingVersion.media_type)})
+              </a>
+            )}
+            {(allMirrorsOff || animeWithoutSources) && extensionsShortcut}
             <button
               type="button"
               className="btn-secondary"
@@ -881,9 +1177,10 @@ export default function Watch({
         streams={streams}
         initialTime={initialTime}
         onProgress={handlePlayerProgress}
+        onSourceChange={setActiveStream}
         title={
           selectedUnit
-            ? `${activeMedia?.title ?? details.title} — ${unitMeta(selectedUnit)}`
+            ? `${activeMedia?.title ?? details.title} - ${unitMeta(selectedUnit)}`
             : (activeMedia?.title ?? details.title)
         }
       />
@@ -1074,7 +1371,7 @@ export default function Watch({
   );
 
   const sourceSelector =
-    resolution && resolution.sources.length > 0 ? (
+    resolution && (resolution.sources.length > 0 || mirrorOptions.length > 0) ? (
       <SourceSelector
         label="Fonte de reprodução"
         description={
@@ -1087,6 +1384,12 @@ export default function Watch({
         onSelect={(nextProviderId) => {
           void handleSelectSource(nextProviderId);
         }}
+        mirrorOptions={mirrorOptions}
+        selectedMirrorId={selectedMirrorId}
+        onSelectMirror={(option) => {
+          void handleSelectMirror(option);
+        }}
+        activeLabel={activeMirrorLabel}
         busy={sourceBusy}
       />
     ) : null;
@@ -1094,6 +1397,8 @@ export default function Watch({
   const diagnosticsPanel = resolution ? (
     <SourceDiagnosticsPanel
       diagnostics={combinedDiagnostics}
+      activeLabel={activeMirrorLabel}
+      activeMirrorId={selectedMirrorId}
       emptyMessage="Os espelhos das extensões compatíveis aparecerão aqui durante a busca por fontes."
     />
   ) : null;
@@ -1140,12 +1445,119 @@ export default function Watch({
         <h1 className="mt-2.5 text-2xl font-bold leading-tight tracking-tight text-white sm:text-3xl xl:text-4xl">
           {details.title}
         </h1>
+        {details.cache_warning?.trim() && (
+          <p
+            role="status"
+            className="mt-2.5 inline-flex max-w-2xl items-start gap-2 rounded-sm border border-white/50 bg-white/[0.04] px-3 py-2 text-xs leading-relaxed text-white/75"
+          >
+            <CircleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            {details.cache_warning}
+          </p>
+        )}
       </header>
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_380px]">
         <div className="order-1 min-w-0 space-y-3 lg:order-none lg:col-start-1 lg:row-start-1">
           {sourceSelector}
           {playerArea}
+          {units.length > 0 &&
+            streams.length > 0 &&
+            !streamsLoading &&
+            !streamsError &&
+            selectedUnit && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/60 bg-white/[0.03] px-3 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-semibold text-white/85">Download offline</p>
+                    {canDownloadStream ? (
+                      <p className="mt-0.5 text-[11px] text-white/50">
+                        Fonte atual: {activeStream?.quality || "auto"} ·{" "}
+                        {activeStreamKind === "hls" ? "HLS direto (segmentos .ts)" : "MP4 direto"}
+                      </p>
+                    ) : (
+                      <p className="mt-0.5 text-[11px] text-white/50">
+                        O download está disponível apenas para fontes MP4/HLS diretas. Fontes
+                        embed ou magnet exigem player/cliente externo.
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {currentUnitDownload?.status === "completed" ? (
+                      <button
+                        type="button"
+                        className="btn-primary min-h-10 px-3.5 text-xs"
+                        onClick={() => {
+                          void getDownloadFileUrl(currentUnitDownload.id)
+                            .then((url) => {
+                              const link = document.createElement("a");
+                              link.href = url;
+                              link.target = "_blank";
+                              link.rel = "noopener noreferrer";
+                              document.body.appendChild(link);
+                              link.click();
+                              link.remove();
+                            })
+                            .catch((reason: unknown) => {
+                              setDownloadError(
+                                errorMessage(reason, "Não foi possível abrir o arquivo baixado."),
+                              );
+                            });
+                        }}
+                      >
+                        <Download size={14} aria-hidden="true" />
+                        Abrir arquivo
+                      </button>
+                    ) : canDownloadStream ? (
+                      <button
+                        type="button"
+                        className="btn-secondary min-h-10 px-3.5 text-xs"
+                        disabled={
+                          downloadBusy ||
+                          currentUnitDownload?.status === "queued" ||
+                          currentUnitDownload?.status === "downloading"
+                        }
+                        onClick={() => {
+                          void handleDownloadStream();
+                        }}
+                      >
+                        {downloadBusy ||
+                        currentUnitDownload?.status === "queued" ||
+                        currentUnitDownload?.status === "downloading" ? (
+                          <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Download size={14} aria-hidden="true" />
+                        )}
+                        {currentUnitDownload?.status === "downloading"
+                          ? `Baixando ${Math.round(currentUnitDownloadProgress)}%`
+                          : currentUnitDownload?.status === "queued"
+                            ? "Na fila..."
+                            : currentUnitDownload?.status === "failed"
+                              ? "Tentar baixar novamente"
+                              : "Baixar"}
+                      </button>
+                    ) : null}
+                  </div>
+                  {currentUnitDownload &&
+                    (currentUnitDownload.status === "queued" ||
+                      currentUnitDownload.status === "downloading") && (
+                      <div className="basis-full">
+                        <div className="h-1.5 w-full overflow-hidden rounded-sm border border-white/40 bg-white/[0.04]">
+                          <div
+                            className="h-full bg-white transition-[width] duration-300"
+                            style={{ width: `${currentUnitDownloadProgress}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                </div>
+                {downloadError && (
+                  <p className="flex items-start gap-1.5 px-1 text-xs text-white/80" role="alert">
+                    <CircleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                    {downloadError}
+                  </p>
+                )}
+              </div>
+            )}
           {diagnosticsPanel}
 
           {playerIsActive && (

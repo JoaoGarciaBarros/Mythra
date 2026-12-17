@@ -36,8 +36,11 @@ import { cn } from "../lib/cn";
 import {
   errorMessage,
   isReadingMediaType,
+  LANGUAGE_OPTIONS,
+  languageLabel,
   MEDIA_TYPE_OPTIONS,
   mediaTypeLabel,
+  normalizeLanguage,
   parseMediaType,
   progressRatio,
 } from "../lib/format";
@@ -51,7 +54,8 @@ export interface HomeProps {
   /** Consulta atual da rota `#/search?q=...`. */
   query: string;
   mediaType?: MediaType;
-  onSearch: (query: string, mediaType?: MediaType) => void;
+  language?: string;
+  onSearch: (query: string, mediaType?: MediaType, language?: string) => void;
   onOpenMedia: (item: MediaItem) => void;
   onOpenProgress: (progress: WatchProgress, providerId: string, kind: ContinueKind) => void;
   onGoHome: () => void;
@@ -76,9 +80,14 @@ interface ContinueEntry {
 
 const QUICK_SUGGESTIONS = ["matrix", "batman", "frieren", "frankenstein"] as const;
 const CATALOG_QUERIES = ["matrix", "batman", "duna"] as const;
-const READING_PROVIDER_HINTS = new Set(["gutendex", "mangadex", "anilist"]);
+const READING_PROVIDER_HINTS = new Set([
+  "mangadex",
+  "anilist",
+  "niche-manga-manhwa",
+  "niche-books-comics",
+]);
 /** Catálogos oficiais por nicho exibidos nos chips da busca (sem scrapers externos). */
-const OFFICIAL_CATALOG_IDS = ["tmdb", "cinemeta", "anilist", "gutendex"] as const;
+const OFFICIAL_CATALOG_IDS = ["tmdb", "cinemeta", "anilist"] as const;
 const OFFICIAL_CATALOG_ORDER = new Map<string, number>(
   OFFICIAL_CATALOG_IDS.map((id, index) => [id, index]),
 );
@@ -130,8 +139,9 @@ function flattenProviders(catalog: {
 interface SearchFormProps {
   initialQuery: string;
   initialType: MediaType | "";
+  initialLanguage: string;
   variant: "hero" | "compact";
-  onSubmit: (query: string, mediaType?: MediaType) => void;
+  onSubmit: (query: string, mediaType?: MediaType, language?: string) => void;
   /** Na rota de busca, dispara a pesquisa automaticamente após 300 ms. */
   liveSearch?: boolean;
 }
@@ -139,24 +149,34 @@ interface SearchFormProps {
 function SearchForm({
   initialQuery,
   initialType,
+  initialLanguage,
   variant,
   onSubmit,
   liveSearch = false,
 }: SearchFormProps) {
   const [query, setQuery] = useState(initialQuery);
   const [type, setType] = useState<MediaType | "">(initialType);
+  const [language, setLanguage] = useState(initialLanguage);
   const lastSubmittedQueryRef = useRef(initialQuery.trim());
+  const lastSubmittedLanguageRef = useRef(normalizeLanguage(initialLanguage));
 
   useEffect(() => {
     // Não sobrescreve o que o usuário está digitando quando a mudança da prop
     // veio do próprio debounce (evita perder caracteres em digitação rápida).
     if (initialQuery.trim() === lastSubmittedQueryRef.current) {
+      const normalized = normalizeLanguage(initialLanguage);
+      if (normalized !== lastSubmittedLanguageRef.current) {
+        lastSubmittedLanguageRef.current = normalized;
+        setLanguage(normalized);
+      }
       return;
     }
     lastSubmittedQueryRef.current = initialQuery.trim();
+    lastSubmittedLanguageRef.current = normalizeLanguage(initialLanguage);
     setQuery(initialQuery);
     setType(initialType);
-  }, [initialQuery, initialType]);
+    setLanguage(normalizeLanguage(initialLanguage));
+  }, [initialQuery, initialType, initialLanguage]);
 
   // Debounce de 300 ms: a rota só muda depois que o usuário para de digitar;
   // a busca anterior é cancelada pelo AbortController no efeito da Home.
@@ -166,15 +186,22 @@ function SearchForm({
     }
     const trimmed = query.trim();
     const nextType = type || undefined;
-    if (trimmed === initialQuery.trim() && nextType === (initialType || undefined)) {
+    const normalizedLanguage = normalizeLanguage(language);
+    const nextLanguage = normalizedLanguage || undefined;
+    if (
+      trimmed === initialQuery.trim() &&
+      nextType === (initialType || undefined) &&
+      normalizedLanguage === normalizeLanguage(initialLanguage)
+    ) {
       return;
     }
     const timer = window.setTimeout(() => {
       lastSubmittedQueryRef.current = trimmed;
-      onSubmit(trimmed, nextType);
+      lastSubmittedLanguageRef.current = normalizedLanguage;
+      onSubmit(trimmed, nextType, nextLanguage);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [liveSearch, query, type, initialQuery, initialType, onSubmit]);
+  }, [liveSearch, query, type, language, initialQuery, initialType, initialLanguage, onSubmit]);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -182,8 +209,10 @@ function SearchForm({
     if (!trimmed) {
       return;
     }
+    const normalizedLanguage = normalizeLanguage(language);
     lastSubmittedQueryRef.current = trimmed;
-    onSubmit(trimmed, type || undefined);
+    lastSubmittedLanguageRef.current = normalizedLanguage;
+    onSubmit(trimmed, type || undefined, normalizedLanguage || undefined);
   };
 
   return (
@@ -213,14 +242,14 @@ function SearchForm({
           />
         </label>
 
-        <div className="grid grid-cols-1 gap-2.5 min-[420px]:grid-cols-[minmax(0,1fr)_auto] sm:flex sm:items-center">
-          <label className="relative min-w-0 sm:flex-none">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+          <label className="relative min-w-0 sm:w-40 sm:flex-none">
             <span className="sr-only">Filtrar por tipo de mídia</span>
             <select
               value={type}
               onChange={(event) => setType(parseMediaType(event.target.value) ?? "")}
               aria-label="Tipo de mídia"
-              className="h-12 w-full appearance-none rounded border border-white/80 bg-black/80 backdrop-blur-sm pl-3.5 pr-9 text-sm font-medium text-white/85 outline-none transition hover:border-white focus:border-white sm:h-[3.25rem] sm:w-44"
+              className="h-12 w-full appearance-none rounded border border-white/80 bg-black/80 backdrop-blur-sm pl-3.5 pr-9 text-sm font-medium text-white/85 outline-none transition hover:border-white focus:border-white sm:h-[3.25rem]"
             >
               {MEDIA_TYPE_OPTIONS.map((option) => (
                 <option key={option.value || "all"} value={option.value}>
@@ -235,10 +264,31 @@ function SearchForm({
             />
           </label>
 
+          <label className="relative min-w-0 sm:w-40 sm:flex-none">
+            <span className="sr-only">Filtrar por idioma</span>
+            <select
+              value={normalizeLanguage(language)}
+              onChange={(event) => setLanguage(normalizeLanguage(event.target.value))}
+              aria-label="Idioma"
+              className="h-12 w-full appearance-none rounded border border-white/80 bg-black/80 backdrop-blur-sm pl-3.5 pr-9 text-sm font-medium text-white/85 outline-none transition hover:border-white focus:border-white sm:h-[3.25rem]"
+            >
+              {LANGUAGE_OPTIONS.map((option) => (
+                <option key={option.value || "all"} value={option.value}>
+                  {option.value ? `Idioma: ${option.label}` : option.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              size={16}
+              className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-white/50"
+              aria-hidden="true"
+            />
+          </label>
+
           <button
             type="submit"
             disabled={!query.trim()}
-            className="inline-flex h-12 w-full shrink-0 items-center justify-center gap-2 rounded bg-white px-4 text-sm font-semibold text-black shadow-glow-sm transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-50 min-[420px]:w-auto sm:h-[3.25rem] sm:px-5"
+            className="inline-flex h-12 w-full shrink-0 items-center justify-center gap-2 rounded bg-white px-4 text-sm font-semibold text-black shadow-glow-sm transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-50 sm:h-[3.25rem] sm:w-auto sm:px-5"
           >
             <Search size={17} aria-hidden="true" />
             Buscar
@@ -332,15 +382,17 @@ export default function Home({
   mode,
   query,
   mediaType,
+  language,
   onSearch,
   onOpenMedia,
   onOpenProgress,
   onGoHome,
 }: HomeProps) {
   const trimmedQuery = query.trim();
+  const selectedLanguage = normalizeLanguage(language);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [selectedProvider, setSelectedProvider] = useState("");
-  const searchKey = `${trimmedQuery}::${mediaType ?? ""}::${selectedProvider}`;
+  const searchKey = `${trimmedQuery}::${mediaType ?? ""}::${selectedLanguage}::${selectedProvider}`;
 
   /* ----------------------------- Catálogo ------------------------------ */
   const [catalogItems, setCatalogItems] = useState<MediaItem[]>([]);
@@ -379,7 +431,16 @@ export default function Home({
       if (!provider.capabilities.includes("catalog")) {
         return false;
       }
-      if (!(OFFICIAL_CATALOG_IDS as readonly string[]).includes(provider.id)) {
+      const isOfficial = (OFFICIAL_CATALOG_IDS as readonly string[]).includes(
+        provider.id,
+      );
+      // Catálogos oficiais por nicho + extensão externa de livros
+      // (niche-books-comics: Open Library, Archive, Standard Ebooks e LibGen).
+      const isBookCatalog =
+        mediaType === "book" &&
+        provider.id !== "anilist" &&
+        provider.media_types.includes("book");
+      if (!isOfficial && !isBookCatalog) {
         return false;
       }
       return !mediaType || provider.media_types.includes(mediaType);
@@ -576,6 +637,7 @@ export default function Home({
 
     searchMedia(trimmedQuery, mediaType, {
       providerIds: selectedProvider ? [selectedProvider] : undefined,
+      language: selectedLanguage || undefined,
       signal: controller.signal,
     })
       .then((items) => {
@@ -599,7 +661,15 @@ export default function Home({
       cancelled = true;
       controller.abort();
     };
-  }, [mode, trimmedQuery, mediaType, selectedProvider, searchKey, searchReloadToken]);
+  }, [
+    mode,
+    trimmedQuery,
+    mediaType,
+    selectedLanguage,
+    selectedProvider,
+    searchKey,
+    searchReloadToken,
+  ]);
 
   // Favoritos: carregados em qualquer modo (para os corações dos cards) e
   // usados como conteúdo da aba Favoritos.
@@ -718,6 +788,7 @@ export default function Home({
                   variant="hero"
                   initialQuery=""
                   initialType=""
+                  initialLanguage=""
                   onSubmit={onSearch}
                 />
               </div>
@@ -941,7 +1012,8 @@ export default function Home({
             </h1>
             <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/50">
               Busca Catalog-First por nicho: filmes e séries no TMDB (ou Cinemeta), animes e
-              mangás no AniList e livros no Gutendex. As extensões são acionadas só ao abrir o título.
+              mangás no AniList e livros nos catálogos de leitura (Open Library, Archive,
+              Standard Ebooks e LibGen). As extensões de vídeo/leitura são acionadas ao abrir o título.
             </p>
           </div>
 
@@ -950,10 +1022,14 @@ export default function Home({
               variant="compact"
               initialQuery={query}
               initialType={mediaType ?? ""}
+              initialLanguage={selectedLanguage}
               onSubmit={onSearch}
               liveSearch
             />
-            <QuickSuggestions onPick={(term) => onSearch(term)} className="mt-3.5" />
+            <QuickSuggestions
+              onPick={(term) => onSearch(term, mediaType, selectedLanguage || undefined)}
+              className="mt-3.5"
+            />
 
             {compatibleProviders.length > 0 && (
               <div className="mt-4 space-y-2 border-t border-white/20 pt-4">
@@ -1058,6 +1134,7 @@ export default function Home({
                   {effectiveSearch.items.length === 1 ? "resultado" : "resultados"} para{" "}
                   <span className="font-semibold text-white">“{trimmedQuery}”</span>
                   {mediaType ? ` · ${mediaTypeLabel(mediaType)}` : null}
+                  {selectedLanguage ? ` · Idioma: ${languageLabel(selectedLanguage)}` : null}
                   {selectedProvider
                     ? ` · ${compatibleProviders.find((provider) => provider.id === selectedProvider)?.name ?? selectedProvider}`
                     : null}

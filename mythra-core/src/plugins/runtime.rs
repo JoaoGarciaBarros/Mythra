@@ -10,25 +10,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use futures_util::StreamExt;
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE};
 use reqwest::{Client, Method};
 use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 use url::Url;
 
 use super::manifest::{
-    validate_header_name, AttributeRule, ExtractorRule, HttpMethod, MirrorMode, PluginAction,
-    PluginManifest, SingleEndpointSpec, ALLOWED_PLACEHOLDERS, DEFAULT_ENDPOINT_TIMEOUT_MS,
-    DIRECT_ID_PLACEHOLDERS,
+    validate_header_name, AttributeRule, ExtractorRule, HttpMethod, MirrorConfig, MirrorMode,
+    PluginAction, PluginManifest, SingleEndpointSpec, ValidationStatus, ALLOWED_PLACEHOLDERS,
+    DEFAULT_ENDPOINT_TIMEOUT_MS, DIRECT_ID_PLACEHOLDERS,
 };
 use crate::error::{MythraError, Result};
 use crate::models::{
-    ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource, StreamFormat, StreamKind,
-    StreamSource,
+    language_english_name, language_iso639_2, language_matches, language_short_code,
+    normalize_language_code, ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource,
+    StreamFormat, StreamKind, StreamSource,
 };
-use crate::traits::{DirectUnitContext, MetadataProvider, ReadingProvider, VideoProvider};
+use crate::traits::{
+    DirectUnitContext, MetadataProvider, ReadingProvider, RequestOptions, VideoProvider,
+};
 use crate::BROWSER_USER_AGENT;
 
 const MAX_PLUGIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -125,6 +129,17 @@ pub fn action_mirror_state(
     action: &str,
     media_type: Option<MediaType>,
 ) -> ActionMirrorState {
+    action_mirror_state_for(plugin_id, action, media_type, None)
+}
+
+/// Igual a [`action_mirror_state`], mas prioriza/força um espelho escolhido
+/// manualmente pelo usuário.
+pub fn action_mirror_state_for(
+    plugin_id: &str,
+    action: &str,
+    media_type: Option<MediaType>,
+    preferred_mirror: Option<&str>,
+) -> ActionMirrorState {
     let Some(parsed_action) = action_from_str(action) else {
         return ActionMirrorState::default();
     };
@@ -150,9 +165,41 @@ pub fn action_mirror_state(
         .filter(|mirror| mirror.declares_action(parsed_action))
         .filter(|mirror| mirror.supports_media_type(media_type))
         .collect();
+    let requested = preferred_mirror
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let requested_known =
+        requested.is_some_and(|id| compatible.iter().any(|mirror| mirror.id == id));
     let mut diagnostics = Vec::with_capacity(compatible.len());
     for mirror in &compatible {
         let enabled = mirror.enabled;
+        let skipped_by_manual =
+            requested_known && enabled && requested.is_some_and(|id| mirror.id != id);
+        let (status, reason) = if !enabled {
+            (
+                "ignored_off",
+                mirror
+                    .note
+                    .clone()
+                    .or_else(|| mirror.last_error.clone())
+                    .unwrap_or_else(|| "Desativado (OFF) nas Extensões".to_owned()),
+            )
+        } else if skipped_by_manual {
+            (
+                "skipped",
+                format!(
+                    "Não consultado: espelho '{}' selecionado manualmente",
+                    requested.unwrap_or("")
+                ),
+            )
+        } else if requested.is_some_and(|id| mirror.id == id) {
+            (
+                "pending",
+                "Selecionado manualmente; aguardando consulta".to_owned(),
+            )
+        } else {
+            ("pending", "Aguardando consulta nesta fonte".to_owned())
+        };
         diagnostics.push(MirrorDiagnostic {
             plugin_id: plugin_id.to_owned(),
             plugin_name: manifest.name.clone(),
@@ -160,15 +207,13 @@ pub fn action_mirror_state(
             mirror_name: mirror.name.clone(),
             action: parsed_action.as_str().to_owned(),
             enabled,
-            status: if enabled { "pending" } else { "ignored_off" }.to_owned(),
+            status: status.to_owned(),
             elapsed_ms: 0,
-            reason: Some(if enabled {
-                "Aguardando consulta nesta fonte".to_owned()
-            } else {
-                "Desativado (OFF) nas Extensões".to_owned()
-            }),
+            reason: Some(reason),
             validation_status: Some(mirror.validation_status.as_str().to_owned()),
             http_status: None,
+            request_url: None,
+            response_snippet: None,
         });
     }
 
@@ -177,6 +222,7 @@ pub fn action_mirror_state(
         .copied()
         .enumerate()
         .filter(|(_, mirror)| mirror.enabled)
+        .filter(|(_, mirror)| !requested_known || requested.is_some_and(|id| mirror.id == id))
         .collect();
     enabled_mirrors
         .sort_by_key(|(index, mirror)| (validation_rank(mirror.validation_status), *index));
@@ -226,6 +272,8 @@ struct ExternalIds {
     tmdb_id: Option<String>,
     anilist_id: Option<String>,
     ia_id: Option<String>,
+    openlibrary_id: Option<String>,
+    libgen_id: Option<String>,
 }
 
 impl ExternalIds {
@@ -246,6 +294,10 @@ impl ExternalIds {
                 "ia" | "ia_id" | "archive" | "archive_id" | "archiveorg" => {
                     result.ia_id = Some(value.to_owned())
                 }
+                "openlibrary" | "open_library" | "openlibrary_id" => {
+                    result.openlibrary_id = Some(value.to_owned())
+                }
+                "libgen" | "libgen_id" | "md5" => result.libgen_id = Some(value.to_owned()),
                 _ => {}
             }
         }
@@ -315,6 +367,12 @@ impl ExternalIds {
         }
         if self.ia_id.is_none() {
             self.ia_id = other.ia_id.clone();
+        }
+        if self.openlibrary_id.is_none() {
+            self.openlibrary_id = other.openlibrary_id.clone();
+        }
+        if self.libgen_id.is_none() {
+            self.libgen_id = other.libgen_id.clone();
         }
     }
 }
@@ -510,6 +568,9 @@ struct RuntimeContext {
     title: Option<String>,
     alternative_titles: Vec<String>,
     year: Option<u32>,
+    /// Espelho que produziu este item (usado para rotear capítulos/páginas de
+    /// livros e mangás somente ao espelho de origem).
+    origin_mirror: Option<String>,
 }
 
 impl RuntimeContext {
@@ -532,6 +593,7 @@ impl RuntimeContext {
             title: Some(item.title.clone()),
             alternative_titles: item.alternative_titles.clone(),
             year: item.year,
+            origin_mirror: None,
         }
     }
 
@@ -677,6 +739,9 @@ impl DynamicPluginProvider {
             if context.year.is_none() {
                 context.year = existing.year;
             }
+            if context.origin_mirror.is_none() {
+                context.origin_mirror = existing.origin_mirror;
+            }
         }
         self.remember_media(&item.id, context);
     }
@@ -802,68 +867,359 @@ impl DynamicPluginProvider {
         headers
     }
 
-    async fn request_endpoint(
+    fn mirror_plan(
         &self,
         action: PluginAction,
-        context: &TemplateContext,
-    ) -> Result<FetchResult> {
+        context_media_type: Option<MediaType>,
+        preferred_mirror: Option<&str>,
+    ) -> Option<MirrorPlan> {
         let manifest = &self.manifest;
         let plugin_id = manifest.id.as_str();
-        let use_mirrors = manifest
+        if !manifest
             .mirrors
             .iter()
-            .any(|mirror| mirror.declares_action(action));
-        let context_media_type = context.media_type.parse::<MediaType>().ok();
-        let mut last_error: Option<MythraError> = None;
-        let mut last_empty: Option<FetchResult> = None;
-
-        if use_mirrors {
-            let compatible_mirrors: Vec<&super::manifest::MirrorConfig> = manifest
-                .mirrors
-                .iter()
-                .filter(|mirror| mirror.declares_action(action))
-                .filter(|mirror| mirror.supports_media_type(context_media_type))
-                .collect();
-            let mut diagnostics: Vec<MirrorDiagnostic> = compatible_mirrors
-                .iter()
-                .map(|mirror| MirrorDiagnostic {
+            .any(|mirror| mirror.declares_action(action))
+        {
+            return None;
+        }
+        let compatible: Vec<MirrorConfig> = manifest
+            .mirrors
+            .iter()
+            .filter(|mirror| mirror.declares_action(action))
+            .filter(|mirror| mirror.supports_media_type(context_media_type))
+            .cloned()
+            .collect();
+        let requested = preferred_mirror
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let requested_known =
+            requested.is_some_and(|id| compatible.iter().any(|mirror| mirror.id == id));
+        let diagnostics: Vec<MirrorDiagnostic> = compatible
+            .iter()
+            .map(|mirror| {
+                let skipped_by_manual = requested_known
+                    && mirror.enabled
+                    && requested.is_some_and(|id| mirror.id != id);
+                let (status, reason) = if !mirror.enabled {
+                    (
+                        "ignored_off",
+                        mirror
+                            .note
+                            .clone()
+                            .or_else(|| mirror.last_error.clone())
+                            .unwrap_or_else(|| "Desativado (OFF) nas Extensões".to_owned()),
+                    )
+                } else if skipped_by_manual {
+                    (
+                        "skipped",
+                        format!(
+                            "Não consultado: espelho '{}' selecionado manualmente",
+                            requested.unwrap_or("")
+                        ),
+                    )
+                } else if requested.is_some_and(|id| mirror.id == id) {
+                    (
+                        "pending",
+                        "Selecionado manualmente; aguardando consulta".to_owned(),
+                    )
+                } else {
+                    ("pending", "Aguardando consulta".to_owned())
+                };
+                MirrorDiagnostic {
                     plugin_id: plugin_id.to_owned(),
                     plugin_name: manifest.name.clone(),
                     mirror_id: mirror.id.clone(),
                     mirror_name: mirror.name.clone(),
                     action: action.as_str().to_owned(),
                     enabled: mirror.enabled,
-                    status: if mirror.enabled {
-                        "pending"
-                    } else {
-                        "ignored_off"
-                    }
-                    .to_owned(),
+                    status: status.to_owned(),
                     elapsed_ms: 0,
-                    reason: Some(if mirror.enabled {
-                        "Aguardando consulta".to_owned()
-                    } else {
-                        "Desativado (OFF) nas Extensões".to_owned()
-                    }),
+                    reason: Some(reason),
                     validation_status: Some(mirror.validation_status.as_str().to_owned()),
                     http_status: None,
-                })
-                .collect();
-            let mut enabled_mirrors: Vec<(usize, &super::manifest::MirrorConfig)> =
-                compatible_mirrors
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .filter(|(_, mirror)| mirror.enabled)
-                    .collect();
-            enabled_mirrors
-                .sort_by_key(|(index, mirror)| (validation_rank(mirror.validation_status), *index));
+                    request_url: None,
+                    response_snippet: None,
+                }
+            })
+            .collect();
+        let mut enabled: Vec<(usize, MirrorConfig)> = compatible
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, mirror)| mirror.enabled)
+            .filter(|(_, mirror)| !requested_known || requested.is_some_and(|id| mirror.id == id))
+            .collect();
+        enabled.sort_by_key(|(index, mirror)| (validation_rank(mirror.validation_status), *index));
+        Some(MirrorPlan {
+            compatible,
+            diagnostics,
+            enabled,
+        })
+    }
+
+    async fn execute_mirror_specs(
+        &self,
+        action: PluginAction,
+        mirror: &MirrorConfig,
+        context: &TemplateContext,
+    ) -> (
+        Result<FetchResult>,
+        u64,
+        Option<u16>,
+        bool,
+        Option<String>,
+        Option<String>,
+    ) {
+        let started = Instant::now();
+        let plugin_id = self.manifest.id.as_str();
+        let specs: Vec<SingleEndpointSpec> = mirror
+            .specs_for(action)
+            .into_iter()
+            .filter(|spec| spec_matches_context(&spec.url_template, context))
+            .collect();
+        let had_specs = !specs.is_empty();
+        if specs.is_empty() {
+            return (
+                Err(MythraError::Config(format!(
+                    "espelho '{}' não possui template compatível com o contexto atual",
+                    mirror.id
+                ))),
+                started.elapsed().as_millis() as u64,
+                None,
+                false,
+                None,
+                None,
+            );
+        }
+
+        let spec_count = specs.len();
+        let mut last_error: Option<MythraError> = None;
+        let mut last_empty: Option<FetchResult> = None;
+        let mut last_request_url: Option<String> = None;
+        let mut last_response_snippet: Option<String> = None;
+        for (index, spec) in specs.into_iter().enumerate() {
+            let attempted_url = render_url_template(&spec.url_template, context, plugin_id)
+                .ok()
+                .map(|url| url.to_string());
+            if attempted_url.is_some() {
+                last_request_url = attempted_url;
+            }
+            let configured_timeout = spec.min_timeout_ms.unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
+            let timeout_ms = match action {
+                PluginAction::Search => configured_timeout.min(15_000),
+                PluginAction::Chapters | PluginAction::Episodes => configured_timeout.min(15_000),
+                _ => configured_timeout,
+            };
+            let result = self
+                .request_single_endpoint(
+                    action,
+                    &spec,
+                    context,
+                    timeout_ms,
+                    &mirror.headers,
+                    mirror.mode,
+                )
+                .await;
+            match result {
+                Ok(mut result) if !result_is_empty(&result) || mirror.mode != MirrorMode::Auto => {
+                    result.mirror_id = Some(mirror.id.clone());
+                    let snippet = Some(snippet_300(&result.raw_body));
+                    return (
+                        Ok(result),
+                        started.elapsed().as_millis() as u64,
+                        Some(200),
+                        had_specs,
+                        last_request_url,
+                        snippet,
+                    );
+                }
+                Ok(mut result) => {
+                    result.mirror_id = Some(mirror.id.clone());
+                    last_response_snippet = Some(snippet_300(&result.raw_body));
+                    if spec_count > 1 {
+                        tracing::debug!(
+                            plugin = %plugin_id,
+                            action = action.as_str(),
+                            mirror = %mirror.id,
+                            spec_index = index,
+                            "template retornou lista vazia; tentando próximo template do espelho"
+                        );
+                    }
+                    last_empty = Some(result);
+                    last_error = None;
+                }
+                Err(error) => {
+                    last_response_snippet = Some(snippet_300(&error.to_string()));
+                    if spec_count > 1 {
+                        tracing::warn!(
+                            plugin = %plugin_id,
+                            action = action.as_str(),
+                            mirror = %mirror.id,
+                            spec_index = index,
+                            timeout_ms,
+                            %error,
+                            "falha em template do espelho; tentando próximo template"
+                        );
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if let Some(empty) = last_empty {
+            (
+                Ok(empty),
+                elapsed_ms,
+                Some(200),
+                had_specs,
+                last_request_url,
+                last_response_snippet,
+            )
+        } else if let Some(error) = last_error {
+            let status = error_http_status(&error);
+            (
+                Err(error),
+                elapsed_ms,
+                status,
+                had_specs,
+                last_request_url,
+                last_response_snippet,
+            )
+        } else {
+            (
+                Err(MythraError::Config(format!(
+                    "espelho '{}' não retornou resposta",
+                    mirror.id
+                ))),
+                elapsed_ms,
+                None,
+                had_specs,
+                last_request_url,
+                last_response_snippet,
+            )
+        }
+    }
+
+    async fn execute_mirrors_parallel(
+        &self,
+        action: PluginAction,
+        context: &TemplateContext,
+        enabled_mirrors: Vec<(usize, MirrorConfig)>,
+        diagnostics: &mut [MirrorDiagnostic],
+    ) -> Vec<MirrorFetchOutcome> {
+        let futures = enabled_mirrors
+            .into_iter()
+            .filter(|(_, mirror)| mirror.enabled)
+            .map(|(compat_index, mirror)| async move {
+                let (result, elapsed_ms, http_status, had_specs, request_url, response_snippet) =
+                    self.execute_mirror_specs(action, &mirror, context).await;
+                MirrorFetchOutcome {
+                    compat_index,
+                    mirror_name: mirror.name.clone(),
+                    validation_status: mirror.validation_status,
+                    allow_unsandboxed: mirror.allow_unsandboxed,
+                    mirror_mode: mirror.mode,
+                    result,
+                    elapsed_ms,
+                    http_status,
+                    had_specs,
+                    request_url,
+                    response_snippet,
+                }
+            });
+        let outcomes = join_all(futures).await;
+        for outcome in &outcomes {
+            if let Some(slot) = diagnostics.get_mut(outcome.compat_index) {
+                slot.elapsed_ms = outcome.elapsed_ms;
+                slot.http_status = outcome.http_status;
+                slot.request_url = outcome.request_url.clone();
+                slot.response_snippet = outcome.response_snippet.clone();
+                match &outcome.result {
+                    Ok(result)
+                        if result_is_empty(result) && outcome.mirror_mode == MirrorMode::Auto =>
+                    {
+                        slot.status = "empty".to_owned();
+                        slot.reason = Some("Lista vazia".to_owned());
+                    }
+                    Ok(result) => {
+                        slot.status = "ok".to_owned();
+                        slot.reason = Some(if result.records.is_empty() {
+                            "Resposta recebida do espelho".to_owned()
+                        } else {
+                            format!("Retornou {} registro(s)", result.records.len())
+                        });
+                    }
+                    Err(error) => {
+                        slot.status = "failed".to_owned();
+                        slot.reason = Some(if !outcome.had_specs {
+                            "Nenhum template compatível com o contexto atual".to_owned()
+                        } else {
+                            diagnostic_reason(error)
+                        });
+                    }
+                }
+            }
+        }
+        outcomes
+    }
+
+    fn requested_mirror_for_context(
+        &self,
+        action: PluginAction,
+        context: &TemplateContext,
+    ) -> Option<String> {
+        if !matches!(
+            action,
+            PluginAction::Details | PluginAction::Chapters | PluginAction::Pages
+        ) {
+            return None;
+        }
+        let media_type = context.media_type.parse::<MediaType>().ok()?;
+        if !media_type.is_reading() {
+            return None;
+        }
+        infer_reading_mirror(&self.manifest, action, context)
+    }
+
+    async fn request_endpoint(
+        &self,
+        action: PluginAction,
+        context: &TemplateContext,
+        options: &RequestOptions,
+    ) -> Result<FetchResult> {
+        let manifest = &self.manifest;
+        let plugin_id = manifest.id.as_str();
+        let context_media_type = context.media_type.parse::<MediaType>().ok();
+        let mut last_error: Option<MythraError> = None;
+        let mut last_empty: Option<FetchResult> = None;
+        let inferred_mirror = if options.mirror_id().is_none() {
+            self.requested_mirror_for_context(action, context)
+        } else {
+            None
+        };
+        let effective_requested = options.mirror_id().or(inferred_mirror.as_deref());
+
+        if let Some(plan) = self.mirror_plan(action, context_media_type, effective_requested) {
+            let compatible_mirrors = plan.compatible;
+            let mut diagnostics = plan.diagnostics;
+            let enabled_mirrors = plan.enabled;
             if enabled_mirrors.is_empty() {
                 store_diagnostics(plugin_id, action, &diagnostics);
-                let reason = if compatible_mirrors.is_empty() {
-                    "nenhum espelho compatível com o nicho"
+                let reason = if let Some(requested) = options.mirror_id() {
+                    if compatible_mirrors
+                        .iter()
+                        .any(|mirror| mirror.id == requested)
+                    {
+                        format!("o espelho '{requested}' selecionado está desativado (OFF)")
+                    } else if compatible_mirrors.is_empty() {
+                        "nenhum espelho compatível com o nicho".to_owned()
+                    } else {
+                        "todos os espelhos estão desativados (OFF)".to_owned()
+                    }
+                } else if compatible_mirrors.is_empty() {
+                    "nenhum espelho compatível com o nicho".to_owned()
                 } else {
-                    "todos os espelhos estão desativados (OFF)"
+                    "todos os espelhos estão desativados (OFF)".to_owned()
                 };
                 return Err(MythraError::Config(format!(
                     "plugin '{plugin_id}': nenhum espelho habilitado para o endpoint '{}' ({reason}). Abra Extensões para reativar um espelho.",
@@ -871,180 +1227,124 @@ impl DynamicPluginProvider {
                 )));
             }
 
-            let enabled_mirror_count = enabled_mirrors.len();
-            for (position, (compat_index, mirror)) in enabled_mirrors.iter().copied().enumerate() {
-                let all_specs = mirror.specs_for(action);
-                let spec_count = all_specs.len();
-                let specs: Vec<SingleEndpointSpec> = all_specs
-                    .into_iter()
-                    .filter(|spec| spec_matches_context(&spec.url_template, context))
-                    .collect();
-                let had_specs = !specs.is_empty();
-                let started = Instant::now();
-                let mut mirror_status = "failed";
-                let mut mirror_reason: Option<String> = None;
-                for (index, spec) in specs.into_iter().enumerate() {
-                    let configured_timeout =
-                        spec.min_timeout_ms.unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
-                    // Buscas precisam caber no orçamento agregado (3,5 s) para
-                    // que um espelho morto não impeça o fallback no próximo.
-                    let timeout_ms = match action {
-                        PluginAction::Search => configured_timeout.min(2_000),
-                        PluginAction::Chapters | PluginAction::Episodes => {
-                            configured_timeout.min(4_000)
-                        }
-                        _ => configured_timeout,
-                    };
-                    let result = self
-                        .request_single_endpoint(
-                            action,
-                            &spec,
-                            context,
-                            timeout_ms,
-                            &mirror.headers,
-                            mirror.mode,
-                        )
-                        .await;
-                    match result {
-                        Ok(result)
-                            if !result_is_empty(&result) || mirror.mode != MirrorMode::Auto =>
-                        {
-                            if let Some(slot) = diagnostics.get_mut(compat_index) {
-                                slot.status = "ok".to_owned();
-                                slot.elapsed_ms = started.elapsed().as_millis() as u64;
-                                slot.reason = Some(if result.records.is_empty() {
-                                    "Resposta recebida do espelho".to_owned()
-                                } else {
-                                    format!("Retornou {} registro(s)", result.records.len())
-                                });
+            let mut outcomes = self
+                .execute_mirrors_parallel(action, context, enabled_mirrors, &mut diagnostics)
+                .await;
+            outcomes.sort_by_key(|outcome| {
+                (
+                    validation_rank(outcome.validation_status),
+                    outcome.compat_index,
+                )
+            });
+            let mut primary: Option<FetchResult> = None;
+            let mut last_empty: Option<FetchResult> = None;
+            let mut last_error: Option<MythraError> = None;
+            for outcome in outcomes {
+                match outcome.result {
+                    Ok(fetch) => {
+                        let effectively_empty =
+                            result_is_empty(&fetch) && outcome.mirror_mode == MirrorMode::Auto;
+                        if effectively_empty {
+                            if last_empty.is_none() {
+                                last_empty = Some(fetch);
                             }
-                            for (rest_index, _) in enabled_mirrors.iter().skip(position + 1) {
-                                if let Some(slot) = diagnostics.get_mut(*rest_index) {
-                                    slot.status = "skipped".to_owned();
-                                    slot.reason = Some(
-                                        "Não consultado: espelho anterior respondeu com sucesso"
-                                            .to_owned(),
-                                    );
-                                }
-                            }
-                            store_diagnostics(plugin_id, action, &diagnostics);
-                            return Ok(result);
+                        } else if let Some(primary_fetch) = primary.as_mut() {
+                            merge_fetch_result(primary_fetch, fetch);
+                        } else {
+                            primary = Some(fetch);
                         }
-                        Ok(result) => {
-                            tracing::debug!(
-                                plugin = %plugin_id,
-                                action = action.as_str(),
-                                mirror = %mirror.id,
-                                "espelho retornou lista vazia; tentando próximo espelho"
-                            );
-                            mirror_status = "empty";
-                            mirror_reason = Some("Lista vazia".to_owned());
-                            last_empty = Some(result);
-                            last_error = None;
-                        }
-                        Err(error) => {
-                            if spec_count > 1 || enabled_mirror_count > 1 {
-                                tracing::warn!(
-                                    plugin = %plugin_id,
-                                    action = action.as_str(),
-                                    mirror = %mirror.id,
-                                    spec_index = index,
-                                    timeout_ms,
-                                    %error,
-                                    "falha em espelho do plugin; tentando próximo espelho"
-                                );
-                            }
-                            mirror_status = "failed";
-                            mirror_reason = Some(diagnostic_reason(&error));
+                    }
+                    Err(error) => {
+                        if last_error.is_none() {
                             last_error = Some(error);
                         }
                     }
                 }
-                if let Some(slot) = diagnostics.get_mut(compat_index) {
-                    slot.status = mirror_status.to_owned();
-                    slot.elapsed_ms = started.elapsed().as_millis() as u64;
-                    slot.reason = Some(mirror_reason.unwrap_or_else(|| {
-                        if !had_specs {
-                            "Nenhum template compatível com o contexto atual".to_owned()
-                        } else {
-                            "Espelho não retornou mídia".to_owned()
-                        }
-                    }));
-                }
             }
             store_diagnostics(plugin_id, action, &diagnostics);
-        } else {
-            store_diagnostics(plugin_id, action, &[]);
-            let endpoint = manifest.endpoints.get(&action).ok_or_else(|| {
-                MythraError::UnsupportedMediaType(format!(
-                    "plugin '{plugin_id}' não declara o endpoint '{}'",
-                    action.as_str()
-                ))
-            })?;
-            let specs = endpoint.specs();
-            if specs.is_empty() {
-                return Err(MythraError::Config(format!(
-                    "plugin '{plugin_id}': endpoint '{}' não possui espelhos configurados",
-                    action.as_str()
-                )));
+            if let Some(primary) = primary {
+                return Ok(primary);
             }
-            let default_timeout_ms = endpoint.default_timeout_ms();
-            let empty_mirror_headers = HashMap::new();
-            for (index, spec) in specs.iter().enumerate() {
-                if !spec_matches_context(&spec.url_template, context) {
-                    continue;
-                }
-                let configured_timeout = spec
-                    .min_timeout_ms
-                    .or(default_timeout_ms)
-                    .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
-                let timeout_ms = match action {
-                    PluginAction::Search => configured_timeout.min(2_000),
-                    PluginAction::Chapters | PluginAction::Episodes => {
-                        configured_timeout.min(4_000)
-                    }
-                    _ => configured_timeout,
-                };
-                match self
-                    .request_single_endpoint(
-                        action,
-                        spec,
-                        context,
-                        timeout_ms,
-                        &empty_mirror_headers,
-                        MirrorMode::Auto,
-                    )
-                    .await
-                {
-                    Ok(result) => {
-                        if result_is_empty(&result) {
-                            if specs.len() > 1 {
-                                tracing::debug!(
-                                    plugin = %plugin_id,
-                                    action = action.as_str(),
-                                    mirror = index,
-                                    "endpoint retornou lista vazia; tentando próximo fallback"
-                                );
-                            }
-                            last_empty = Some(result);
-                            last_error = None;
-                            continue;
-                        }
-                        return Ok(result);
-                    }
-                    Err(error) => {
+            if let Some(empty) = last_empty {
+                return Ok(empty);
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+            return Err(MythraError::Config(format!(
+                "plugin '{plugin_id}': nenhum espelho respondeu ao endpoint '{}'",
+                action.as_str()
+            )));
+        }
+
+        store_diagnostics(plugin_id, action, &[]);
+        let endpoint = manifest.endpoints.get(&action).ok_or_else(|| {
+            MythraError::UnsupportedMediaType(format!(
+                "plugin '{plugin_id}' não declara o endpoint '{}'",
+                action.as_str()
+            ))
+        })?;
+        let specs = endpoint.specs();
+        if specs.is_empty() {
+            return Err(MythraError::Config(format!(
+                "plugin '{plugin_id}': endpoint '{}' não possui espelhos configurados",
+                action.as_str()
+            )));
+        }
+        let default_timeout_ms = endpoint.default_timeout_ms();
+        let empty_mirror_headers = HashMap::new();
+        for (index, spec) in specs.iter().enumerate() {
+            if !spec_matches_context(&spec.url_template, context) {
+                continue;
+            }
+            let configured_timeout = spec
+                .min_timeout_ms
+                .or(default_timeout_ms)
+                .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
+            let timeout_ms = match action {
+                PluginAction::Search => configured_timeout.min(15_000),
+                PluginAction::Chapters | PluginAction::Episodes => configured_timeout.min(15_000),
+                _ => configured_timeout,
+            };
+            match self
+                .request_single_endpoint(
+                    action,
+                    spec,
+                    context,
+                    timeout_ms,
+                    &empty_mirror_headers,
+                    MirrorMode::Auto,
+                )
+                .await
+            {
+                Ok(result) => {
+                    if result_is_empty(&result) {
                         if specs.len() > 1 {
-                            tracing::warn!(
+                            tracing::debug!(
                                 plugin = %plugin_id,
                                 action = action.as_str(),
                                 mirror = index,
-                                timeout_ms,
-                                %error,
-                                "falha em espelho do plugin; tentando próximo fallback"
+                                "endpoint retornou lista vazia; tentando próximo fallback"
                             );
                         }
-                        last_error = Some(error);
+                        last_empty = Some(result);
+                        last_error = None;
+                        continue;
                     }
+                    return Ok(result);
+                }
+                Err(error) => {
+                    if specs.len() > 1 {
+                        tracing::warn!(
+                            plugin = %plugin_id,
+                            action = action.as_str(),
+                            mirror = index,
+                            timeout_ms,
+                            %error,
+                            "falha em espelho do plugin; tentando próximo fallback"
+                        );
+                    }
+                    last_error = Some(error);
                 }
             }
         }
@@ -1059,6 +1359,189 @@ impl DynamicPluginProvider {
                 action.as_str()
             )))
         }
+    }
+
+    async fn resolve_streams_request(
+        &self,
+        context: &TemplateContext,
+        options: &RequestOptions,
+    ) -> Result<Vec<StreamSource>> {
+        let manifest = &self.manifest;
+        let plugin_id = manifest.id.as_str();
+        let action = PluginAction::Streams;
+        let context_media_type = context.media_type.parse::<MediaType>().ok();
+        let Some(plan) = self.mirror_plan(action, context_media_type, options.mirror_id()) else {
+            let result = self.request_endpoint(action, context, options).await?;
+            return self.resolve_streams_result(result, false).await;
+        };
+        let compatible_mirrors = plan.compatible;
+        let mut diagnostics = plan.diagnostics;
+        let enabled_mirrors = plan.enabled;
+
+        if enabled_mirrors.is_empty() {
+            store_diagnostics(plugin_id, action, &diagnostics);
+            let reason = if let Some(requested) = options.mirror_id() {
+                if compatible_mirrors
+                    .iter()
+                    .any(|mirror| mirror.id == requested)
+                {
+                    format!("o espelho '{requested}' selecionado está desativado (OFF)")
+                } else if compatible_mirrors.is_empty() {
+                    "nenhum espelho compatível com o nicho".to_owned()
+                } else {
+                    "todos os espelhos estão desativados (OFF)".to_owned()
+                }
+            } else if compatible_mirrors.is_empty() {
+                "nenhum espelho compatível com o nicho".to_owned()
+            } else {
+                "todos os espelhos estão desativados (OFF)".to_owned()
+            };
+            return Err(MythraError::Config(format!(
+                "plugin '{plugin_id}': nenhum espelho habilitado para o endpoint '{}' ({reason}). Abra Extensões para reativar um espelho.",
+                action.as_str()
+            )));
+        }
+
+        let mut all_streams: Vec<StreamSource> = Vec::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        let mut last_error: Option<MythraError> = None;
+        let (kairou_mirrors, other_mirrors): (Vec<_>, Vec<_>) = enabled_mirrors
+            .into_iter()
+            .filter(|(_, mirror)| mirror.enabled)
+            .partition(|(_, mirror)| mirror.id.eq_ignore_ascii_case("kairou"));
+        for (compat_index, mirror) in kairou_mirrors {
+            let started = Instant::now();
+            let url = mirror
+                .specs_for(action)
+                .into_iter()
+                .filter(|spec| spec_matches_context(&spec.url_template, context))
+                .find_map(|spec| render_url_template(&spec.url_template, context, plugin_id).ok())
+                .map(|url| url.to_string())
+                .unwrap_or_else(|| fallback_kairou_url(context));
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match crate::kairou::fetch_streams(&self.client, &url, mirror.allow_unsandboxed).await {
+                Ok(fetched) => {
+                    let streams = fetched.streams;
+                    let count = streams.len();
+                    if let Some(slot) = diagnostics.get_mut(compat_index) {
+                        slot.status = "ok".to_owned();
+                        slot.elapsed_ms = elapsed_ms;
+                        slot.http_status = Some(200);
+                        slot.reason = Some(format!("Kairou nativo retornou {count} fonte(s)"));
+                        slot.request_url = Some(url.clone());
+                        slot.response_snippet = Some(fetched.response_snippet);
+                    }
+                    for stream in streams {
+                        if seen_urls.insert(stream.url.clone()) {
+                            all_streams.push(stream);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(slot) = diagnostics.get_mut(compat_index) {
+                        slot.status = "failed".to_owned();
+                        slot.elapsed_ms = elapsed_ms;
+                        slot.http_status = error_http_status(&error);
+                        slot.reason = Some(diagnostic_reason(&error));
+                        slot.request_url = Some(url.clone());
+                        slot.response_snippet = Some(snippet_300(&error.to_string()));
+                    }
+                    if last_error.is_none() {
+                        last_error = Some(error);
+                    }
+                }
+            }
+        }
+        if other_mirrors.is_empty() && !all_streams.is_empty() {
+            store_diagnostics(plugin_id, action, &diagnostics);
+            return Ok(all_streams);
+        }
+        let outcomes = self
+            .execute_mirrors_parallel(action, context, other_mirrors, &mut diagnostics)
+            .await;
+        for outcome in outcomes {
+            match outcome.result {
+                Ok(fetch_result) => {
+                    let endpoint_empty =
+                        result_is_empty(&fetch_result) && outcome.mirror_mode == MirrorMode::Auto;
+                    match self
+                        .resolve_streams_result(fetch_result, outcome.allow_unsandboxed)
+                        .await
+                    {
+                        Ok(streams) if !streams.is_empty() => {
+                            let count = streams.len();
+                            if let Some(slot) = diagnostics.get_mut(outcome.compat_index) {
+                                slot.status = "ok".to_owned();
+                                slot.elapsed_ms = outcome.elapsed_ms;
+                                slot.http_status = outcome.http_status.or(Some(200));
+                                slot.reason = Some(format!("Retornou {count} fonte(s)"));
+                            }
+                            for stream in streams {
+                                if seen_urls.insert(stream.url.clone()) {
+                                    all_streams.push(stream);
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            if let Some(slot) = diagnostics.get_mut(outcome.compat_index) {
+                                slot.status = "empty".to_owned();
+                                slot.elapsed_ms = outcome.elapsed_ms;
+                                slot.reason = Some("Lista vazia".to_owned());
+                            }
+                            if last_error.is_none() {
+                                last_error = Some(MythraError::InvalidResponse(format!(
+                                    "Plugin '{}': espelho '{}' retornou lista vazia",
+                                    plugin_id, outcome.mirror_name
+                                )));
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(slot) = diagnostics.get_mut(outcome.compat_index) {
+                                slot.elapsed_ms = outcome.elapsed_ms;
+                                slot.http_status =
+                                    outcome.http_status.or(error_http_status(&error));
+                                if endpoint_empty {
+                                    slot.status = "empty".to_owned();
+                                    slot.reason = Some("Lista vazia".to_owned());
+                                } else {
+                                    slot.status = "failed".to_owned();
+                                    slot.reason = Some(diagnostic_reason(&error));
+                                }
+                            }
+                            if last_error.is_none() {
+                                last_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(slot) = diagnostics.get_mut(outcome.compat_index) {
+                        slot.elapsed_ms = outcome.elapsed_ms;
+                        slot.http_status = outcome.http_status;
+                        slot.status = "failed".to_owned();
+                        slot.reason = Some(if !outcome.had_specs {
+                            "Nenhum template compatível com o contexto atual".to_owned()
+                        } else {
+                            diagnostic_reason(&error)
+                        });
+                    }
+                    if last_error.is_none() {
+                        last_error = Some(error);
+                    }
+                }
+            }
+        }
+        store_diagnostics(plugin_id, action, &diagnostics);
+        if !all_streams.is_empty() {
+            return Ok(all_streams);
+        }
+        if let Some(error) = last_error {
+            return Err(error);
+        }
+        Err(MythraError::Config(format!(
+            "plugin '{plugin_id}': nenhum espelho respondeu ao endpoint '{}'",
+            action.as_str()
+        )))
     }
 
     async fn request_single_endpoint(
@@ -1078,11 +1561,7 @@ impl DynamicPluginProvider {
             HttpMethod::Post => Method::POST,
         };
         let effective_headers = self.effective_headers(&spec.headers, mirror_headers, &url);
-
-        let mut request = self
-            .request_client()
-            .request(method, url)
-            .timeout(Duration::from_millis(timeout_ms));
+        let mut header_pairs: Vec<(HeaderName, HeaderValue)> = Vec::new();
         for (name, value) in &effective_headers {
             let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
                 MythraError::Config(format!(
@@ -1094,28 +1573,58 @@ impl DynamicPluginProvider {
                     "plugin '{plugin_id}': valor inválido para header '{name}': {error}"
                 ))
             })?;
-            request = request.header(header_name, header_value);
+            header_pairs.push((header_name, header_value));
         }
-        if !effective_headers.contains_key("accept") {
-            request = request.header(ACCEPT, "application/json, text/html;q=0.9, */*;q=0.8");
-        }
-
-        if spec.method == HttpMethod::Post {
+        let body_payload = if spec.method == HttpMethod::Post {
             if let Some(body_template) = &spec.body_template {
-                let body = render_body_template(body_template, context, plugin_id)?;
                 if !effective_headers.contains_key("content-type") {
-                    request = request.header(CONTENT_TYPE, "application/json");
+                    header_pairs.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
                 }
-                request = request.body(body);
+                Some(render_body_template(body_template, context, plugin_id)?)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+        let is_kairou = crate::kairou::is_kairou_url(&url);
 
-        let response = request.send().await.map_err(|error| {
-            MythraError::Upstream(format!(
-                "plugin '{plugin_id}': falha na requisição ao endpoint '{}': {error}",
-                action.as_str()
-            ))
-        })?;
+        let mut kairou_retry_available = is_kairou;
+        let response = loop {
+            let mut request = self
+                .request_client()
+                .request(method.clone(), url.clone())
+                .timeout(Duration::from_millis(timeout_ms));
+            for (header_name, header_value) in &header_pairs {
+                request = request.header(header_name.clone(), header_value.clone());
+            }
+            if !effective_headers.contains_key("accept") {
+                request = request.header(ACCEPT, "application/json, text/html;q=0.9, */*;q=0.8");
+            }
+            if let Some(body) = &body_payload {
+                request = request.body(body.clone());
+            }
+            if is_kairou {
+                let cookie = crate::kairou::ensure_session(&self.client).await?;
+                request = request.header(COOKIE, cookie);
+            }
+            let response = request.send().await.map_err(|error| {
+                MythraError::Upstream(format!(
+                    "plugin '{plugin_id}': falha na requisição ao endpoint '{}': {error}",
+                    action.as_str()
+                ))
+            })?;
+            if kairou_retry_available && response.status() == reqwest::StatusCode::FORBIDDEN {
+                kairou_retry_available = false;
+                crate::kairou::invalidate_session().await;
+                tracing::debug!(
+                    plugin = %plugin_id,
+                    "Kairou respondeu 403; renovando sessão PoW e tentando novamente"
+                );
+                continue;
+            }
+            break response;
+        };
 
         let status = response.status();
         if !status.is_success() {
@@ -1209,6 +1718,7 @@ impl DynamicPluginProvider {
             raw_body,
             headers: effective_headers,
             mirror_mode,
+            mirror_id: None,
         })
     }
 
@@ -1216,6 +1726,7 @@ impl DynamicPluginProvider {
         &self,
         query: &str,
         media_type: Option<MediaType>,
+        options: &RequestOptions,
     ) -> Result<Vec<MediaItem>> {
         let query = query.trim();
         if query.is_empty() {
@@ -1231,7 +1742,7 @@ impl DynamicPluginProvider {
             media_type: Some(media_type.unwrap_or_else(|| self.manifest.fallback_media_type())),
             ..RuntimeContext::default()
         };
-        let context = TemplateContext::new(
+        let mut context = TemplateContext::new(
             query,
             "",
             "",
@@ -1241,15 +1752,27 @@ impl DynamicPluginProvider {
             self.manifest.fallback_media_type(),
             self.base_url(),
         );
+        context.apply_language(options.language_code());
         let result = self
-            .request_endpoint(PluginAction::Search, &context)
+            .request_endpoint(PluginAction::Search, &context, options)
             .await?;
 
-        let items: Vec<MediaItem> = result
+        let mut items: Vec<MediaItem> = result
             .records
             .iter()
-            .filter_map(|record| self.map_media_record(record, &result.base_url))
+            .filter_map(|record| {
+                self.map_media_record(record, &result.base_url, result.mirror_id.as_deref())
+            })
             .collect();
+        if let Some(language) = options.language_code() {
+            items.sort_by_key(|item| {
+                if language_matches(Some(language), item.language.as_deref()) {
+                    0
+                } else {
+                    1
+                }
+            });
+        }
 
         Ok(match media_type {
             Some(requested) => items
@@ -1280,14 +1803,12 @@ impl DynamicPluginProvider {
             self.base_url(),
         );
         let result = self
-            .request_endpoint(PluginAction::Details, &context)
+            .request_endpoint(PluginAction::Details, &context, &RequestOptions::default())
             .await?;
 
-        if let Some(item) = result
-            .records
-            .iter()
-            .find_map(|record| self.map_media_record(record, &result.base_url))
-        {
+        if let Some(item) = result.records.iter().find_map(|record| {
+            self.map_media_record(record, &result.base_url, result.mirror_id.as_deref())
+        }) {
             return Ok(item);
         }
 
@@ -1324,7 +1845,7 @@ impl DynamicPluginProvider {
             self.base_url(),
         );
         let result = self
-            .request_endpoint(PluginAction::Episodes, &context)
+            .request_endpoint(PluginAction::Episodes, &context, &RequestOptions::default())
             .await?;
 
         let mut units = Vec::new();
@@ -1376,7 +1897,11 @@ impl DynamicPluginProvider {
         Ok(units)
     }
 
-    async fn execute_chapters(&self, media_id: &str) -> Result<Vec<ContentUnit>> {
+    async fn execute_chapters(
+        &self,
+        media_id: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<ContentUnit>> {
         let media_id = media_id.trim();
         if media_id.is_empty() {
             return Err(MythraError::InvalidInput(
@@ -1384,19 +1909,56 @@ impl DynamicPluginProvider {
             ));
         }
 
-        let media_context = self.context_for_id(media_id);
-        let context = TemplateContext::new(
+        let mut media_context = self.context_for_id(media_id);
+        let media_type = media_context
+            .media_type
+            .unwrap_or_else(|| self.manifest.fallback_media_type());
+        let mut effective_media_id = media_id.to_owned();
+        let probe_context = TemplateContext::new(
             "",
-            media_id,
-            media_id,
-            media_id,
+            &effective_media_id,
+            &effective_media_id,
+            &effective_media_id,
             "1",
             &media_context,
             self.manifest.fallback_media_type(),
             self.base_url(),
         );
+        let inferred_mirror =
+            infer_reading_mirror(&self.manifest, PluginAction::Chapters, &probe_context);
+        if media_type.is_reading() && (options.by_title || inferred_mirror.is_none()) {
+            let exclude = if options.by_title {
+                inferred_mirror.as_deref()
+            } else {
+                None
+            };
+            let mut matched = self
+                .find_reading_match(media_type, &media_context, options, exclude)
+                .await;
+            if matched.is_none() && exclude.is_some() {
+                matched = self
+                    .find_reading_match(media_type, &media_context, options, None)
+                    .await;
+            }
+            if let Some((mirror_id, matched)) = matched {
+                effective_media_id = matched.id.clone();
+                media_context.merge_from_catalog(&matched);
+                media_context.origin_mirror = Some(mirror_id);
+            }
+        }
+        let mut context = TemplateContext::new(
+            "",
+            &effective_media_id,
+            &effective_media_id,
+            &effective_media_id,
+            "1",
+            &media_context,
+            self.manifest.fallback_media_type(),
+            self.base_url(),
+        );
+        context.apply_language(options.language_code());
         let result = self
-            .request_endpoint(PluginAction::Chapters, &context)
+            .request_endpoint(PluginAction::Chapters, &context, options)
             .await?;
 
         let mut units = Vec::new();
@@ -1409,6 +1971,8 @@ impl DynamicPluginProvider {
                 .unwrap_or_else(|| format!("Capítulo {}", format_number(number)));
             let volume = parse_u32_field(record, "volume");
             let scanlator = nonempty_field(record, "scanlator");
+            let language =
+                nonempty_field(record, "language").and_then(|raw| normalize_language_code(&raw));
             let download_url = nonempty_field(record, "download_url")
                 .and_then(|raw| resolve_asset_url(&result.base_url, &raw, false));
 
@@ -1429,7 +1993,18 @@ impl DynamicPluginProvider {
                 number,
                 title,
                 scanlator,
+                language,
                 download_url,
+            });
+        }
+
+        if let Some(language) = options.language_code() {
+            units.sort_by_key(|unit| match unit {
+                ContentUnit::Chapter {
+                    language: unit_language,
+                    ..
+                } if language_matches(Some(language), unit_language.as_deref()) => 0,
+                _ => 1,
             });
         }
 
@@ -1449,7 +2024,11 @@ impl DynamicPluginProvider {
         Ok(units)
     }
 
-    async fn execute_streams(&self, episode_id: &str) -> Result<Vec<StreamSource>> {
+    async fn execute_streams(
+        &self,
+        episode_id: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<StreamSource>> {
         let episode_id = episode_id.trim();
         if episode_id.is_empty() {
             return Err(MythraError::InvalidInput(
@@ -1462,7 +2041,7 @@ impl DynamicPluginProvider {
             .media_id
             .clone()
             .unwrap_or_else(|| episode_id.to_owned());
-        let context = TemplateContext::new(
+        let mut context = TemplateContext::new(
             "",
             episode_id,
             &media_id,
@@ -1472,16 +2051,21 @@ impl DynamicPluginProvider {
             self.manifest.fallback_media_type(),
             self.base_url(),
         );
-        let result = self
-            .request_endpoint(PluginAction::Streams, &context)
-            .await?;
-        self.resolve_streams_result(result).await
+        context.apply_language(options.language_code());
+        self.resolve_streams_request(&context, options).await
     }
 
-    async fn resolve_streams_result(&self, result: FetchResult) -> Result<Vec<StreamSource>> {
+    async fn resolve_streams_result(
+        &self,
+        result: FetchResult,
+        allow_unsandboxed: bool,
+    ) -> Result<Vec<StreamSource>> {
         if result.mirror_mode == MirrorMode::Stremio {
-            let stremio_streams = parse_stremio_streams(&result.raw_body, &result.headers);
+            let mut stremio_streams = parse_stremio_streams(&result.raw_body, &result.headers);
             if !stremio_streams.is_empty() {
+                for stream in &mut stremio_streams {
+                    stream.allow_unsandboxed = allow_unsandboxed;
+                }
                 return Ok(stremio_streams);
             }
         }
@@ -1517,6 +2101,7 @@ impl DynamicPluginProvider {
                         format,
                         quality,
                         record_headers,
+                        allow_unsandboxed,
                     );
                     continue;
                 }
@@ -1551,6 +2136,7 @@ impl DynamicPluginProvider {
                                     item.format,
                                     quality.clone(),
                                     item.headers,
+                                    allow_unsandboxed,
                                 );
                             }
                         }
@@ -1581,6 +2167,7 @@ impl DynamicPluginProvider {
                             item.format,
                             quality.clone(),
                             item.headers,
+                            allow_unsandboxed,
                         );
                     }
                 }
@@ -1607,6 +2194,7 @@ impl DynamicPluginProvider {
                     item.format,
                     "auto".to_owned(),
                     item.headers,
+                    allow_unsandboxed,
                 );
             }
             if streams.is_empty() {
@@ -1630,6 +2218,7 @@ impl DynamicPluginProvider {
                     StreamKind::Embed,
                     "embed".to_owned(),
                     default_headers.clone(),
+                    allow_unsandboxed,
                 );
                 resolved_embed = true;
             }
@@ -1653,6 +2242,7 @@ impl DynamicPluginProvider {
                                 StreamKind::Embed,
                                 "embed".to_owned(),
                                 default_headers.clone(),
+                                allow_unsandboxed,
                             );
                             resolved_embed = true;
                             break;
@@ -1692,7 +2282,11 @@ impl DynamicPluginProvider {
         Ok(streams)
     }
 
-    async fn execute_pages(&self, chapter_id: &str) -> Result<Vec<PageSource>> {
+    async fn execute_pages(
+        &self,
+        chapter_id: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<PageSource>> {
         let chapter_id = chapter_id.trim();
         if chapter_id.is_empty() {
             return Err(MythraError::InvalidInput(
@@ -1705,7 +2299,7 @@ impl DynamicPluginProvider {
             .media_id
             .clone()
             .unwrap_or_else(|| chapter_id.to_owned());
-        let context = TemplateContext::new(
+        let mut context = TemplateContext::new(
             "",
             chapter_id,
             &media_id,
@@ -1715,7 +2309,10 @@ impl DynamicPluginProvider {
             self.manifest.fallback_media_type(),
             self.base_url(),
         );
-        let result = self.request_endpoint(PluginAction::Pages, &context).await?;
+        context.apply_language(options.language_code());
+        let result = self
+            .request_endpoint(PluginAction::Pages, &context, options)
+            .await?;
 
         let mut pages = Vec::new();
         for (position, record) in result.records.iter().enumerate() {
@@ -1963,13 +2560,85 @@ impl DynamicPluginProvider {
         (results, last_error)
     }
 
+    /// Busca um título de leitura (livro/mangá) por título e títulos
+    /// alternativos nos espelhos ativos e escolhe o melhor match normalizado.
+    async fn find_reading_match(
+        &self,
+        media_type: MediaType,
+        runtime: &RuntimeContext,
+        options: &RequestOptions,
+        exclude_mirror: Option<&str>,
+    ) -> Option<(String, MediaItem)> {
+        let mut queries: Vec<String> = Vec::new();
+        for raw in std::iter::once(runtime.title.as_deref().unwrap_or(""))
+            .chain(runtime.alternative_titles.iter().map(String::as_str))
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || queries
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                continue;
+            }
+            queries.push(trimmed.to_owned());
+        }
+        if queries.is_empty() {
+            return None;
+        }
+        let mirror_ids: Vec<String> = self
+            .manifest
+            .mirrors
+            .iter()
+            .filter(|mirror| mirror.enabled)
+            .filter(|mirror| mirror.declares_action(PluginAction::Search))
+            .filter(|mirror| mirror.supports_media_type(Some(media_type)))
+            .filter(|mirror| {
+                exclude_mirror.is_none_or(|excluded| !mirror.id.eq_ignore_ascii_case(excluded))
+            })
+            .map(|mirror| mirror.id.clone())
+            .collect();
+        let mut best: Option<(f64, String, MediaItem)> = None;
+        for mirror_id in mirror_ids {
+            let mirror_options = RequestOptions::new(Some(&mirror_id), options.language_code());
+            for query in &queries {
+                let Ok(items) = self
+                    .execute_search(query, Some(media_type), &mirror_options)
+                    .await
+                else {
+                    continue;
+                };
+                for item in items {
+                    if item.media_type != media_type {
+                        continue;
+                    }
+                    let score =
+                        match_title_similarity(&queries, &item.title, &item.alternative_titles);
+                    if score <= 0.0 {
+                        continue;
+                    }
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_score, _, _)| score > *best_score)
+                    {
+                        best = Some((score, mirror_id.clone(), item));
+                    }
+                }
+            }
+        }
+        best.and_then(|(score, mirror_id, item)| (score >= 0.45).then_some((mirror_id, item)))
+    }
+
     fn map_media_record(
         &self,
         record: &HashMap<String, String>,
         base_url: &Url,
+        fallback_mirror: Option<&str>,
     ) -> Option<MediaItem> {
         let id = nonempty_field(record, "id")?;
         let title = nonempty_field(record, "title")?;
+        let origin_mirror = nonempty_field(record, "__origin_mirror")
+            .or_else(|| fallback_mirror.map(str::to_owned));
 
         let synopsis = nonempty_field(record, "synopsis");
         let poster_url = nonempty_field(record, "poster_url")
@@ -2000,6 +2669,8 @@ impl DynamicPluginProvider {
             })
             .unwrap_or_default();
         let year = parse_u32_field(record, "year");
+        let language = nonempty_field(record, "language")
+            .and_then(|raw| crate::models::normalize_language_code(&raw));
 
         let item = MediaItem {
             id,
@@ -2014,11 +2685,19 @@ impl DynamicPluginProvider {
             alternative_titles,
             year,
             rating: None,
+            language,
+            cache_warning: None,
             media_type,
             provider_id: self.manifest.id.clone(),
         }
         .with_canonical_ids();
         self.remember_media_item(&item);
+        if let Some(origin_mirror) = origin_mirror {
+            let mut state = self.lock_state();
+            if let Some(context) = state.media.get_mut(&item.id) {
+                context.origin_mirror = Some(origin_mirror);
+            }
+        }
         Some(item)
     }
 
@@ -2102,6 +2781,16 @@ impl DynamicPluginProvider {
         catalog_item: &MediaItem,
         unit: &DirectUnitContext,
     ) -> Result<Vec<StreamSource>> {
+        self.validate_catalog_streams_with_options(catalog_item, unit, &RequestOptions::default())
+            .await
+    }
+
+    pub(crate) async fn validate_catalog_streams_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        unit: &DirectUnitContext,
+        options: &RequestOptions,
+    ) -> Result<Vec<StreamSource>> {
         let runtime = self.direct_context(catalog_item, Some(unit));
         let media_id = catalog_item.id.trim();
         let unit_id = unit
@@ -2110,7 +2799,7 @@ impl DynamicPluginProvider {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or(media_id);
-        let context = TemplateContext::new(
+        let mut context = TemplateContext::new(
             &catalog_item.title,
             media_id,
             media_id,
@@ -2120,10 +2809,8 @@ impl DynamicPluginProvider {
             catalog_item.media_type,
             self.base_url(),
         );
-        let result = self
-            .request_endpoint(PluginAction::Streams, &context)
-            .await?;
-        self.resolve_streams_result(result).await
+        context.apply_language(options.language_code());
+        self.resolve_streams_request(&context, options).await
     }
 
     /// Resolve páginas de leitura usando os espelhos habilitados, sem exigir a
@@ -2133,6 +2820,16 @@ impl DynamicPluginProvider {
         catalog_item: &MediaItem,
         unit: &DirectUnitContext,
     ) -> Result<Vec<PageSource>> {
+        self.validate_catalog_pages_with_options(catalog_item, unit, &RequestOptions::default())
+            .await
+    }
+
+    async fn validate_catalog_pages_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        unit: &DirectUnitContext,
+        options: &RequestOptions,
+    ) -> Result<Vec<PageSource>> {
         let runtime = self.direct_context(catalog_item, Some(unit));
         let media_id = catalog_item.id.trim();
         let unit_id = unit
@@ -2141,7 +2838,7 @@ impl DynamicPluginProvider {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or(media_id);
-        let context = TemplateContext::new(
+        let mut context = TemplateContext::new(
             &catalog_item.title,
             unit_id,
             media_id,
@@ -2151,7 +2848,10 @@ impl DynamicPluginProvider {
             catalog_item.media_type,
             self.base_url(),
         );
-        let result = self.request_endpoint(PluginAction::Pages, &context).await?;
+        context.apply_language(options.language_code());
+        let result = self
+            .request_endpoint(PluginAction::Pages, &context, options)
+            .await?;
         let mut pages = Vec::new();
         for (position, record) in result.records.iter().enumerate() {
             let image_url = nonempty_field(record, "image_url")
@@ -2182,25 +2882,61 @@ impl DynamicPluginProvider {
         &self,
         catalog_item: &MediaItem,
         unit: &DirectUnitContext,
+        options: &RequestOptions,
     ) -> Result<Option<Vec<StreamSource>>> {
         if !self.supports_direct_video(catalog_item) {
             return Ok(None);
         }
         Ok(Some(
-            self.validate_catalog_streams(catalog_item, unit).await?,
+            self.validate_catalog_streams_with_options(catalog_item, unit, options)
+                .await?,
         ))
     }
 
     async fn execute_direct_chapters(
         &self,
         catalog_item: &MediaItem,
+        options: &RequestOptions,
     ) -> Result<Option<Vec<ContentUnit>>> {
         if !self.supports_direct_reading(catalog_item) {
             return Ok(None);
         }
-        let runtime = RuntimeContext::from_catalog_item(catalog_item);
-        let media_id = catalog_item.id.trim();
-        let context = TemplateContext::new(
+        let mut runtime = RuntimeContext::from_catalog_item(catalog_item);
+        let mut effective_media_id = catalog_item.id.trim().to_owned();
+        let probe_context = TemplateContext::new(
+            "",
+            &effective_media_id,
+            &effective_media_id,
+            &effective_media_id,
+            "1",
+            &runtime,
+            catalog_item.media_type,
+            self.base_url(),
+        );
+        let inferred_mirror =
+            infer_reading_mirror(&self.manifest, PluginAction::Chapters, &probe_context);
+        if catalog_item.media_type.is_reading() && (options.by_title || inferred_mirror.is_none()) {
+            let exclude = if options.by_title {
+                inferred_mirror.as_deref()
+            } else {
+                None
+            };
+            let mut matched = self
+                .find_reading_match(catalog_item.media_type, &runtime, options, exclude)
+                .await;
+            if matched.is_none() && exclude.is_some() {
+                matched = self
+                    .find_reading_match(catalog_item.media_type, &runtime, options, None)
+                    .await;
+            }
+            if let Some((mirror_id, matched)) = matched {
+                effective_media_id = matched.id.clone();
+                runtime.merge_from_catalog(&matched);
+                runtime.origin_mirror = Some(mirror_id);
+            }
+        }
+        let media_id = effective_media_id.as_str();
+        let mut context = TemplateContext::new(
             "",
             media_id,
             media_id,
@@ -2210,8 +2946,9 @@ impl DynamicPluginProvider {
             catalog_item.media_type,
             self.base_url(),
         );
+        context.apply_language(options.language_code());
         let result = self
-            .request_endpoint(PluginAction::Chapters, &context)
+            .request_endpoint(PluginAction::Chapters, &context, options)
             .await?;
         let mut units = Vec::new();
         for (position, record) in result.records.iter().enumerate() {
@@ -2223,6 +2960,8 @@ impl DynamicPluginProvider {
                 .unwrap_or_else(|| format!("Capítulo {}", format_number(number)));
             let volume = parse_u32_field(record, "volume");
             let scanlator = nonempty_field(record, "scanlator");
+            let language =
+                nonempty_field(record, "language").and_then(|raw| normalize_language_code(&raw));
             let download_url = nonempty_field(record, "download_url")
                 .and_then(|raw| resolve_asset_url(&result.base_url, &raw, false));
             let unit_key = id.clone();
@@ -2239,7 +2978,17 @@ impl DynamicPluginProvider {
                 number,
                 title,
                 scanlator,
+                language,
                 download_url,
+            });
+        }
+        if let Some(language) = options.language_code() {
+            units.sort_by_key(|unit| match unit {
+                ContentUnit::Chapter {
+                    language: unit_language,
+                    ..
+                } if language_matches(Some(language), unit_language.as_deref()) => 0,
+                _ => 1,
             });
         }
         if result.records.is_empty() {
@@ -2261,11 +3010,15 @@ impl DynamicPluginProvider {
         &self,
         catalog_item: &MediaItem,
         unit: &DirectUnitContext,
+        options: &RequestOptions,
     ) -> Result<Option<Vec<PageSource>>> {
         if !self.supports_direct_reading(catalog_item) {
             return Ok(None);
         }
-        Ok(Some(self.validate_catalog_pages(catalog_item, unit).await?))
+        Ok(Some(
+            self.validate_catalog_pages_with_options(catalog_item, unit, options)
+                .await?,
+        ))
     }
 }
 
@@ -2283,31 +3036,294 @@ struct FetchResult {
     raw_body: String,
     headers: HashMap<String, String>,
     mirror_mode: MirrorMode,
+    mirror_id: Option<String>,
+}
+
+struct MirrorPlan {
+    compatible: Vec<MirrorConfig>,
+    diagnostics: Vec<MirrorDiagnostic>,
+    enabled: Vec<(usize, MirrorConfig)>,
+}
+
+#[derive(Debug)]
+struct MirrorFetchOutcome {
+    compat_index: usize,
+    mirror_name: String,
+    validation_status: ValidationStatus,
+    allow_unsandboxed: bool,
+    mirror_mode: MirrorMode,
+    result: Result<FetchResult>,
+    elapsed_ms: u64,
+    http_status: Option<u16>,
+    had_specs: bool,
+    request_url: Option<String>,
+    response_snippet: Option<String>,
+}
+
+fn snippet_300(text: &str) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() > 300 {
+        format!("{}…", cleaned.chars().take(299).collect::<String>())
+    } else {
+        cleaned
+    }
+}
+
+fn error_http_status(error: &MythraError) -> Option<u16> {
+    match error {
+        MythraError::UpstreamStatus { status, .. } => Some(*status),
+        _ => None,
+    }
+}
+
+fn merge_fetch_result(primary: &mut FetchResult, extra: FetchResult) {
+    let base_url = extra.base_url;
+    let extra_mirror = extra.mirror_id;
+    for mut record in extra.records {
+        for key in [
+            "url",
+            "poster_url",
+            "banner_url",
+            "download_url",
+            "image_url",
+        ] {
+            if let Some(raw) = record.get(key).cloned() {
+                if let Some(resolved) = resolve_asset_url(&base_url, &raw, key == "image_url") {
+                    record.insert(key.to_owned(), resolved);
+                }
+            }
+        }
+        if let Some(mirror_id) = extra_mirror.as_deref() {
+            record.insert("__origin_mirror".to_owned(), mirror_id.to_owned());
+        }
+        primary.records.push(record);
+    }
+}
+
+fn infer_reading_mirror(
+    manifest: &PluginManifest,
+    action: PluginAction,
+    context: &TemplateContext,
+) -> Option<String> {
+    let media_type = context.media_type.parse::<MediaType>().ok()?;
+    if !media_type.is_reading() {
+        return None;
+    }
+    let compatible: Vec<&MirrorConfig> = manifest
+        .mirrors
+        .iter()
+        .filter(|mirror| mirror.declares_action(action))
+        .filter(|mirror| mirror.supports_media_type(Some(media_type)))
+        .collect();
+    if compatible.is_empty() {
+        return None;
+    }
+    let pick = |preferred_id: Option<&str>, needle: Option<&str>| -> Option<String> {
+        if let Some(preferred) = preferred_id {
+            if let Some(found) = compatible
+                .iter()
+                .find(|mirror| mirror.id.eq_ignore_ascii_case(preferred))
+            {
+                return Some(found.id.clone());
+            }
+        }
+        if let Some(needle) = needle {
+            let needle = needle.to_ascii_lowercase();
+            return compatible
+                .iter()
+                .filter(|mirror| mirror.enabled)
+                .chain(compatible.iter().filter(|mirror| !mirror.enabled))
+                .find(|mirror| {
+                    mirror
+                        .specs_for(action)
+                        .iter()
+                        .any(|spec| spec.url_template.to_ascii_lowercase().contains(&needle))
+                })
+                .map(|mirror| mirror.id.clone());
+        }
+        None
+    };
+
+    if let Some(origin) = context
+        .origin_mirror
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if compatible
+            .iter()
+            .any(|mirror| mirror.id.eq_ignore_ascii_case(origin))
+        {
+            return Some(origin.to_owned());
+        }
+    }
+
+    let joined = format!(
+        "{} {} {}",
+        context.id.to_ascii_lowercase(),
+        context.media_id.to_ascii_lowercase(),
+        context.unit_id.to_ascii_lowercase()
+    );
+    match media_type {
+        MediaType::Book => {
+            if !context.ia_id.trim().is_empty()
+                || joined.contains("archive.org")
+                || joined.contains("archive_id")
+            {
+                return pick(Some("archive"), Some("archive.org"))
+                    .or_else(|| pick(Some("openlibrary"), Some("openlibrary.org")));
+            }
+            if !context.libgen_id.trim().is_empty()
+                || joined.contains("libgen")
+                || joined.contains("ads.php")
+                || joined.contains("edition.php")
+                || is_md5_hex(context.id.trim())
+                || is_md5_hex(context.media_id.trim())
+            {
+                return pick(Some("libgen"), Some("libgen"));
+            }
+            if joined.contains("/ebooks/") || joined.contains("standardebooks") {
+                return pick(Some("standardebooks"), Some("standardebooks.org"));
+            }
+            None
+        }
+        MediaType::Manga | MediaType::Manhwa => {
+            if joined.contains("mangapill") || joined.contains("/manga/") {
+                return pick(Some("mangapill"), Some("mangapill.com"));
+            }
+            if joined.contains("weebcentral") || joined.contains("/series/") {
+                return pick(Some("weebcentral"), Some("weebcentral.com"));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_md5_hex(value: &str) -> bool {
+    value.len() == 32 && value.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+fn normalize_match_title(raw: &str) -> String {
+    let folded: String = raw
+        .chars()
+        .flat_map(|character| {
+            let lower = character.to_ascii_lowercase();
+            match lower {
+                'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => vec!['a'],
+                'é' | 'è' | 'ê' | 'ë' => vec!['e'],
+                'í' | 'ì' | 'î' | 'ï' => vec!['i'],
+                'ó' | 'ò' | 'ô' | 'õ' | 'ö' => vec!['o'],
+                'ú' | 'ù' | 'û' | 'ü' => vec!['u'],
+                'ç' => vec!['c'],
+                'ñ' => vec!['n'],
+                'ý' | 'ÿ' => vec!['y'],
+                other => vec![other],
+            }
+        })
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn match_title_similarity(
+    targets: &[String],
+    candidate: &str,
+    candidate_alternatives: &[String],
+) -> f64 {
+    let target_norms: Vec<String> = targets
+        .iter()
+        .map(|value| normalize_match_title(value))
+        .filter(|value| !value.is_empty())
+        .collect();
+    let candidate_norms: Vec<String> = std::iter::once(candidate)
+        .chain(candidate_alternatives.iter().map(String::as_str))
+        .map(normalize_match_title)
+        .filter(|value| !value.is_empty())
+        .collect();
+    let mut best = 0.0f64;
+    for target in &target_norms {
+        let target_tokens: HashSet<&str> = target.split_whitespace().collect();
+        for candidate in &candidate_norms {
+            if target == candidate {
+                return 1.0;
+            }
+            if target.len() >= 3
+                && candidate.len() >= 3
+                && (candidate.contains(target.as_str()) || target.contains(candidate.as_str()))
+            {
+                let shorter = target.len().min(candidate.len()) as f64;
+                let longer = target.len().max(candidate.len()) as f64;
+                best = best.max(0.82 + 0.08 * (shorter / longer.max(1.0)));
+            }
+            let candidate_tokens: HashSet<&str> = candidate.split_whitespace().collect();
+            let intersection = target_tokens.intersection(&candidate_tokens).count() as f64;
+            let union = target_tokens.union(&candidate_tokens).count() as f64;
+            if union > 0.0 {
+                best = best.max(intersection / union);
+            }
+        }
+    }
+    best
+}
+
+fn fallback_kairou_url(context: &TemplateContext) -> String {
+    let title = percent_encode_path(&context.title);
+    match context.media_type.as_str() {
+        "anime" => format!(
+            "https://www.kairou.space/api/extract?type=anime&anilistId={}&title={}&episode={}&animeLang=legendado",
+            percent_encode_path(&context.anilist_id),
+            title,
+            percent_encode_path(&context.episode),
+        ),
+        "series" => format!(
+            "https://www.kairou.space/api/extract?type=tv&tmdbId={}&title={}&season={}&episode={}",
+            percent_encode_path(&context.tmdb_id),
+            title,
+            percent_encode_path(&context.season),
+            percent_encode_path(&context.episode),
+        ),
+        _ => format!(
+            "https://www.kairou.space/api/extract?type=movie&tmdbId={}&title={}",
+            percent_encode_path(&context.tmdb_id),
+            title,
+        ),
+    }
 }
 
 fn spec_matches_context(template: &str, context: &TemplateContext) -> bool {
     let lower = template.trim().to_ascii_lowercase();
     let path = lower.split('?').next().unwrap_or(lower.as_str());
     let path = path.trim_end_matches('/');
+    let has_movie_query = lower.contains("type=movie") || lower.contains("type=filme");
+    let has_series_query =
+        lower.contains("type=tv") || lower.contains("type=series") || lower.contains("type=serie");
+    let has_anime_query = lower.contains("type=anime");
+    let path_is_movie = path.contains("/filme/")
+        || path.contains("/movie/")
+        || path.ends_with("/filme")
+        || path.ends_with("/movie");
+    let path_is_series = path.contains("/serie/")
+        || path.contains("/series/")
+        || path.contains("/tv/")
+        || path.ends_with("/serie")
+        || path.ends_with("/series")
+        || path.ends_with("/tv");
     match context.media_type.as_str() {
-        "movie" => {
-            !(path.contains("/serie/")
-                || path.contains("/series/")
-                || path.contains("/tv/")
-                || path.ends_with("/serie")
-                || path.ends_with("/series")
-                || path.ends_with("/tv"))
-        }
-        "series" | "anime" => {
-            !(path.contains("/filme/")
-                || path.contains("/movie/")
-                || path.ends_with("/filme")
-                || path.ends_with("/movie"))
-        }
+        "movie" => !(path_is_series || has_series_query || has_anime_query),
+        "series" => !(path_is_movie || has_movie_query || has_anime_query),
+        "anime" => !(path_is_movie || has_movie_query || has_series_query),
         _ => true,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_stream_kind(
     streams: &mut Vec<StreamSource>,
     seen_urls: &mut HashSet<String>,
@@ -2316,6 +3332,7 @@ fn insert_stream_kind(
     kind: StreamKind,
     quality: String,
     headers: HashMap<String, String>,
+    allow_unsandboxed: bool,
 ) {
     if seen_urls.insert(url.clone()) {
         streams.push(StreamSource {
@@ -2323,6 +3340,7 @@ fn insert_stream_kind(
             quality,
             format,
             kind,
+            allow_unsandboxed,
             headers,
             subtitles: Vec::new(),
         });
@@ -2336,9 +3354,19 @@ fn insert_stream(
     format: StreamFormat,
     quality: String,
     headers: HashMap<String, String>,
+    allow_unsandboxed: bool,
 ) {
     let kind = StreamKind::from_format(format);
-    insert_stream_kind(streams, seen_urls, url, format, kind, quality, headers);
+    insert_stream_kind(
+        streams,
+        seen_urls,
+        url,
+        format,
+        kind,
+        quality,
+        headers,
+        allow_unsandboxed,
+    );
 }
 
 fn looks_like_valid_embed_html(text: &str) -> bool {
@@ -2443,6 +3471,7 @@ fn parse_stremio_streams(raw_body: &str, headers: &HashMap<String, String>) -> V
                     quality: title,
                     format: StreamFormat::Mp4,
                     kind: StreamKind::Magnet,
+                    allow_unsandboxed: false,
                     headers: headers.clone(),
                     subtitles: Vec::new(),
                 });
@@ -2459,6 +3488,7 @@ fn parse_stremio_streams(raw_body: &str, headers: &HashMap<String, String>) -> V
                         quality: title,
                         format,
                         kind: StreamKind::from_format(format),
+                        allow_unsandboxed: false,
                         headers: headers.clone(),
                         subtitles: Vec::new(),
                     });
@@ -2715,6 +3745,9 @@ struct TemplateContext {
     tmdb_id: String,
     anilist_id: String,
     ia_id: String,
+    openlibrary_id: String,
+    libgen_id: String,
+    origin_mirror: Option<String>,
     season: String,
     episode: String,
     media_type: String,
@@ -2722,6 +3755,10 @@ struct TemplateContext {
     title: String,
     alternative_titles: String,
     year: String,
+    language: String,
+    lang: String,
+    language_iso: String,
+    language_name: String,
 }
 
 impl TemplateContext {
@@ -2746,6 +3783,13 @@ impl TemplateContext {
             tmdb_id: runtime.external_ids.tmdb_id.clone().unwrap_or_default(),
             anilist_id: runtime.external_ids.anilist_id.clone().unwrap_or_default(),
             ia_id: runtime.external_ids.ia_id.clone().unwrap_or_default(),
+            openlibrary_id: runtime
+                .external_ids
+                .openlibrary_id
+                .clone()
+                .unwrap_or_default(),
+            libgen_id: runtime.external_ids.libgen_id.clone().unwrap_or_default(),
+            origin_mirror: runtime.origin_mirror.clone(),
             season: runtime
                 .season
                 .map(|season| season.to_string())
@@ -2767,7 +3811,21 @@ impl TemplateContext {
                 .year
                 .map(|year| year.to_string())
                 .unwrap_or_default(),
+            language: String::new(),
+            lang: String::new(),
+            language_iso: String::new(),
+            language_name: String::new(),
         }
+    }
+
+    fn apply_language(&mut self, language: Option<&str>) {
+        let Some(raw) = language.map(str::trim).filter(|value| !value.is_empty()) else {
+            return;
+        };
+        self.language = normalize_language_code(raw).unwrap_or_default();
+        self.lang = language_short_code(raw);
+        self.language_iso = language_iso639_2(raw);
+        self.language_name = language_english_name(raw);
     }
 
     fn value(&self, placeholder: &str) -> &str {
@@ -2781,6 +3839,7 @@ impl TemplateContext {
             "tmdb_id" => &self.tmdb_id,
             "anilist_id" => &self.anilist_id,
             "ia_id" => &self.ia_id,
+            "openlibrary_id" => &self.openlibrary_id,
             "season" => &self.season,
             "episode" => &self.episode,
             "media_type" => &self.media_type,
@@ -2788,6 +3847,10 @@ impl TemplateContext {
             "title" => &self.title,
             "alternative_titles" => &self.alternative_titles,
             "year" => &self.year,
+            "language" => &self.language,
+            "lang" => &self.lang,
+            "language_iso" => &self.language_iso,
+            "language_name" => &self.language_name,
             _ => "",
         }
     }
@@ -2817,9 +3880,90 @@ fn percent_encode_path(value: &str) -> String {
     encoded
 }
 
+const OPTIONAL_LANGUAGE_PLACEHOLDERS: [&str; 4] =
+    ["language", "lang", "language_iso", "language_name"];
+
+fn is_plausible_archive_id(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('.')
+        && !trimmed.contains('/')
+        && !trimmed.contains("://")
+}
+
+fn remove_optional_placeholder(rendered: &mut String, placeholder: &str) {
+    let needle = format!("{{{placeholder}}}");
+    while let Some(index) = rendered.find(&needle) {
+        let end = index + needle.len();
+        // Cláusula do Internet Archive: ` AND language:({language_name})` ou
+        // sua forma percent-encoded (`%20AND%20language%3A%28...%29`).
+        let clause_variants = [
+            format!(" AND language:({needle})"),
+            format!("%20AND%20language%3A%28{needle}%29"),
+        ];
+        let mut removed_clause = false;
+        for clause_needle in &clause_variants {
+            let mut search_from = 0usize;
+            while let Some(relative) = rendered[search_from..].find(clause_needle) {
+                let clause_start = search_from + relative;
+                let clause_end = clause_start + clause_needle.len();
+                if index >= clause_start && index < clause_end {
+                    let preceded_by_token =
+                        rendered[..clause_start]
+                            .chars()
+                            .last()
+                            .is_some_and(|character| {
+                                character.is_ascii_alphanumeric()
+                                    || matches!(character, '"' | '\'' | ')' | ']' | '}')
+                            });
+                    if preceded_by_token {
+                        rendered.replace_range(clause_start..clause_end, "");
+                        removed_clause = true;
+                        break;
+                    }
+                }
+                search_from = clause_end;
+            }
+            if removed_clause {
+                break;
+            }
+        }
+        if removed_clause {
+            continue;
+        }
+        // Parâmetro de query string: `&lang={lang}` ou `?lang={lang}`.
+        let delimiter = rendered[..index].rfind(['?', '&']);
+        let Some(delimiter_pos) = delimiter else {
+            rendered.replace_range(index..end, "");
+            continue;
+        };
+        let delimiter_char = rendered.as_bytes()[delimiter_pos] as char;
+        let has_equals = rendered[delimiter_pos..index].contains('=');
+        if !has_equals {
+            rendered.replace_range(index..end, "");
+            continue;
+        }
+        if delimiter_char == '&' {
+            rendered.replace_range(delimiter_pos..end, "");
+        } else if rendered[end..].starts_with('&') {
+            // Mantém o `?` para o próximo parâmetro.
+            rendered.replace_range(delimiter_pos + 1..end + 1, "");
+        } else {
+            rendered.replace_range(delimiter_pos..end, "");
+        }
+    }
+}
+
 fn render_url_template(template: &str, context: &TemplateContext, plugin_id: &str) -> Result<Url> {
     let mutable_placeholders = template.matches('{').count() > 1;
     let mut rendered = template.trim().to_owned();
+    for placeholder in OPTIONAL_LANGUAGE_PLACEHOLDERS {
+        if context.value(placeholder).is_empty() && rendered.contains(&format!("{{{placeholder}}}"))
+        {
+            remove_optional_placeholder(&mut rendered, placeholder);
+        }
+    }
     // Alguns extratores devolvem `id` já absoluto (ex.: `link[rel=canonical]`).
     // Em templates da forma `https://host{id}` evita concatenar duas origens
     // (`https://hosthttps://host/...`), usando o valor absoluto diretamente.
@@ -2846,7 +3990,22 @@ fn render_url_template(template: &str, context: &TemplateContext, plugin_id: &st
         if !rendered.contains(&needle) {
             continue;
         }
-        let value = context.value(placeholder);
+        let raw_value = context.value(placeholder);
+        let fallback_archive_id;
+        let value = if placeholder == "ia_id" && raw_value.is_empty() {
+            let id_candidate = context.value("id");
+            let media_candidate = context.value("media_id");
+            fallback_archive_id = if is_plausible_archive_id(id_candidate) {
+                id_candidate
+            } else if is_plausible_archive_id(media_candidate) {
+                media_candidate
+            } else {
+                ""
+            };
+            fallback_archive_id
+        } else {
+            raw_value
+        };
         if value.is_empty() {
             return Err(MythraError::Upstream(format!(
                 "plugin '{plugin_id}': placeholder '{{{placeholder}}}' sem valor para o template '{}'",
@@ -3003,7 +4162,15 @@ fn json_scalar_to_string(value: &Value) -> Option<String> {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
         Value::Bool(boolean) => Some(boolean.to_string()),
-        Value::Null | Value::Array(_) | Value::Object(_) => None,
+        Value::Array(items) => {
+            let joined = items
+                .iter()
+                .filter_map(json_scalar_to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            (!joined.is_empty()).then_some(joined)
+        }
+        Value::Null | Value::Object(_) => None,
     }
 }
 
@@ -3115,11 +4282,15 @@ fn extract_json_records(
     value_maps: &HashMap<String, HashMap<String, String>>,
     plugin_id: &str,
 ) -> Result<Vec<HashMap<String, String>>> {
-    let selected = resolve_json_path(root, root_path).ok_or_else(|| {
-        MythraError::InvalidResponse(format!(
-            "plugin '{plugin_id}': root_path '{root_path}' não encontrado na resposta JSON"
-        ))
-    })?;
+    let selected = match resolve_json_path(root, root_path) {
+        Some(Value::Null) | None if root_path.trim() == "/files" => return Ok(Vec::new()),
+        Some(value) => value,
+        None => {
+            return Err(MythraError::InvalidResponse(format!(
+                "plugin '{plugin_id}': root_path '{root_path}' não encontrado na resposta JSON"
+            )))
+        }
+    };
 
     let items: Vec<&Value> = match selected {
         Value::Array(array) => array.iter().collect(),
@@ -3356,7 +4527,17 @@ impl MetadataProvider for DynamicPluginProvider {
     }
 
     async fn search(&self, query: &str, media_type: Option<MediaType>) -> Result<Vec<MediaItem>> {
-        self.execute_search(query, media_type).await
+        self.execute_search(query, media_type, &RequestOptions::default())
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &str,
+        media_type: Option<MediaType>,
+        options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.execute_search(query, media_type, options).await
     }
 
     async fn get_details(&self, id: &str) -> Result<MediaItem> {
@@ -3379,7 +4560,16 @@ impl VideoProvider for DynamicPluginProvider {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<MediaItem>> {
-        self.execute_search(query, None).await
+        self.execute_search(query, None, &RequestOptions::default())
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.execute_search(query, None, options).await
     }
 
     async fn get_episodes(&self, media_id: &str) -> Result<Vec<ContentUnit>> {
@@ -3387,7 +4577,16 @@ impl VideoProvider for DynamicPluginProvider {
     }
 
     async fn get_streams(&self, episode_id: &str) -> Result<Vec<StreamSource>> {
-        self.execute_streams(episode_id).await
+        self.execute_streams(episode_id, &RequestOptions::default())
+            .await
+    }
+
+    async fn get_streams_with_options(
+        &self,
+        episode_id: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<StreamSource>> {
+        self.execute_streams(episode_id, options).await
     }
 
     async fn get_details(&self, media_id: &str) -> Result<MediaItem> {
@@ -3407,7 +4606,18 @@ impl VideoProvider for DynamicPluginProvider {
         catalog_item: &MediaItem,
         unit: &DirectUnitContext,
     ) -> Result<Option<Vec<StreamSource>>> {
-        self.execute_direct_streams(catalog_item, unit).await
+        self.execute_direct_streams(catalog_item, unit, &RequestOptions::default())
+            .await
+    }
+
+    async fn get_direct_streams_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        unit: &DirectUnitContext,
+        options: &RequestOptions,
+    ) -> Result<Option<Vec<StreamSource>>> {
+        self.execute_direct_streams(catalog_item, unit, options)
+            .await
     }
 }
 
@@ -3426,15 +4636,42 @@ impl ReadingProvider for DynamicPluginProvider {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<MediaItem>> {
-        self.execute_search(query, None).await
+        self.execute_search(query, None, &RequestOptions::default())
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.execute_search(query, None, options).await
     }
 
     async fn get_chapters(&self, media_id: &str) -> Result<Vec<ContentUnit>> {
-        self.execute_chapters(media_id).await
+        self.execute_chapters(media_id, &RequestOptions::default())
+            .await
+    }
+
+    async fn get_chapters_with_options(
+        &self,
+        media_id: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<ContentUnit>> {
+        self.execute_chapters(media_id, options).await
     }
 
     async fn get_pages(&self, chapter_id: &str) -> Result<Vec<PageSource>> {
-        self.execute_pages(chapter_id).await
+        self.execute_pages(chapter_id, &RequestOptions::default())
+            .await
+    }
+
+    async fn get_pages_with_options(
+        &self,
+        chapter_id: &str,
+        options: &RequestOptions,
+    ) -> Result<Vec<PageSource>> {
+        self.execute_pages(chapter_id, options).await
     }
 
     async fn get_details(&self, media_id: &str) -> Result<MediaItem> {
@@ -3453,7 +4690,16 @@ impl ReadingProvider for DynamicPluginProvider {
         &self,
         catalog_item: &MediaItem,
     ) -> Result<Option<Vec<ContentUnit>>> {
-        self.execute_direct_chapters(catalog_item).await
+        self.execute_direct_chapters(catalog_item, &RequestOptions::default())
+            .await
+    }
+
+    async fn get_direct_chapters_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        options: &RequestOptions,
+    ) -> Result<Option<Vec<ContentUnit>>> {
+        self.execute_direct_chapters(catalog_item, options).await
     }
 
     async fn get_direct_pages(
@@ -3461,7 +4707,17 @@ impl ReadingProvider for DynamicPluginProvider {
         catalog_item: &MediaItem,
         unit: &DirectUnitContext,
     ) -> Result<Option<Vec<PageSource>>> {
-        self.execute_direct_pages(catalog_item, unit).await
+        self.execute_direct_pages(catalog_item, unit, &RequestOptions::default())
+            .await
+    }
+
+    async fn get_direct_pages_with_options(
+        &self,
+        catalog_item: &MediaItem,
+        unit: &DirectUnitContext,
+        options: &RequestOptions,
+    ) -> Result<Option<Vec<PageSource>>> {
+        self.execute_direct_pages(catalog_item, unit, options).await
     }
 }
 
@@ -4638,6 +5894,8 @@ mod tests {
             alternative_titles: vec!["Alt One".into(), "Alt Two".into()],
             year: Some(2024),
             rating: None,
+            language: None,
+            cache_warning: None,
             media_type: MediaType::Movie,
             provider_id: "tmdb".into(),
         };
@@ -4869,6 +6127,8 @@ mod tests {
             alternative_titles: vec!["Game of Thrones".into()],
             year: Some(2011),
             rating: None,
+            language: None,
+            cache_warning: None,
             media_type: MediaType::Series,
             provider_id: "tmdb".into(),
         };
@@ -4969,6 +6229,8 @@ mod tests {
             alternative_titles: vec!["Fight Club".into()],
             year: Some(1999),
             rating: None,
+            language: None,
+            cache_warning: None,
             media_type: MediaType::Movie,
             provider_id: "tmdb".into(),
         };
@@ -4990,6 +6252,813 @@ mod tests {
             "magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01"
         );
         assert!(streams[0].url.starts_with("magnet:?xt=urn:btih:"));
+
+        server.abort();
+    }
+
+    #[derive(Clone, Default)]
+    struct ParallelMirrorState {
+        hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn parallel_mirror(
+        Path((name, _tmdb_id)): Path<(String, String)>,
+        State(state): State<ParallelMirrorState>,
+    ) -> Response {
+        state.hits.lock().unwrap().push(name.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let streams = match name.as_str() {
+            "pending" => json!([
+                {"url": "https://cdn.example/validated.m3u8", "quality": "validated"},
+                {"url": "https://cdn.example/pending.m3u8", "quality": "pending"}
+            ]),
+            _ => json!([{
+                "url": format!("https://cdn.example/{name}.m3u8"),
+                "quality": name
+            }]),
+        };
+        Json(json!({ "streams": streams })).into_response()
+    }
+
+    #[tokio::test]
+    async fn all_active_mirrors_are_queried_in_parallel_and_streams_are_aggregated() {
+        let state = ParallelMirrorState::default();
+        let router = Router::new()
+            .route("/{name}/{tmdb_id}", get(parallel_mirror))
+            .with_state(state.clone());
+        let (base, server) = spawn_router(router).await;
+
+        let mut mirrors = Vec::new();
+        for (id, status, enabled) in [
+            ("failed", "failed", true),
+            ("pending", "pending", true),
+            ("validated", "validated", true),
+            ("off", "validated", false),
+        ] {
+            mirrors.push(json!({
+                "id": id,
+                "name": id,
+                "enabled": enabled,
+                "validation_status": status,
+                "media_types": ["movie"],
+                "endpoints": {
+                    "streams": {
+                        "fallbacks": [{
+                            "url_template": format!("{base}/{id}/{{tmdb_id}}"),
+                            "min_timeout_ms": 8000,
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/streams",
+                                "fields": { "url": "url", "quality": "quality" }
+                            }
+                        }]
+                    }
+                }
+            }));
+        }
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "parallel-mirrors",
+            "name": "Parallel Mirrors",
+            "version": "1.0.0",
+            "capabilities": ["video"],
+            "default_media_type": "movie",
+            "media_types": ["movie"],
+            "requires_ids": ["tmdb_id"],
+            "mirrors": mirrors
+        }))
+        .expect("manifesto de espelhos paralelos");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+        let item = MediaItem {
+            id: "tmdb:550".into(),
+            external_ids: HashMap::new(),
+            tmdb_id: Some("550".into()),
+            imdb_id: None,
+            anilist_id: None,
+            title: "Clube da Luta".into(),
+            synopsis: None,
+            poster_url: None,
+            banner_url: None,
+            alternative_titles: Vec::new(),
+            year: None,
+            rating: None,
+            language: None,
+            cache_warning: None,
+            media_type: MediaType::Movie,
+            provider_id: "tmdb".into(),
+        };
+        let unit = DirectUnitContext {
+            unit_id: Some("tmdb:550".into()),
+            season: Some(1),
+            episode: Some(1.0),
+            title: None,
+        };
+
+        let started = Instant::now();
+        let streams = provider
+            .validate_catalog_streams(&item, &unit)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "espelhos deveriam rodar em paralelo (3x100ms); levou {elapsed:?}"
+        );
+        assert_eq!(
+            streams
+                .iter()
+                .map(|stream| stream.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://cdn.example/validated.m3u8",
+                "https://cdn.example/pending.m3u8",
+                "https://cdn.example/failed.m3u8",
+            ]
+        );
+
+        let mut hits = state.hits.lock().unwrap().clone();
+        hits.sort();
+        assert_eq!(hits, vec!["failed", "pending", "validated"]);
+        assert!(!hits.iter().any(|name| name == "off"));
+
+        let diagnostics = last_diagnostics("parallel-mirrors", "streams");
+        assert_eq!(diagnostics.len(), 4);
+        assert!(diagnostics.iter().all(|diag| diag.status != "skipped"));
+        let off = diagnostics
+            .iter()
+            .find(|diag| diag.mirror_id == "off")
+            .unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.status, "ignored_off");
+        for (id, reason_part) in [
+            ("validated", "1 fonte"),
+            ("pending", "2 fonte"),
+            ("failed", "1 fonte"),
+        ] {
+            let diag = diagnostics
+                .iter()
+                .find(|diag| diag.mirror_id == id)
+                .unwrap();
+            assert!(diag.enabled);
+            assert_eq!(diag.status, "ok", "{diag:?}");
+            assert!(diag.elapsed_ms >= 80, "{diag:?}");
+            assert!(diag
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(reason_part)));
+        }
+
+        // Seleção manual de um espelho específico: aborta/ignora os demais e
+        // registra skipped no diagnóstico sem consultar os outros espelhos.
+        state.hits.lock().unwrap().clear();
+        let selected = provider
+            .validate_catalog_streams_with_options(
+                &item,
+                &unit,
+                &RequestOptions::new(Some("pending"), None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|stream| stream.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://cdn.example/validated.m3u8",
+                "https://cdn.example/pending.m3u8",
+            ]
+        );
+        assert_eq!(*state.hits.lock().unwrap(), vec!["pending".to_owned()]);
+        let selected_diagnostics = last_diagnostics("parallel-mirrors", "streams");
+        let pending = selected_diagnostics
+            .iter()
+            .find(|diag| diag.mirror_id == "pending")
+            .unwrap();
+        assert_eq!(pending.status, "ok");
+        assert!(selected_diagnostics
+            .iter()
+            .find(|diag| diag.mirror_id == "validated")
+            .is_some_and(|diag| {
+                diag.status == "skipped"
+                    && diag
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("pending"))
+            }));
+        assert_eq!(
+            selected_diagnostics
+                .iter()
+                .find(|diag| diag.mirror_id == "off")
+                .unwrap()
+                .status,
+            "ignored_off"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn language_filter_propagates_to_template_and_prioritizes_results_and_chapters() {
+        async fn search_lang() -> Response {
+            Json(json!({
+                "items": [
+                    {"id": "en", "title": "English Book", "lang": "en"},
+                    {"id": "pt", "title": "Livro Português", "lang": "pt"}
+                ]
+            }))
+            .into_response()
+        }
+        async fn chapters_lang() -> Response {
+            Json(json!({
+                "chapters": [
+                    {"hid": "en-chapter", "chap": "1", "title": "Chapter 1", "lang": "en"},
+                    {"hid": "pt-chapter", "chap": "2", "title": "Capítulo 2", "lang": "pt"}
+                ]
+            }))
+            .into_response()
+        }
+        let router = Router::new()
+            .route("/search", get(search_lang))
+            .route("/chapters", get(chapters_lang));
+        let (base, server) = spawn_router(router).await;
+
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "language-plugin",
+            "name": "Language Plugin",
+            "version": "1.0.0",
+            "capabilities": ["metadata", "reading"],
+            "default_media_type": "manga",
+            "media_types": ["manga"],
+            "mirrors": [{
+                "id": "lang-mirror",
+                "name": "lang-mirror",
+                "enabled": true,
+                "validation_status": "validated",
+                "endpoints": {
+                    "search": {
+                        "fallbacks": [{
+                            "url_template": format!("{base}/search?q={{query}}&languages={{lang}}"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/items",
+                                "fields": {"id": "id", "title": "title", "language": "lang"}
+                            }
+                        }]
+                    },
+                    "details": {
+                        "fallbacks": [{
+                            "url_template": format!("{base}/search?id={{id}}"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "",
+                                "fields": {"id": "id", "title": "title"}
+                            }
+                        }]
+                    },
+                    "chapters": {
+                        "fallbacks": [{
+                            "url_template": format!("{base}/chapters?id={{id}}&lang={{lang}}"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/chapters",
+                                "fields": {
+                                    "id": "hid",
+                                    "number": "chap",
+                                    "title": "title",
+                                    "language": "lang"
+                                }
+                            }
+                        }]
+                    },
+                    "pages": {
+                        "fallbacks": [{
+                            "url_template": format!("{base}/pages?id={{id}}"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/pages",
+                                "fields": {"image_url": "url"}
+                            }
+                        }]
+                    }
+                }
+            }]
+        }))
+        .expect("manifesto de idioma");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+
+        let items = MetadataProvider::search_with_options(
+            &provider,
+            "livro",
+            Some(MediaType::Manga),
+            &RequestOptions::new(None, Some("pt-BR")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(items[0].id, "pt");
+        assert_eq!(items[0].language.as_deref(), Some("pt-BR"));
+        assert_eq!(items[1].id, "en");
+
+        let chapters = ReadingProvider::get_chapters_with_options(
+            &provider,
+            "m1",
+            &RequestOptions::new(None, Some("pt-BR")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chapters[0].id(), "pt-chapter");
+        match &chapters[0] {
+            ContentUnit::Chapter { language, .. } => {
+                assert_eq!(language.as_deref(), Some("pt-BR"));
+            }
+            other => panic!("esperava capítulo, recebeu {other:?}"),
+        }
+
+        // Sem idioma selecionado, o parâmetro opcional é removido do template.
+        let url = render_url_template(
+            &format!("{base}/search?q={{query}}&languages={{lang}}"),
+            &TemplateContext::new(
+                "livro",
+                "",
+                "",
+                "",
+                "1",
+                &RuntimeContext::default(),
+                MediaType::Manga,
+                &base,
+            ),
+            "language-plugin",
+        )
+        .unwrap();
+        assert!(!url.as_str().contains("languages="), "{url}");
+
+        // Cláusula percent-encoded do Internet Archive também é removida
+        // quando nenhum idioma foi escolhido e aplicada quando há idioma.
+        let archive_template = "https://archive.org/advancedsearch.php?q={query}%20AND%20language%3A%28{language_name}%29&output=json";
+        let no_lang_url = render_url_template(
+            archive_template,
+            &TemplateContext::new(
+                "dom casmurro",
+                "",
+                "",
+                "",
+                "1",
+                &RuntimeContext::default(),
+                MediaType::Book,
+                "https://archive.org",
+            ),
+            "language-plugin",
+        )
+        .unwrap();
+        assert_eq!(
+            no_lang_url.as_str(),
+            "https://archive.org/advancedsearch.php?q=dom%20casmurro&output=json"
+        );
+        let mut all_languages_context = TemplateContext::new(
+            "dom casmurro",
+            "",
+            "",
+            "",
+            "1",
+            &RuntimeContext::default(),
+            MediaType::Book,
+            "https://archive.org",
+        );
+        all_languages_context.apply_language(Some("Todos"));
+        let all_languages_url =
+            render_url_template(archive_template, &all_languages_context, "language-plugin")
+                .unwrap();
+        assert_eq!(
+            all_languages_url.as_str(),
+            "https://archive.org/advancedsearch.php?q=dom%20casmurro&output=json"
+        );
+        let mut pt_context = TemplateContext::new(
+            "dom casmurro",
+            "",
+            "",
+            "",
+            "1",
+            &RuntimeContext::default(),
+            MediaType::Book,
+            "https://archive.org",
+        );
+        pt_context.apply_language(Some("pt-BR"));
+        let pt_url = render_url_template(archive_template, &pt_context, "language-plugin").unwrap();
+        assert!(
+            pt_url.as_str().contains("language%3A%28Portuguese%29"),
+            "{pt_url}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ia_id_placeholder_falls_back_to_id_and_missing_ia_only_fails_that_mirror() {
+        let context = TemplateContext::new(
+            "",
+            "archive-item-1",
+            "",
+            "",
+            "1",
+            &RuntimeContext::default(),
+            MediaType::Book,
+            "https://archive.org",
+        );
+        let url =
+            render_url_template("https://archive.org/metadata/{ia_id}", &context, "books").unwrap();
+        assert_eq!(url.as_str(), "https://archive.org/metadata/archive-item-1");
+
+        let work_context = TemplateContext::new(
+            "",
+            "/works/OL1W",
+            "",
+            "",
+            "1",
+            &RuntimeContext::default(),
+            MediaType::Book,
+            "https://openlibrary.org",
+        );
+        let error = render_url_template(
+            "https://archive.org/metadata/{ia_id}",
+            &work_context,
+            "books",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("ia_id"), "{error}");
+
+        async fn metadata(Path(id): Path<String>) -> Response {
+            match id.as_str() {
+                "ia-good" => Json(json!({
+                    "files": [{"name": "ia-good.pdf", "title": "Livro Archive"}]
+                }))
+                .into_response(),
+                _ => (StatusCode::NOT_FOUND, "missing").into_response(),
+            }
+        }
+        let router = Router::new().route("/metadata/{id}", get(metadata));
+        let (base, server) = spawn_router(router).await;
+
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "ia-test",
+            "name": "IA Test",
+            "version": "1.0.0",
+            "capabilities": ["reading"],
+            "default_media_type": "book",
+            "media_types": ["book"],
+            "mirrors": [
+                {
+                    "id": "openlibrary",
+                    "name": "openlibrary",
+                    "enabled": true,
+                    "validation_status": "validated",
+                    "endpoints": {
+                        "chapters": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/metadata/{{ia_id}}"),
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/files",
+                                    "fields": {"id": "name", "title": "title"}
+                                }
+                            }]
+                        },
+                        "pages": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/metadata/{{ia_id}}"),
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/files",
+                                    "fields": {"content": "name"}
+                                }
+                            }]
+                        }
+                    }
+                },
+                {
+                    "id": "archive",
+                    "name": "archive",
+                    "enabled": true,
+                    "validation_status": "pending",
+                    "endpoints": {
+                        "chapters": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/metadata/ia-good"),
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/files",
+                                    "fields": {"id": "name", "title": "title"}
+                                }
+                            }]
+                        },
+                        "pages": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/metadata/ia-good"),
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/files",
+                                    "fields": {"content": "name"}
+                                }
+                            }]
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("manifesto archive");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+
+        let mut mirror_item = MediaItem {
+            id: "ia-good".into(),
+            external_ids: HashMap::new(),
+            tmdb_id: None,
+            imdb_id: None,
+            anilist_id: None,
+            title: "Livro".into(),
+            synopsis: None,
+            poster_url: None,
+            banner_url: None,
+            alternative_titles: Vec::new(),
+            year: None,
+            rating: None,
+            language: None,
+            cache_warning: None,
+            media_type: MediaType::Book,
+            provider_id: "ia-test".into(),
+        };
+        mirror_item
+            .external_ids
+            .insert("ia".to_owned(), "ia-good".to_owned());
+        provider.remember_media_item(&mirror_item);
+        // O contexto do item `openlibrary` não tem `ia_id`: ele falha, mas o
+        // espelho `archive` responde e os demais provedores não são abortados.
+        let mut openlibrary_item = mirror_item.clone();
+        openlibrary_item.id = "/works/OL1W".into();
+        openlibrary_item.external_ids.clear();
+        provider.remember_media_item(&openlibrary_item);
+        let chapters = provider.get_chapters("/works/OL1W").await.unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].id(), "ia-good.pdf");
+        let diagnostics = last_diagnostics("ia-test", "chapters");
+        assert!(diagnostics
+            .iter()
+            .find(|diag| diag.mirror_id == "archive")
+            .is_some_and(|diag| diag.status == "ok"));
+        assert!(diagnostics
+            .iter()
+            .find(|diag| diag.mirror_id == "openlibrary")
+            .is_some_and(|diag| diag.status == "failed"
+                && diag
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("ia_id"))));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn embed_mirror_propagates_allow_unsandboxed_to_stream_source() {
+        async fn player_html() -> Response {
+            (
+                [("content-type", "text/html; charset=utf-8")],
+                r#"<!doctype html><html><body><div id="player"></div><script>window.__PLAYER__ = { sources: [] };</script></body></html>"#,
+            )
+                .into_response()
+        }
+        let router = Router::new()
+            .route("/autoembed/{tmdb_id}", get(player_html))
+            .route("/vidlink/{tmdb_id}", get(player_html));
+        let (base, server) = spawn_router(router).await;
+
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "unsandboxed-embed",
+            "name": "Unsandboxed Embed",
+            "version": "1.0.0",
+            "capabilities": ["video"],
+            "default_media_type": "movie",
+            "media_types": ["movie"],
+            "requires_ids": ["tmdb_id"],
+            "mirrors": [
+                {
+                    "id": "vidlink",
+                    "name": "vidlink",
+                    "enabled": true,
+                    "mode": "embed",
+                    "validation_status": "pending",
+                    "endpoints": {
+                        "streams": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/vidlink/{{tmdb_id}}"),
+                                "min_timeout_ms": 8000,
+                                "extractor": {
+                                    "type": "html_css",
+                                    "item_selector": "iframe",
+                                    "fields": {"url": {"selector": "iframe", "attribute": "src"}}
+                                }
+                            }]
+                        }
+                    }
+                },
+                {
+                    "id": "autoembed",
+                    "name": "autoembed",
+                    "enabled": true,
+                    "mode": "embed",
+                    "allow_unsandboxed": true,
+                    "validation_status": "pending",
+                    "endpoints": {
+                        "streams": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/autoembed/{{tmdb_id}}"),
+                                "min_timeout_ms": 8000,
+                                "extractor": {
+                                    "type": "html_css",
+                                    "item_selector": "iframe",
+                                    "fields": {"url": {"selector": "iframe", "attribute": "src"}}
+                                }
+                            }]
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("manifesto unsandboxed");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+        let item = MediaItem {
+            id: "tmdb:550".into(),
+            external_ids: HashMap::new(),
+            tmdb_id: Some("550".into()),
+            imdb_id: None,
+            anilist_id: None,
+            title: "Clube da Luta".into(),
+            synopsis: None,
+            poster_url: None,
+            banner_url: None,
+            alternative_titles: Vec::new(),
+            year: None,
+            rating: None,
+            language: None,
+            cache_warning: None,
+            media_type: MediaType::Movie,
+            provider_id: "tmdb".into(),
+        };
+        let unit = DirectUnitContext {
+            unit_id: Some("tmdb:550".into()),
+            season: Some(1),
+            episode: Some(1.0),
+            title: None,
+        };
+        let streams = provider
+            .validate_catalog_streams(&item, &unit)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 2);
+        let vidlink = streams
+            .iter()
+            .find(|stream| stream.url.ends_with("/vidlink/550"))
+            .unwrap();
+        let autoembed = streams
+            .iter()
+            .find(|stream| stream.url.ends_with("/autoembed/550"))
+            .unwrap();
+        assert!(!vidlink.allow_unsandboxed);
+        assert!(autoembed.allow_unsandboxed);
+        assert_eq!(autoembed.kind, StreamKind::Embed);
+
+        server.abort();
+    }
+
+    #[derive(Clone, Default)]
+    struct BookMirrorState {
+        hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn book_mirror(
+        Path(provider): Path<String>,
+        State(state): State<BookMirrorState>,
+    ) -> Response {
+        state.hits.lock().unwrap().push(provider.clone());
+        match provider.as_str() {
+            "openlibrary" => Json(json!({
+                "docs": [{
+                    "key": "/works/OL1W",
+                    "title": "Open Library Book",
+                    "cover_i": 1
+                }]
+            }))
+            .into_response(),
+            "archive" => Json(json!({
+                "response": {
+                    "docs": [{
+                        "identifier": "archive-book",
+                        "title": "Archive Book"
+                    }]
+                }
+            }))
+            .into_response(),
+            "standardebooks" => (
+                [("content-type", "text/html; charset=utf-8")],
+                r#"<!doctype html><html><body><ol class="ebooks-list"><li typeof="schema:Book"><a property="schema:url" href="/ebooks/a/standard-book"><img src="/cover.jpg"/></a><p><a property="schema:url" href="/ebooks/a/standard-book"><span property="schema:name">Standard Ebooks Book</span></a></p></li></ol></body></html>"#,
+            )
+                .into_response(),
+            _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    }
+
+    #[tokio::test]
+    async fn book_plugin_search_aggregates_openlibrary_archive_and_standardebooks() {
+        let state = BookMirrorState::default();
+        let router = Router::new()
+            .route("/{provider}", get(book_mirror))
+            .with_state(state.clone());
+        let (base, server) = spawn_router(router).await;
+
+        let raw = include_str!("../../plugins-catalog/niche-books-comics.json");
+        let mut value: Value = serde_json::from_str(raw).unwrap();
+        for mirror in value["mirrors"].as_array_mut().unwrap() {
+            let id = mirror["id"].as_str().unwrap().to_owned();
+            if let Some(endpoints) = mirror["endpoints"].as_object_mut() {
+                if let Some(search) = endpoints.get_mut("search") {
+                    if let Some(fallbacks) = search["fallbacks"].as_array_mut() {
+                        for spec in fallbacks {
+                            if id == "google-books" {
+                                continue;
+                            }
+                            spec["url_template"] = json!(format!("{base}/{id}?q={{query}}"));
+                        }
+                    }
+                }
+            }
+        }
+        let manifest: PluginManifest =
+            serde_json::from_value(value).expect("manifesto de livros deve permanecer válido");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+
+        let items = MetadataProvider::search(&provider, "solo leveling", Some(MediaType::Book))
+            .await
+            .expect("busca de livros");
+        let mut titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["Archive Book", "Open Library Book", "Standard Ebooks Book"]
+        );
+        assert!(items
+            .iter()
+            .all(|item| item.provider_id == "niche-books-comics"));
+        assert!(items.iter().all(|item| item.media_type == MediaType::Book));
+        let archive_item = items
+            .iter()
+            .find(|item| item.title == "Archive Book")
+            .unwrap();
+        assert_eq!(
+            archive_item.external_ids.get("ia").map(String::as_str),
+            Some("archive-book")
+        );
+
+        let diagnostics = last_diagnostics("niche-books-comics", "search");
+        let status_for = |id: &str| {
+            diagnostics
+                .iter()
+                .find(|diag| diag.mirror_id == id)
+                .unwrap_or_else(|| panic!("diagnóstico ausente para {id}: {diagnostics:?}"))
+        };
+        for id in ["openlibrary", "archive", "standardebooks"] {
+            let diag = status_for(id);
+            assert_eq!(diag.status, "ok", "{diag:?}");
+            assert!(diag.elapsed_ms < 5_000, "{diag:?}");
+            assert!(
+                diag.request_url
+                    .as_deref()
+                    .is_some_and(|url| url.starts_with(&base)),
+                "log deve registrar a URL final requisitada: {diag:?}"
+            );
+            assert!(
+                diag.response_snippet
+                    .as_deref()
+                    .is_some_and(|snippet| !snippet.is_empty()),
+                "log deve registrar o início da resposta: {diag:?}"
+            );
+        }
+        let google = status_for("google-books");
+        assert_eq!(google.status, "ignored_off");
+        assert!(diagnostics.iter().all(|diag| diag.status != "skipped"));
+        assert!(state
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|hit| hit == "openlibrary"));
+        assert!(state
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|hit| hit == "archive"));
+        assert!(state
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|hit| hit == "standardebooks"));
 
         server.abort();
     }
