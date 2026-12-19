@@ -3,7 +3,7 @@
   "name": "Livros & HQs",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Livros & Quadrinhos PT-BR/EN: Open Library, Internet Archive (busca JSON com cláusula de idioma opcional + PDF direto), Standard Ebooks (HTML/CSS) e LibGen/libgen.la (busca HTML regex, detalhes e download PDF/EPUB via /ads.php -> /get.php -> booksdl.lc) ativos. Google Books (HTTP 429), libgen.is (DNS/timeout) e Z-Library (DiamWall HTTP 513/517) desativados.",
+  "description": "Nicho Livros & Quadrinhos PT-BR/EN: Open Library e Internet Archive (filtrados para leitura livre com has_fulltext/public_scan_b, sem itens de empréstimo/login) e Gutendex como fallback principal rápido (gutendex.com/books?search=...). Google Books usa API key configurável, cache SQLite e exponential backoff em HTTP 429. LibGen/libgen.is (OFF por padrão) e Z-Library permanecem desativados; Standard Ebooks foi removido.",
   "capabilities": [
     "metadata",
     "reading"
@@ -12,8 +12,82 @@
   "media_types": [
     "book"
   ],
-  "base_url": "https://standardebooks.org",
+  "base_url": "https://gutendex.com",
   "mirrors": [
+    {
+      "id": "gutendex",
+      "name": "gutendex",
+      "enabled": true,
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-19T00:00:00.000Z",
+      "media_types": [
+        "book"
+      ],
+      "url_template": "https://gutendex.com/books?search={query}",
+      "endpoints": {
+        "search": {
+          "fallbacks": [
+            {
+              "url_template": "https://gutendex.com/books?search={query}",
+              "method": "GET",
+              "min_timeout_ms": 5000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/results",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "synopsis": "authors.0.name",
+                  "language": "languages.0",
+                  "poster_url": "/formats/image~1jpeg",
+                  "external_ids.gutenberg": "id"
+                }
+              }
+            }
+          ]
+        },
+        "details": {
+          "fallbacks": [
+            {
+              "url_template": "https://gutendex.com/books/{id}/",
+              "method": "GET",
+              "min_timeout_ms": 5000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "synopsis": "authors.0.name",
+                  "language": "languages.0",
+                  "poster_url": "/formats/image~1jpeg",
+                  "external_ids.gutenberg": "id"
+                }
+              }
+            }
+          ]
+        },
+        "chapters": {
+          "fallbacks": [
+            {
+              "url_template": "https://gutendex.com/books/{id}/",
+              "method": "GET",
+              "min_timeout_ms": 5000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "",
+                "fields": {
+                  "id": "id",
+                  "title": "title",
+                  "download_url": "/formats/text~1html"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "note": "Fallback principal rápido verificado: API pública Gutendex (https://gutendex.com/books?search=...) responde JSON com results, authors, languages, formats (EPUB/HTML/PDF) e id Gutenberg; tempo típico <1s. Usado como catálogo/leitura gratuita de domínio público."
+    },
     {
       "id": "openlibrary",
       "name": "openlibrary",
@@ -104,7 +178,7 @@
           ]
         }
       },
-      "note": "Teste real com fallback DoH: openlibrary.org/search.json respondeu HTTP 200 (frankenstein, 3.410 resultados); &language={language_iso} é omitido quando vazio/Todos; validação com timeout 15s + 1 retry de 500ms."
+      "note": "Teste real com fallback DoH: openlibrary.org/search.json respondeu HTTP 200; &language={language_iso} é omitido quando vazio/Todos. O runtime filtra resultados sem leitura livre (has_fulltext:true / public_scan_b:true / ebook_access:public) para não exibir itens que exigem empréstimo/login na busca direta."
     },
     {
       "id": "archive",
@@ -192,121 +266,14 @@
         }
       },
       "last_validated_at": "2026-12-17T14:45:34.376Z",
-      "note": "Teste real com fallback DoH: cláusula AND language:({language_name}) é omitida quando o idioma está vazio/Todos; URL de teste fixa https://archive.org/advancedsearch.php?q=dom+casmurro&rows=5&output=json respondeu HTTP 200; busca canônica frankenstein também respondeu HTTP 200."
-    },
-    {
-      "id": "standardebooks",
-      "name": "standardebooks",
-      "enabled": true,
-      "validation_status": "validated",
-      "media_types": [
-        "book"
-      ],
-      "url_template": "https://standardebooks.org/ebooks?query={query}",
-      "endpoints": {
-        "search": {
-          "fallbacks": [
-            {
-              "url_template": "https://standardebooks.org/ebooks?query={query}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "ol.ebooks-list > li",
-                "fields": {
-                  "id": {
-                    "selector": "a[property='schema:url']",
-                    "attribute": "href"
-                  },
-                  "title": {
-                    "selector": "span[property='schema:name']"
-                  },
-                  "poster_url": {
-                    "selector": "img",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        },
-        "details": {
-          "fallbacks": [
-            {
-              "url_template": "https://standardebooks.org{id}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "html",
-                "fields": {
-                  "id": {
-                    "selector": "link[rel='canonical']",
-                    "attribute": "href"
-                  },
-                  "title": {
-                    "selector": "h1"
-                  },
-                  "poster_url": {
-                    "selector": "img",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        },
-        "chapters": {
-          "fallbacks": [
-            {
-              "url_template": "{id}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "html",
-                "fields": {
-                  "id": {
-                    "selector": "link[rel='canonical']",
-                    "attribute": "href"
-                  },
-                  "title": {
-                    "selector": "h1"
-                  }
-                }
-              }
-            }
-          ]
-        },
-        "pages": {
-          "fallbacks": [
-            {
-              "url_template": "{id}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "main",
-                "fields": {
-                  "content": {
-                    "selector": "main",
-                    "attribute": "html"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "last_validated_at": "2026-12-17T14:45:34.376Z",
-      "note": "Teste real com DoH: standardebooks.org/ebooks?query=frankenstein respondeu HTTP 200 com HTML de resultados; mantido ativo/validado."
+      "note": "Teste real com fallback DoH: cláusula AND language:({language_name}) é omitida quando o idioma está vazio/Todos; o runtime prioriza/filtra resultados de leitura livre (public_scan_b:true / has_fulltext:true) e descarta itens explicitamente restritos a empréstimo/login."
     },
     {
       "id": "google-books",
       "name": "google-books",
-      "enabled": false,
-      "validation_status": "failed",
-      "note": "Desativado: API pública retorna HTTP 429 (quota) com frequência; habilite manualmente se possuir chave.",
+      "enabled": true,
+      "validation_status": "pending",
+      "note": "Google Books API (https://www.googleapis.com/books/v1/volumes?q={query}): suporta API key configurável em Extensões/Configurações (ou variáveis GOOGLE_BOOKS_API_KEY/GOOGLE_API_KEY), debounce de 500 ms na busca, cache local em SQLite e exponential backoff automático ao receber HTTP 429. Endpoint /volumes/{id} para detalhes.",
       "media_types": [
         "book"
       ],
@@ -352,20 +319,20 @@
             }
           ]
         }
-      },
-      "last_error": "HTTP 429"
+      }
     },
     {
       "id": "libgen",
       "name": "libgen",
-      "enabled": true,
-      "validation_status": "validated",
+      "enabled": false,
+      "validation_status": "failed",
       "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "last_error": "Timeout recorrente (libgen.is/libgen.li)",
       "media_types": [
         "book"
       ],
       "url_template": "https://libgen.la/index.php?req={query}&columns%5B%5D=t&columns%5B%5D=a&columns%5B%5D=s&columns%5B%5D=y&columns%5B%5D=p&columns%5B%5D=i&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&topics%5B%5D=l&topics%5B%5D=c&topics%5B%5D=f&topics%5B%5D=a&topics%5B%5D=m&topics%5B%5D=r&topics%5B%5D=s&res=25&filesuns=all",
-      "note": "Espelho vivo LibGen validado ao vivo: libgen.la responde a busca HTML index.php?req={query}... em ~1,2–2,2 s (25 resultados; Clean Code com pdf/epub/mobi/azw3; Dom Casmurro com epub/pdf/txt, 15 em português) e /ads.php?md5={md5} em ~0,8 s; libgen.li fica como fallback (mesmo site, porém lento: 4–13 s). Filtro de idioma no servidor não funciona: language:English/Portuguese retorna 0 e lang=English/Portuguese é ignorado; o idioma é extraído por linha para o filtro/ordenação do runtime. O extrator regex da busca captura o md5 puro (id, tanto em /ads.php?md5= quanto em /get.php?md5=), título, ano e idioma; detalhes em /ads.php?md5={id} (título, capa /covers, autor, ano) e download get.php?md5=...&key=... -> HTTP 307 -> cdn2/cdn3.booksdl.lc (PDF %PDF-1.4 e EPUB PK/application/epub+zip verificados com HTTP 206). Timeout de validação 15s + retry 500ms. libgen.vg serve o mesmo site mas levou 7–17 s; libgen.is/.rs/.st expiram por timeout; libgen.gs NXDOMAIN; libgen.xyz/.pw/.me/randombook retornam página anti-bot/parking.",
+      "note": "Espelho vivo LibGen validado ao vivo: libgen.la responde a busca HTML index.php?req={query}... em ~1,2–2,2 s (25 resultados; Clean Code com pdf/epub/mobi/azw3; Dom Casmurro com epub/pdf/txt, 15 em português) e /ads.php?md5={md5} em ~0,8 s; libgen.li fica como fallback (mesmo site, porém lento: 4–13 s). Filtro de idioma no servidor não funciona: language:English/Portuguese retorna 0 e lang=English/Portuguese é ignorado; o idioma é extraído por linha para o filtro/ordenação do runtime. O extrator regex da busca captura o md5 puro (id, tanto em /ads.php?md5= quanto em /get.php?md5=), título, ano e idioma; detalhes em /ads.php?md5={id} (título, capa /covers, autor, ano) e download get.php?md5=...&key=... -> HTTP 307 -> cdn2/cdn3.booksdl.lc (PDF %PDF-1.4 e EPUB PK/application/epub+zip verificados com HTTP 206). Timeout de validação 15s + retry 500ms. libgen.vg serve o mesmo site mas levou 7–17 s; libgen.is/.rs/.st expiram por timeout; libgen.gs NXDOMAIN; libgen.xyz/.pw/.me/randombook retornam página anti-bot/parking. Desativado (OFF) por padrão na revisão de migração 5: timeouts recorrentes de libgen.is/libgen.li bloqueavam a busca de livros.",
       "endpoints": {
         "search": {
           "fallbacks": [

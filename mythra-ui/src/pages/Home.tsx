@@ -142,7 +142,7 @@ interface SearchFormProps {
   initialLanguage: string;
   variant: "hero" | "compact";
   onSubmit: (query: string, mediaType?: MediaType, language?: string) => void;
-  /** Na rota de busca, dispara a pesquisa automaticamente após 300 ms. */
+  /** Na rota de busca, dispara a pesquisa automaticamente após 500 ms. */
   liveSearch?: boolean;
 }
 
@@ -178,7 +178,7 @@ function SearchForm({
     setLanguage(normalizeLanguage(initialLanguage));
   }, [initialQuery, initialType, initialLanguage]);
 
-  // Debounce de 300 ms: a rota só muda depois que o usuário para de digitar;
+  // Debounce de 500 ms: a rota só muda depois que o usuário para de digitar;
   // a busca anterior é cancelada pelo AbortController no efeito da Home.
   useEffect(() => {
     if (!liveSearch) {
@@ -199,7 +199,7 @@ function SearchForm({
       lastSubmittedQueryRef.current = trimmed;
       lastSubmittedLanguageRef.current = normalizedLanguage;
       onSubmit(trimmed, nextType, nextLanguage);
-    }, 300);
+    }, 500);
     return () => window.clearTimeout(timer);
   }, [liveSearch, query, type, language, initialQuery, initialType, initialLanguage, onSubmit]);
 
@@ -435,7 +435,7 @@ export default function Home({
         provider.id,
       );
       // Catálogos oficiais por nicho + extensão externa de livros
-      // (niche-books-comics: Open Library, Archive, Standard Ebooks e LibGen).
+      // (niche-books-comics: Gutendex, Open Library, Archive e Google Books).
       const isBookCatalog =
         mediaType === "book" &&
         provider.id !== "anilist" &&
@@ -1013,7 +1013,7 @@ export default function Home({
             <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/50">
               Busca Catalog-First por nicho: filmes e séries no TMDB (ou Cinemeta), animes e
               mangás no AniList e livros nos catálogos de leitura (Open Library, Archive,
-              Standard Ebooks e LibGen). As extensões de vídeo/leitura são acionadas ao abrir o título.
+              Gutendex, Open Library e Archive). As extensões de vídeo/leitura são acionadas ao abrir o título.
             </p>
           </div>
 

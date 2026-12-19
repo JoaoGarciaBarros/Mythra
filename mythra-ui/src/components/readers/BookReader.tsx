@@ -17,6 +17,7 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
+import JSZip from "jszip";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 import {
@@ -26,6 +27,11 @@ import {
 } from "../../api/client";
 import { cn } from "../../lib/cn";
 import { fetchSampleLocalBook, touchLocalBook } from "../../lib/localLibrary";
+import { localAssetUrl } from "../../lib/tauriBridge";
+import {
+  cleanupReaderDocumentState,
+  exitFullscreenIfActive,
+} from "../../lib/viewerCleanup";
 import type { BookProgress } from "../../types/mythra";
 import LocalBookButton from "./LocalBookButton";
 
@@ -100,6 +106,7 @@ const THEME_LABELS: Record<ReaderTheme, string> = {
 const FORMAT_MIME: Record<string, string> = {
   epub: "application/epub+zip",
   cbz: "application/vnd.comicbook+zip",
+  zip: "application/zip",
   mobi: "application/x-mobipocket-ebook",
   azw3: "application/vnd.amazon.ebook",
   pdf: "application/pdf",
@@ -107,6 +114,96 @@ const FORMAT_MIME: Record<string, string> = {
   htm: "text/html",
   txt: "text/plain",
 };
+
+const COMIC_IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "avif"] as const;
+
+const COMIC_IMAGE_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  avif: "image/avif",
+};
+
+interface ComicPage {
+  name: string;
+  url: string;
+}
+
+function naturalFileNameCompare(left: string, right: string): number {
+  return left.localeCompare(right, undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
+}
+
+function comicExtension(fileName: string): string {
+  const base = fileName.split(/[\\/]/).pop() ?? "";
+  const index = base.lastIndexOf(".");
+  return index >= 0 ? base.slice(index + 1).toLowerCase() : "";
+}
+
+async function loadComicArchive(bytes: ArrayBuffer): Promise<ComicPage[]> {
+  let archive: JSZip;
+  try {
+    archive = await JSZip.loadAsync(bytes);
+  } catch {
+    throw new Error(
+      "Arquivo CBZ/ZIP inválido ou corrompido. Verifique se o download foi concluído corretamente.",
+    );
+  }
+  const entries = Object.keys(archive.files)
+    .filter((name) => {
+      const file = archive.files[name];
+      if (!file || file.dir) {
+        return false;
+      }
+      const normalized = name.replace(/\\/g, "/");
+      if (normalized.startsWith("__MACOSX/") || normalized.includes("/__MACOSX/")) {
+        return false;
+      }
+      const base = normalized.split("/").pop() ?? "";
+      if (!base || base.startsWith(".")) {
+        return false;
+      }
+      return (COMIC_IMAGE_EXTENSIONS as readonly string[]).includes(comicExtension(base));
+    })
+    .sort(naturalFileNameCompare);
+  if (entries.length === 0) {
+    throw new Error(
+      "Nenhuma imagem suportada (PNG, JPG, JPEG, WEBP ou AVIF) foi encontrada no arquivo CBZ/ZIP.",
+    );
+  }
+  const pages: ComicPage[] = [];
+  try {
+    for (const name of entries) {
+      const extension = comicExtension(name);
+      const data = await archive.files[name].async("uint8array");
+      const buffer = data.buffer.slice(
+        data.byteOffset,
+        data.byteOffset + data.byteLength,
+      ) as ArrayBuffer;
+      const blob = new Blob([buffer], {
+        type: COMIC_IMAGE_MIME[extension] ?? "application/octet-stream",
+      });
+      pages.push({ name, url: URL.createObjectURL(blob) });
+    }
+  } catch (error) {
+    for (const page of pages) {
+      URL.revokeObjectURL(page.url);
+    }
+    throw error instanceof Error
+      ? error
+      : new Error("Falha ao extrair imagens do CBZ/ZIP.");
+  }
+  return pages;
+}
+
+function revokeComicPages(pages: ComicPage[]): void {
+  for (const page of pages) {
+    URL.revokeObjectURL(page.url);
+  }
+}
 
 export interface BookReaderSource {
   itemId: string;
@@ -145,6 +242,7 @@ interface FoliateLocation {
 
 interface FoliateViewElement extends HTMLElement {
   open: (book: File | string) => Promise<void>;
+  close?: () => void;
   init: (options: { lastLocation?: string; showTextStart?: boolean }) => Promise<void>;
   goTo: (target: string | number | { fraction: number }) => Promise<unknown>;
   goToFraction: (fraction: number) => Promise<void>;
@@ -398,6 +496,7 @@ export default function BookReader({
     [source.format, source.filePath, source.url],
   );
   const isPdf = format === "pdf";
+  const isComic = format === "cbz" || format === "zip";
 
   const [settings, setSettings] = useState<ReaderSettings>(() => readSettings());
   const settingsRef = useRef(settings);
@@ -408,10 +507,12 @@ export default function BookReader({
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toc, setToc] = useState<TocEntry[]>([]);
-  const [engine, setEngine] = useState<"foliate" | "epubjs" | "pdf" | null>(null);
+  const [engine, setEngine] = useState<"foliate" | "epubjs" | "pdf" | "comic" | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMessage, setLoadingMessage] = useState("Abrindo livro...");
   const [error, setError] = useState<string | null>(null);
+  const [comicPages, setComicPages] = useState<ComicPage[]>([]);
+  const comicPagesRef = useRef<ComicPage[]>([]);
   const [localOpenError, setLocalOpenError] = useState<string | null>(null);
   const [sampleBusy, setSampleBusy] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
@@ -555,7 +656,16 @@ export default function BookReader({
   const [fileBytes, setFileBytes] = useState<ArrayBuffer | null>(null);
   useEffect(() => {
     let cancelled = false;
+    let timedOut = false;
     const controller = new AbortController();
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      if (!cancelled) {
+        setError("Tempo esgotado ao carregar o arquivo do livro ou quadrinho.");
+        setLoading(false);
+      }
+    }, 25_000);
     setLoading(true);
     setError(null);
     setLoadingMessage("Carregando livro...");
@@ -577,27 +687,65 @@ export default function BookReader({
         if (!url) {
           throw new Error("Nenhuma fonte local ou URL foi informada para abrir o livro.");
         }
-        const response = await fetch(url, { signal: controller.signal });
-        if (!response.ok) {
-          throw new Error(`Não foi possível carregar o arquivo (HTTP ${response.status}).`);
+        const localPath = source.filePath?.trim() ?? "";
+        const localAsset =
+          localPath && !localPath.startsWith("local://")
+            ? localAssetUrl(localPath, "")
+            : "";
+        const fetchBytes = async (target: string): Promise<ArrayBuffer> => {
+          const response = await fetch(target, { signal: controller.signal });
+          if (!response.ok) {
+            throw new Error(
+              response.status === 404
+                ? "Arquivo não encontrado no dispositivo (HTTP 404)."
+                : `Não foi possível carregar o arquivo (HTTP ${response.status}).`,
+            );
+          }
+          return response.arrayBuffer();
+        };
+        let bytes: ArrayBuffer;
+        try {
+          bytes = await fetchBytes(localAsset || url);
+        } catch (primaryError) {
+          if (cancelled || timedOut || controller.signal.aborted) {
+            return;
+          }
+          if (!localAsset || localAsset === url) {
+            throw primaryError;
+          }
+          // Fora do escopo do asset protocol (ex.: pasta de downloads
+          // personalizada) ou fora do shell Tauri: usa o servidor local.
+          bytes = await fetchBytes(url);
         }
-        const bytes = await response.arrayBuffer();
         if (!cancelled) {
           setFileBytes(bytes);
         }
       } catch (reason) {
-        if (cancelled || controller.signal.aborted) {
+        if (cancelled || timedOut || controller.signal.aborted) {
           return;
         }
         setError(reason instanceof Error ? reason.message : "Falha ao carregar o arquivo do livro.");
         setLoading(false);
+      } finally {
+        window.clearTimeout(timeout);
       }
     })();
     return () => {
       cancelled = true;
+      window.clearTimeout(timeout);
       controller.abort();
     };
   }, [source.data, source.downloadId, source.url]);
+
+  // Limpeza defensiva ao desmontar o leitor: evita tela preta por estilos
+  // residuais no body/html ou fullscreen preso no WebView.
+  useEffect(() => {
+    return () => {
+      cleanupReaderDocumentState();
+      revokeComicPages(comicPagesRef.current);
+      comicPagesRef.current = [];
+    };
+  }, []);
 
   // Libera o documento PDF ao desmontar/trocar de arquivo.
   useEffect(() => {
@@ -916,11 +1064,89 @@ export default function BookReader({
   );
 
   /* ----------------------------------------------------------------------- */
-  /* EPUB / CBZ / MOBI (foliate-js) com fallback epubjs                      */
+  /* CBZ / ZIP (quadrinhos): leitor próprio com JSZip                        */
   /* ----------------------------------------------------------------------- */
 
   useEffect(() => {
-    if (!fileBytes || isPdf) {
+    if (!fileBytes || isPdf || !isComic) {
+      return;
+    }
+    let cancelled = false;
+    const timeout = window.setTimeout(() => {
+      if (!cancelled) {
+        setError("Tempo esgotado ao abrir o quadrinho (CBZ/ZIP).");
+        setLoading(false);
+      }
+    }, 25_000);
+    const container = containerRef.current;
+    if (container) {
+      container.innerHTML = "";
+    }
+    setEngine(null);
+    setLoading(true);
+    setError(null);
+    setLoadingMessage("Abrindo quadrinho...");
+    setToc([]);
+    void (async () => {
+      try {
+        const pages = await loadComicArchive(fileBytes);
+        if (cancelled) {
+          revokeComicPages(pages);
+          return;
+        }
+        revokeComicPages(comicPagesRef.current);
+        comicPagesRef.current = pages;
+        setComicPages(pages);
+        const total = pages.length;
+        const stored = restoreLocationRef.current ?? "";
+        let startPage = 1;
+        if (stored.startsWith("page:")) {
+          const parsed = Number.parseInt(stored.slice(5), 10);
+          if (Number.isFinite(parsed)) {
+            startPage = parsed;
+          }
+        } else if (progressRef.current?.percent) {
+          startPage = Math.round((progressRef.current.percent / 100) * total);
+        }
+        startPage = Math.max(1, Math.min(total, startPage));
+        setTotalPages(total);
+        setCurrentPage(startPage);
+        setPercent(total > 0 ? (startPage / total) * 100 : 0);
+        setToc(
+          pages.map((page, index) => ({
+            label: page.name,
+            target: `page:${index + 1}`,
+            href: `page:${index + 1}`,
+            depth: 0,
+          })),
+        );
+        setEngine("comic");
+        setLoading(false);
+      } catch (reason) {
+        if (!cancelled) {
+          setError(
+            reason instanceof Error
+              ? reason.message
+              : "Não foi possível abrir o quadrinho (CBZ/ZIP).",
+          );
+          setLoading(false);
+        }
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [fileBytes, isComic, isPdf]);
+
+  /* ----------------------------------------------------------------------- */
+  /* EPUB / MOBI (foliate-js) com fallback epubjs                            */
+  /* ----------------------------------------------------------------------- */
+
+  useEffect(() => {
+    if (!fileBytes || isPdf || isComic) {
       return;
     }
     let cancelled = false;
@@ -1103,6 +1329,11 @@ export default function BookReader({
       cancelled = true;
       const view = viewRef.current;
       if (view) {
+        try {
+          view.close?.();
+        } catch {
+          // ignore
+        }
         viewRef.current = null;
       }
       if (epubRenditionRef.current) {
@@ -1160,8 +1391,25 @@ export default function BookReader({
   /* Navegação, atalhos, swipe e auto-ocultar barras                         */
   /* ----------------------------------------------------------------------- */
 
+  const goToComicPage = useCallback(
+    (pageNumber: number) => {
+      const total = Math.max(1, comicPagesRef.current.length || totalPages);
+      const next = Math.max(1, Math.min(total, Math.round(pageNumber)));
+      const nextPercent = (next / total) * 100;
+      setCurrentPage(next);
+      setPercent(nextPercent);
+      queueProgress(`page:${next}`, nextPercent, next, total);
+      bumpChrome();
+    },
+    [bumpChrome, queueProgress, totalPages],
+  );
+
   const goNext = useCallback(() => {
     bumpChrome();
+    if (engine === "comic") {
+      goToComicPage(currentPage + 1);
+      return;
+    }
     if (engine === "pdf") {
       goToPdfPage(pdfCurrentPage + 1);
       return;
@@ -1173,10 +1421,14 @@ export default function BookReader({
     if (engine === "epubjs" && epubRenditionRef.current) {
       void Promise.resolve(epubRenditionRef.current.next()).catch(() => undefined);
     }
-  }, [bumpChrome, engine, goToPdfPage, pdfCurrentPage]);
+  }, [bumpChrome, currentPage, engine, goToComicPage, goToPdfPage, pdfCurrentPage]);
 
   const goPrevious = useCallback(() => {
     bumpChrome();
+    if (engine === "comic") {
+      goToComicPage(currentPage - 1);
+      return;
+    }
     if (engine === "pdf") {
       goToPdfPage(pdfCurrentPage - 1);
       return;
@@ -1188,12 +1440,20 @@ export default function BookReader({
     if (engine === "epubjs" && epubRenditionRef.current) {
       void Promise.resolve(epubRenditionRef.current.prev()).catch(() => undefined);
     }
-  }, [bumpChrome, engine, goToPdfPage, pdfCurrentPage]);
+  }, [bumpChrome, currentPage, engine, goToComicPage, goToPdfPage, pdfCurrentPage]);
 
   const goToTocEntry = useCallback(
     (entry: TocEntry) => {
       setTocOpen(false);
       bumpChrome();
+      if (engine === "comic") {
+        const target = typeof entry.target === "string" ? entry.target : "";
+        const page = Number.parseInt(target.replace(/^page:/, ""), 10);
+        if (Number.isFinite(page)) {
+          goToComicPage(page);
+        }
+        return;
+      }
       if (engine === "pdf") {
         if (typeof entry.target === "number" && Number.isFinite(entry.target)) {
           goToPdfPage(entry.target);
@@ -1208,13 +1468,18 @@ export default function BookReader({
         void Promise.resolve(epubRenditionRef.current.display(entry.href)).catch(() => undefined);
       }
     },
-    [bumpChrome, engine, goToPdfPage],
+    [bumpChrome, engine, goToComicPage, goToPdfPage],
   );
 
   const handleSliderChange = useCallback(
     (value: number) => {
       if (engine === "pdf") {
         goToPdfPage(value);
+        return;
+      }
+      if (engine === "comic") {
+        const total = Math.max(1, comicPagesRef.current.length || totalPages);
+        goToComicPage((Math.max(0, Math.min(100, value)) / 100) * total);
         return;
       }
       const fraction = Math.max(0, Math.min(1, value / 100));
@@ -1229,7 +1494,7 @@ export default function BookReader({
         ).catch(() => undefined);
       }
     },
-    [engine, goToPdfPage, queueProgress, totalPages],
+    [engine, goToComicPage, goToPdfPage, queueProgress, totalPages],
   );
 
   // Atalhos de teclado desktop.
@@ -1260,7 +1525,10 @@ export default function BookReader({
           setTocOpen(false);
           setSettingsOpen(false);
         } else {
-          void flushProgress().finally(onBack);
+          void flushProgress().finally(() => {
+            cleanupReaderDocumentState();
+            onBack();
+          });
         }
       } else if (event.key.toLowerCase() === "f") {
         event.preventDefault();
@@ -1338,7 +1606,11 @@ export default function BookReader({
   };
 
   const safeBack = useCallback(() => {
-    void flushProgress().finally(onBack);
+    exitFullscreenIfActive();
+    void flushProgress().finally(() => {
+      cleanupReaderDocumentState();
+      onBack();
+    });
   }, [flushProgress, onBack]);
 
   const handleLocalBookSelected = useCallback((nextSource: BookReaderSource) => {
@@ -1347,6 +1619,9 @@ export default function BookReader({
     setFileBytes(null);
     setEngine(null);
     setPdfDoc(null);
+    setComicPages([]);
+    revokeComicPages(comicPagesRef.current);
+    comicPagesRef.current = [];
     setLoading(true);
     setLoadingMessage("Abrindo arquivo local...");
     setChromeVisible(true);
@@ -1415,7 +1690,57 @@ export default function BookReader({
           paddingTop: "var(--safe-top)",
         }}
       >
-        {isPdf ? (
+        {isComic ? (
+          settings.flow === "paginated" ? (
+            <div
+              className="flex h-full w-full items-center justify-center overflow-auto px-2 py-16"
+              style={{ background: theme.bg }}
+              onClick={(event) => {
+                if (event.target === event.currentTarget) {
+                  bumpChrome();
+                }
+              }}
+            >
+              {comicPages.length > 0 ? (
+                <img
+                  key={comicPages[Math.max(0, Math.min(comicPages.length - 1, currentPage - 1))]?.url}
+                  src={
+                    comicPages[
+                      Math.max(0, Math.min(comicPages.length - 1, currentPage - 1))
+                    ]?.url
+                  }
+                  alt={`Página ${Math.max(1, Math.min(comicPages.length, currentPage))} de ${comicPages.length}`}
+                  className="mx-auto block max-h-full max-w-full object-contain"
+                  draggable={false}
+                />
+              ) : null}
+            </div>
+          ) : (
+            <div
+              className="h-full w-full overflow-y-auto px-2"
+              style={{
+                background: theme.bg,
+                paddingTop: "calc(64px + var(--safe-top))",
+                paddingBottom: "96px",
+              }}
+              onScroll={bumpChrome}
+            >
+              <div className="mx-auto flex w-full max-w-5xl flex-col items-center gap-2">
+                {comicPages.map((page, index) => (
+                  <img
+                    key={`${page.name}:${index}`}
+                    src={page.url}
+                    alt={`Página ${index + 1} de ${comicPages.length}`}
+                    className="block w-full max-w-full object-contain"
+                    loading={index < 3 ? "eager" : "lazy"}
+                    draggable={false}
+                    data-comic-page={index + 1}
+                  />
+                ))}
+              </div>
+            </div>
+          )
+        ) : isPdf ? (
           settings.flow === "paginated" ? (
             <div
               ref={pdfCanvasContainerRef}
@@ -1610,7 +1935,7 @@ export default function BookReader({
           </div>
           <LocalBookButton
             compact
-            label="Abrir arquivo local (.epub / .pdf / .cbz)"
+            label="Abrir arquivo local (.epub / .pdf / .cbz / .zip)"
             onSelect={handleLocalBookSelected}
             onError={setLocalOpenError}
             style={{ ...iconStyle, border: "1px solid rgba(128,128,128,0.35)", width: "auto", padding: "0 10px" }}

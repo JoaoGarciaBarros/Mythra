@@ -3,7 +3,7 @@
   "name": "Filmes & Séries EN",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Filmes & Séries EN/Global (Catalog-First): Torrentio (Stremio/magnet), VidLink, 111Movies, VidFast, VidSrc (rotação de espelhos vidsrc.me/.to/.cc/.pro/.xyz/.me) e EmbedWave; AutoEmbed com allow_unsandboxed. Kairou com PoW nativo SHA-256 fica ativo para catálogo EN; BingeAPI (.com/.st), VidFast, 111Movies e EmbedWave só ficam ON se o teste real passar.",
+  "description": "Nicho Filmes & Séries EN/Global (Catalog-First): Torrentio (Stremio/magnet), VidLink, VidFast, VidSrc (rotação de espelhos vidsrc.me/.to/.cc/.pro/.xyz/.me) e EmbedWave; AutoEmbed com allow_unsandboxed. Kairou com PoW nativo SHA-256 fica ativo para catálogo EN; BingeAPI (.com/.st), VidFast e EmbedWave só ficam ON se o teste real passar. 111Movies foi removido.",
   "capabilities": [
     "video"
   ],
@@ -120,58 +120,6 @@
       "last_validated_at": "2026-12-17T14:45:34.376Z",
       "note": "Mantido ativo/validado; allow_unsandboxed: true para compatibilidade do player em iframe.",
       "allow_unsandboxed": true
-    },
-    {
-      "id": "111movies",
-      "name": "111movies",
-      "enabled": false,
-      "mode": "embed",
-      "validation_status": "failed",
-      "media_types": [
-        "movie",
-        "series",
-        "anime"
-      ],
-      "url_template": "https://111movies.net/movie/{tmdb_id}",
-      "stream_url_template": "https://111movies.net/movie/{tmdb_id}",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://111movies.net/movie/{tmdb_id}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            },
-            {
-              "url_template": "https://111movies.net/tv/{tmdb_id}/{season}/{episode}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "last_error": "Desafio/Cloudflare",
-      "note": "Teste real com DoH: 111movies.net redireciona para player.vidmario.net, mas a validação retornou página de desafio/Cloudflare; desativado."
     },
     {
       "id": "vidfast",

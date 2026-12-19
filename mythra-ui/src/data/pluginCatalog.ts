@@ -27,19 +27,19 @@ export const NICHE_PLUGIN_CATALOG: NicheCatalogItem[] = [
   {
     key: "movies-br",
     label: "Filmes & Séries BR",
-    summary: "SuperFlixAPI + Pomfy (embed) · Video por tmdb_id/imdb_id",
+    summary: "Coruja + Kairou (embed/HLS) · Video por tmdb_id/imdb_id",
     manifest: moviesSeriesBrManifest,
   },
   {
     key: "movies-en",
     label: "Filmes & Séries EN",
-    summary: "Torrentio (magnet) + VidLink/111Movies/VidFast/VidSrc/EmbedWave (embed) · Video",
+    summary: "Torrentio (magnet) + VidLink/VidFast/VidSrc/EmbedWave (embed) · Video",
     manifest: moviesSeriesEnManifest,
   },
   {
     key: "anime",
     label: "Animes",
-    summary: "AniFlow (HLS/JSON + embed) + MegaPlay (embed) por AniList ID · espelhos mortos desativados",
+    summary: "AniFlow (HLS/JSON + embed) + MegaPlay (embed) + Kairou + Goyabu (Cloudflare/WebView) por AniList ID",
     manifest: animeManifest,
   },
   {
@@ -51,7 +51,7 @@ export const NICHE_PLUGIN_CATALOG: NicheCatalogItem[] = [
   {
     key: "books-comics",
     label: "Livros & HQs",
-    summary: "Open Library + Archive + Standard Ebooks + LibGen (Google Books off) · Metadata + Reading",
+    summary: "Gutendex + Open Library + Archive + Google Books (cache/backoff; LibGen off) · Metadata + Reading",
     manifest: booksComicsManifest,
   },
 ];

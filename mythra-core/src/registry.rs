@@ -18,7 +18,7 @@ use crate::models::{
     language_matches, normalize_language_code, ContentUnit, MediaItem, MediaType, MirrorDiagnostic,
     PageSource, StreamSource,
 };
-use crate::plugins::runtime::{action_mirror_state_for, diagnostics_for};
+use crate::plugins::runtime::{action_mirror_state_for, diagnostics_for, normalize_search_query};
 use crate::traits::{
     DirectUnitContext, MetadataProvider, ReadingProvider, RequestOptions, VideoProvider,
 };
@@ -536,7 +536,8 @@ impl ProviderRegistry {
         options: &RequestOptions,
         timeout_duration: Duration,
     ) -> Result<Vec<MediaItem>> {
-        let query = query.trim();
+        let normalized_query = normalize_search_query(query);
+        let query = normalized_query.as_str();
         if query.is_empty() {
             return Err(MythraError::InvalidInput(
                 "o parâmetro de busca 'q' não pode ser vazio".to_owned(),
@@ -565,7 +566,7 @@ impl ProviderRegistry {
             } else if self.external.contains(&provider_id) {
                 // Busca global Catalog-First: extensões externas ficam fora,
                 // exceto o catálogo de livros (`type=book`), que precisa
-                // consultar Open Library/Standard Ebooks/Archive sem depender
+                // consultar Open Library/Gutendex/Google Books/Archive sem depender
                 // para que os espelhos de livros ativos funcionem.
                 let book_catalog =
                     media_type == Some(MediaType::Book) && provider.supports(Some(MediaType::Book));
@@ -1182,26 +1183,16 @@ impl ProviderRegistry {
         for raw in std::iter::once(item.title.as_str())
             .chain(item.alternative_titles.iter().map(String::as_str))
         {
-            let trimmed = raw.trim();
+            let trimmed = normalize_search_query(raw);
             if !trimmed.is_empty()
                 && !target_titles
                     .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                    .any(|existing| existing.eq_ignore_ascii_case(&trimmed))
             {
-                target_titles.push(trimmed.to_owned());
+                target_titles.push(trimmed);
             }
         }
-
-        let mut queries = target_titles.clone();
-        if let Some(year) = item.year {
-            let with_year = format!("{} {}", item.title.trim(), year);
-            if !queries
-                .iter()
-                .any(|query| query.eq_ignore_ascii_case(&with_year))
-            {
-                queries.push(with_year);
-            }
-        }
+        let queries = target_titles.clone();
 
         if !search_ids.is_empty() && !queries.is_empty() {
             let search_results = join_all(queries.iter().map(|query| {

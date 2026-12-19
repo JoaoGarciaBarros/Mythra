@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use crate::error::{MythraError, Result};
@@ -28,6 +28,52 @@ use crate::BROWSER_USER_AGENT;
 const PROGRESS_FLUSH_BYTES: i64 = 128 * 1024;
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 12;
+const MAX_SEGMENT_ATTEMPTS: u32 = 8;
+const RETRY_BASE_DELAY_MS: u64 = 250;
+const RETRY_MAX_DELAY_MS: u64 = 5_000;
+
+fn retry_delay(attempt: u32) -> Duration {
+    let factor = 1u64.checked_shl(attempt.min(6)).unwrap_or(64);
+    Duration::from_millis((RETRY_BASE_DELAY_MS.saturating_mul(factor)).min(RETRY_MAX_DELAY_MS))
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 425 | 429 | 500 | 502 | 503 | 504 | 520 | 521 | 522 | 523 | 524
+    )
+}
+
+/// Diretório padrão visível ao usuário (`~/Downloads/Mythra`), com override
+/// opcional por `MYTHRA_DOWNLOADS_DIR`. Se não for possível descobrir a pasta
+/// pessoal (ex.: ambiente restrito), usa o diretório de dados do app.
+pub fn default_downloads_dir(fallback: &Path) -> PathBuf {
+    if let Some(raw) = std::env::var_os("MYTHRA_DOWNLOADS_DIR") {
+        let trimmed = raw.to_string_lossy().trim().to_owned();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let profile = std::env::var_os("USERPROFILE").or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            let mut joined = drive;
+            joined.push(path);
+            Some(joined)
+        });
+        if let Some(profile) = profile.filter(|value| !value.is_empty()) {
+            return PathBuf::from(profile).join("Downloads").join("Mythra");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home).join("Downloads").join("Mythra");
+    }
+    fallback.join("downloads")
+}
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -359,22 +405,41 @@ struct TaskHandle {
 pub struct DownloadManager {
     storage: Arc<dyn StorageRepository>,
     client: Client,
-    base_dir: PathBuf,
+    base_dir: Mutex<PathBuf>,
     active: Mutex<HashMap<String, TaskHandle>>,
 }
 
 impl DownloadManager {
     pub fn new(storage: Arc<dyn StorageRepository>, client: Client, base_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&base_dir);
         Self {
             storage,
             client,
-            base_dir,
+            base_dir: Mutex::new(base_dir),
             active: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn base_dir(&self) -> &Path {
-        &self.base_dir
+    pub fn base_dir(&self) -> PathBuf {
+        self.base_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Atualiza a pasta base em runtime (configurável nas opções).
+    pub fn set_base_dir(&self, directory: PathBuf) -> Result<()> {
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            MythraError::Storage(format!(
+                "não foi possível criar a pasta de downloads '{}': {error}",
+                directory.display()
+            ))
+        })?;
+        *self
+            .base_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = directory;
+        Ok(())
     }
 
     /// Valida o pedido, grava como `queued` e agenda a execução assíncrona.
@@ -496,8 +561,9 @@ impl DownloadManager {
         let Some(file_path) = record.file_path.as_deref() else {
             return;
         };
+        let base_dir = self.base_dir();
         let path = PathBuf::from(file_path);
-        let Ok(base) = tokio::fs::canonicalize(&self.base_dir).await else {
+        let Ok(base) = tokio::fs::canonicalize(&base_dir).await else {
             return;
         };
         let candidate = if path.exists() {
@@ -508,7 +574,7 @@ impl DownloadManager {
         let Some(candidate) = candidate else {
             return;
         };
-        if !candidate.starts_with(&base) && !path.starts_with(&self.base_dir) {
+        if !candidate.starts_with(&base) && !path.starts_with(&base_dir) {
             tracing::warn!(path = %path.display(), "download fora do diretório base ignorado ao remover");
             return;
         }
@@ -567,17 +633,34 @@ impl DownloadManager {
         }
         match result {
             Ok((file_path, total_bytes)) => {
-                let mut finished = tracker.record.clone();
-                finished.file_path = Some(file_path.to_string_lossy().to_string());
-                finished.total_bytes = total_bytes.max(finished.downloaded_bytes);
-                if finished.total_bytes <= 0 {
-                    finished.total_bytes = finished.downloaded_bytes;
-                }
-                finished.downloaded_bytes = finished.total_bytes;
-                finished.status = DownloadStatus::Completed;
-                finished.error = None;
-                if let Err(error) = self.update_record(&finished).await {
-                    tracing::warn!(download = %id, %error, "falha ao concluir download");
+                // Só marca como concluído após confirmar o arquivo real no
+                // disco com tamanho > 0.
+                let validated = tokio::fs::metadata(&file_path)
+                    .await
+                    .ok()
+                    .filter(|metadata| metadata.is_file() && metadata.len() > 0);
+                match validated {
+                    Some(metadata) => {
+                        let mut finished = tracker.record.clone();
+                        finished.file_path = Some(file_path.to_string_lossy().to_string());
+                        let disk_bytes = metadata.len() as i64;
+                        finished.total_bytes = disk_bytes.max(total_bytes).max(1);
+                        finished.downloaded_bytes = disk_bytes;
+                        finished.status = DownloadStatus::Completed;
+                        finished.error = None;
+                        if let Err(error) = self.update_record(&finished).await {
+                            tracing::warn!(download = %id, %error, "falha ao concluir download");
+                        }
+                    }
+                    None => {
+                        let mut failed = tracker.record.clone();
+                        failed.status = DownloadStatus::Failed;
+                        failed.error = Some(format!(
+                            "o arquivo final '{}' não existe ou está vazio após o download",
+                            file_path.display()
+                        ));
+                        let _ = self.update_record(&failed).await;
+                    }
                 }
             }
             Err(error) => {
@@ -606,6 +689,14 @@ impl DownloadManager {
         let headers = apply_default_headers(&record.metadata.headers, &url);
         let is_book = record.media_type == "book";
         let sub_dir = if is_book { "books" } else { "videos" };
+        let base_dir = self.base_dir();
+        let dir = base_dir.join(sub_dir);
+        tokio::fs::create_dir_all(&dir).await.map_err(|error| {
+            MythraError::Storage(format!(
+                "não foi possível criar '{}': {error}",
+                dir.display()
+            ))
+        })?;
         let url_ext = extension_from_url(url.as_str());
         let default_ext = if is_book {
             record
@@ -616,13 +707,6 @@ impl DownloadManager {
         } else {
             url_ext.clone().unwrap_or_else(|| "mp4".to_owned())
         };
-        let dir = self.base_dir.join(sub_dir);
-        tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-            MythraError::Storage(format!(
-                "não foi possível criar '{}': {error}",
-                dir.display()
-            ))
-        })?;
         let custom_name = record
             .metadata
             .filename
@@ -641,143 +725,626 @@ impl DownloadManager {
                 )),
             }
         };
-        let initial_final_path = build_final_path(&default_ext);
-        let initial_part_path = PathBuf::from(format!("{}.part", initial_final_path.display()));
-        let existing = tokio::fs::metadata(&initial_part_path)
-            .await
-            .map(|metadata| metadata.len() as i64)
-            .unwrap_or(0);
-        let offset = existing.max(0);
 
-        let mut request = self.client.get(url.clone());
-        for (name, value) in &headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        if offset > 0 {
-            request = request.header(RANGE, format!("bytes={offset}-"));
-        }
-        let response = request.send().await.map_err(|error| {
-            MythraError::Upstream(format!("falha ao iniciar download: {error}"))
-        })?;
-        let status = response.status();
-        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
-            let _ = tokio::fs::remove_file(&initial_part_path).await;
-            return Err(MythraError::Upstream(
-                "servidor recusou a retomada (Range); remova o download e tente novamente"
-                    .to_owned(),
-            ));
-        }
-        if !status.is_success() {
-            return Err(MythraError::UpstreamStatus {
-                provider: "download".to_owned(),
-                status: status.as_u16(),
-                message: format!("download recusado para '{}'", record.source_url),
-            });
-        }
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let content_disposition = response
-            .headers()
-            .get("content-disposition")
-            .and_then(|value| value.to_str().ok());
-        let resolved_extension =
-            if let Some(name) = content_disposition.and_then(filename_from_content_disposition) {
-                name.rsplit_once('.')
-                    .map(|(_, extension)| extension.to_ascii_lowercase())
-            } else if let Some(detected) = content_type
-                .as_deref()
-                .map(|value| extension_from_content_type(Some(value), ""))
-                .filter(|value| !value.is_empty() && value != "m3u8")
-            {
-                Some(detected)
-            } else {
-                url_ext.clone()
-            };
-        let final_path = if custom_name.is_some() {
-            initial_final_path
-        } else {
-            build_final_path(resolved_extension.as_deref().unwrap_or(&default_ext))
-        };
-        let part_path = PathBuf::from(format!("{}.part", final_path.display()));
-        if part_path != initial_part_path
-            && tokio::fs::try_exists(&initial_part_path)
-                .await
-                .unwrap_or(false)
-        {
-            let _ = tokio::fs::remove_file(&final_path).await;
-            let _ = tokio::fs::rename(&initial_part_path, &part_path).await;
-        }
-        let resume_append = status == reqwest::StatusCode::PARTIAL_CONTENT && offset > 0;
-        let effective_offset = if resume_append { offset } else { 0 };
-        let content_length = response.content_length().unwrap_or(0) as i64;
-        let total = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_content_range_total)
-            .unwrap_or(effective_offset + content_length);
+        let mut final_path = build_final_path(&default_ext);
+        let mut part_path = PathBuf::from(format!("{}.part", final_path.display()));
+        let mut extension_finalized = false;
+        let mut total: i64 = tracker.record.total_bytes.max(0);
+        let mut attempts: u32 = 0;
+        let mut failures: u32 = 0;
+        let mut last_error: Option<MythraError> = None;
 
-        tracker.record.total_bytes = total;
-        tracker.record.downloaded_bytes = effective_offset;
-        tracker.record.file_path = Some(final_path.to_string_lossy().to_string());
-        tracker.flush(true).await?;
-
-        let mut file = if resume_append {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&part_path)
-                .await
-        } else {
-            tokio::fs::File::create(&part_path).await
-        }
-        .map_err(|error| {
-            MythraError::Storage(format!(
-                "não foi possível abrir '{}': {error}",
-                part_path.display()
-            ))
-        })?;
-
-        let mut downloaded = effective_offset;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        loop {
             if cancel.load(Ordering::SeqCst) {
-                let _ = file.flush().await;
                 return Err(MythraError::InvalidInput("download cancelado".to_owned()));
             }
-            let chunk = chunk.map_err(|error| {
-                MythraError::Upstream(format!("falha no stream de download: {error}"))
-            })?;
-            file.write_all(&chunk).await.map_err(|error| {
-                MythraError::Storage(format!("falha ao gravar arquivo de download: {error}"))
-            })?;
-            downloaded += chunk.len() as i64;
-            tracker.record.downloaded_bytes = downloaded;
-            if total <= 0 || downloaded > total {
-                tracker.record.total_bytes = downloaded;
+            if attempts >= MAX_DOWNLOAD_ATTEMPTS {
+                return Err(last_error.unwrap_or_else(|| {
+                    MythraError::Upstream(
+                        "download falhou após várias tentativas de retomada".to_owned(),
+                    )
+                }));
             }
-            tracker.flush(false).await?;
-        }
-        file.flush().await.map_err(|error| {
-            MythraError::Storage(format!("falha ao finalizar arquivo de download: {error}"))
-        })?;
-        drop(file);
-        if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&final_path).await;
-        }
-        tokio::fs::rename(&part_path, &final_path)
-            .await
+            attempts += 1;
+            let offset = tokio::fs::metadata(&part_path)
+                .await
+                .map(|metadata| metadata.len() as i64)
+                .unwrap_or(0)
+                .max(0);
+
+            let mut request = self.client.get(url.clone());
+            for (name, value) in &headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            if offset > 0 {
+                request = request.header(RANGE, format!("bytes={offset}-"));
+            }
+            let response = match tokio::time::timeout(CHUNK_TIMEOUT, request.send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    failures += 1;
+                    last_error = Some(MythraError::Upstream(format!(
+                        "falha ao iniciar download (tentativa {attempts}): {error}"
+                    )));
+                    if failures >= MAX_DOWNLOAD_ATTEMPTS {
+                        return Err(last_error.unwrap());
+                    }
+                    tokio::time::sleep(retry_delay(failures - 1)).await;
+                    continue;
+                }
+                Err(_) => {
+                    failures += 1;
+                    last_error = Some(MythraError::Upstream(format!(
+                        "timeout de {}s aguardando resposta do download (tentativa {attempts})",
+                        CHUNK_TIMEOUT.as_secs()
+                    )));
+                    if failures >= MAX_DOWNLOAD_ATTEMPTS {
+                        return Err(last_error.unwrap());
+                    }
+                    tokio::time::sleep(retry_delay(failures - 1)).await;
+                    continue;
+                }
+            };
+            let status = response.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+                let complete_total = response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_content_range_total);
+                if complete_total == Some(offset) {
+                    if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                    }
+                    tokio::fs::rename(&part_path, &final_path)
+                        .await
+                        .map_err(|error| {
+                            MythraError::Storage(format!(
+                                "não foi possível finalizar '{}': {error}",
+                                final_path.display()
+                            ))
+                        })?;
+                    let metadata = tokio::fs::metadata(&final_path).await.map_err(|error| {
+                        MythraError::Storage(format!(
+                            "arquivo final '{}' indisponível: {error}",
+                            final_path.display()
+                        ))
+                    })?;
+                    if metadata.len() == 0 {
+                        return Err(MythraError::InvalidResponse(
+                            "download resultou em arquivo vazio".to_owned(),
+                        ));
+                    }
+                    return Ok((final_path, metadata.len() as i64));
+                }
+                let _ = tokio::fs::remove_file(&part_path).await;
+                failures += 1;
+                if failures >= MAX_DOWNLOAD_ATTEMPTS {
+                    return Err(MythraError::Upstream(
+                        "servidor recusou a retomada (Range) repetidamente".to_owned(),
+                    ));
+                }
+                tokio::time::sleep(retry_delay(failures - 1)).await;
+                continue;
+            }
+            if !status.is_success() {
+                let retryable = is_retryable_status(status);
+                last_error = Some(if retryable {
+                    MythraError::Upstream(format!(
+                        "download HTTP {} (tentando novamente)",
+                        status.as_u16()
+                    ))
+                } else {
+                    MythraError::UpstreamStatus {
+                        provider: "download".to_owned(),
+                        status: status.as_u16(),
+                        message: format!("download recusado para '{}'", record.source_url),
+                    }
+                });
+                if retryable {
+                    failures += 1;
+                    if failures < MAX_DOWNLOAD_ATTEMPTS {
+                        tokio::time::sleep(retry_delay(failures - 1)).await;
+                        continue;
+                    }
+                }
+                return Err(last_error.unwrap());
+            }
+
+            if !extension_finalized {
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let content_disposition = response
+                    .headers()
+                    .get("content-disposition")
+                    .and_then(|value| value.to_str().ok());
+                let resolved_extension = if let Some(name) =
+                    content_disposition.and_then(filename_from_content_disposition)
+                {
+                    name.rsplit_once('.')
+                        .map(|(_, extension)| extension.to_ascii_lowercase())
+                } else if let Some(detected) = content_type
+                    .as_deref()
+                    .map(|value| extension_from_content_type(Some(value), ""))
+                    .filter(|value| !value.is_empty() && value != "m3u8")
+                {
+                    Some(detected)
+                } else {
+                    url_ext.clone()
+                };
+                let next_final = if custom_name.is_some() {
+                    final_path.clone()
+                } else {
+                    build_final_path(resolved_extension.as_deref().unwrap_or(&default_ext))
+                };
+                if next_final != final_path {
+                    let next_part = PathBuf::from(format!("{}.part", next_final.display()));
+                    if offset > 0 && tokio::fs::try_exists(&part_path).await.unwrap_or(false) {
+                        if tokio::fs::try_exists(&next_final).await.unwrap_or(false) {
+                            let _ = tokio::fs::remove_file(&next_final).await;
+                        }
+                        let _ = tokio::fs::rename(&part_path, &next_part).await;
+                    }
+                    final_path = next_final;
+                    part_path = next_part;
+                }
+                extension_finalized = true;
+            }
+
+            let resume = status == reqwest::StatusCode::PARTIAL_CONTENT && offset > 0;
+            let effective_offset = if resume { offset } else { 0 };
+            let content_length = response.content_length().unwrap_or(0) as i64;
+            let response_total = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_total)
+                .unwrap_or(effective_offset + content_length);
+            if response_total > 0 {
+                total = response_total;
+            } else if total < effective_offset {
+                total = effective_offset;
+            }
+            tracker.record.total_bytes = total;
+            tracker.record.downloaded_bytes = effective_offset;
+            tracker.record.file_path = Some(final_path.to_string_lossy().to_string());
+            tracker.flush(true).await?;
+
+            let mut file = if resume {
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part_path)
+                    .await
+            } else {
+                tokio::fs::File::create(&part_path).await
+            }
             .map_err(|error| {
                 MythraError::Storage(format!(
-                    "não foi possível renomear '{}' para '{}': {error}",
-                    part_path.display(),
+                    "não foi possível abrir '{}': {error}",
+                    part_path.display()
+                ))
+            })?;
+
+            let mut downloaded = effective_offset;
+            let mut attempt_bytes = 0i64;
+            let mut stream = response.bytes_stream();
+            let mut stream_error: Option<String> = None;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = file.flush().await;
+                    return Err(MythraError::InvalidInput("download cancelado".to_owned()));
+                }
+                let next = match tokio::time::timeout(CHUNK_TIMEOUT, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(Some(Err(error))) => {
+                        stream_error = Some(format!(
+                            "falha no stream de download (tentativa {attempts}): {error}"
+                        ));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        stream_error = Some(format!(
+                            "timeout de {}s sem dados no download; retomando",
+                            CHUNK_TIMEOUT.as_secs()
+                        ));
+                        break;
+                    }
+                };
+                file.write_all(&next).await.map_err(|error| {
+                    MythraError::Storage(format!("falha ao gravar arquivo de download: {error}"))
+                })?;
+                let written = next.len() as i64;
+                downloaded += written;
+                attempt_bytes += written;
+                tracker.record.downloaded_bytes = downloaded;
+                if total <= 0 || downloaded > total {
+                    total = downloaded;
+                    tracker.record.total_bytes = total;
+                }
+                tracker.flush(false).await?;
+            }
+            let flush_result = file.flush().await;
+            drop(file);
+            flush_result.map_err(|error| {
+                MythraError::Storage(format!("falha ao finalizar arquivo de download: {error}"))
+            })?;
+
+            if let Some(message) = stream_error {
+                last_error = Some(MythraError::Upstream(message));
+                if attempt_bytes > 0 {
+                    failures = 0;
+                } else {
+                    failures += 1;
+                }
+                if failures >= MAX_DOWNLOAD_ATTEMPTS {
+                    return Err(last_error.unwrap());
+                }
+                tokio::time::sleep(retry_delay(failures.max(1) - 1)).await;
+                continue;
+            }
+
+            let short_read = content_length > 0 && attempt_bytes < content_length;
+            let incomplete = total > 0 && downloaded < total;
+            if short_read || incomplete {
+                last_error = Some(MythraError::Upstream(format!(
+                    "conexão encerrada antes do fim ({downloaded} de {} bytes); retomando com Range",
+                    total.max(downloaded)
+                )));
+                if attempt_bytes > 0 {
+                    failures = 0;
+                } else {
+                    failures += 1;
+                }
+                if failures >= MAX_DOWNLOAD_ATTEMPTS {
+                    return Err(last_error.unwrap());
+                }
+                tokio::time::sleep(retry_delay(failures.max(1) - 1)).await;
+                continue;
+            }
+
+            if downloaded <= 0 {
+                last_error = Some(MythraError::InvalidResponse(
+                    "download retornou arquivo vazio".to_owned(),
+                ));
+                failures += 1;
+                if failures >= MAX_DOWNLOAD_ATTEMPTS {
+                    return Err(last_error.unwrap());
+                }
+                tokio::time::sleep(retry_delay(failures - 1)).await;
+                continue;
+            }
+
+            if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(&final_path).await;
+            }
+            tokio::fs::rename(&part_path, &final_path)
+                .await
+                .map_err(|error| {
+                    MythraError::Storage(format!(
+                        "não foi possível renomear '{}' para '{}': {error}",
+                        part_path.display(),
+                        final_path.display()
+                    ))
+                })?;
+            let metadata = tokio::fs::metadata(&final_path).await.map_err(|error| {
+                MythraError::Storage(format!(
+                    "não foi possível validar o arquivo final '{}': {error}",
                     final_path.display()
                 ))
             })?;
-        Ok((final_path, downloaded))
+            if metadata.len() == 0 {
+                return Err(MythraError::InvalidResponse(
+                    "download resultou em arquivo vazio".to_owned(),
+                ));
+            }
+            return Ok((final_path, downloaded.max(metadata.len() as i64)));
+        }
+    }
+
+    async fn fetch_bytes_with_retry(
+        &self,
+        url: &Url,
+        headers: &HashMap<String, String>,
+        cancel: &AtomicBool,
+        label: &str,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let mut attempts: u32 = 0;
+        let mut last_error: Option<MythraError> = None;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MythraError::InvalidInput("download cancelado".to_owned()));
+            }
+            if attempts >= MAX_SEGMENT_ATTEMPTS {
+                return Err(last_error.unwrap_or_else(|| {
+                    MythraError::Upstream(format!(
+                        "{label}: falhou após {MAX_SEGMENT_ATTEMPTS} tentativas"
+                    ))
+                }));
+            }
+            attempts += 1;
+            let mut request = self.client.get(url.clone());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            let response = match tokio::time::timeout(CHUNK_TIMEOUT, request.send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    last_error = Some(MythraError::Upstream(format!(
+                        "{label} (tentativa {attempts}): {error}"
+                    )));
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Some(MythraError::Upstream(format!(
+                        "{label}: timeout de {}s aguardando resposta (tentativa {attempts})",
+                        CHUNK_TIMEOUT.as_secs()
+                    )));
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+            };
+            let status = response.status();
+            if !status.is_success() {
+                let retryable = is_retryable_status(status);
+                last_error = Some(if retryable {
+                    MythraError::Upstream(format!(
+                        "{label}: HTTP {} (tentando novamente)",
+                        status.as_u16()
+                    ))
+                } else {
+                    MythraError::UpstreamStatus {
+                        provider: "download".to_owned(),
+                        status: status.as_u16(),
+                        message: format!("{label} recusada"),
+                    }
+                });
+                if retryable {
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+                return Err(last_error.unwrap());
+            }
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let expected = response.content_length().unwrap_or(0) as usize;
+            let mut body = Vec::with_capacity(expected.min(16 * 1024 * 1024));
+            let mut stream = response.bytes_stream();
+            let mut failure: Option<String> = None;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(MythraError::InvalidInput("download cancelado".to_owned()));
+                }
+                match tokio::time::timeout(CHUNK_TIMEOUT, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
+                    Ok(Some(Err(error))) => {
+                        failure = Some(format!(
+                            "{label} (tentativa {attempts}): falha no stream: {error}"
+                        ));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        failure = Some(format!(
+                            "{label}: timeout de {}s sem dados",
+                            CHUNK_TIMEOUT.as_secs()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(message) = failure {
+                last_error = Some(MythraError::Upstream(message));
+                tokio::time::sleep(retry_delay(attempts - 1)).await;
+                continue;
+            }
+            if body.is_empty() {
+                last_error = Some(MythraError::InvalidResponse(format!(
+                    "{label}: resposta vazia"
+                )));
+                tokio::time::sleep(retry_delay(attempts - 1)).await;
+                continue;
+            }
+            if expected > 0 && body.len() < expected {
+                last_error = Some(MythraError::Upstream(format!(
+                    "{label}: conexão encerrada antes do fim ({} de {} bytes)",
+                    body.len(),
+                    expected
+                )));
+                tokio::time::sleep(retry_delay(attempts - 1)).await;
+                continue;
+            }
+            return Ok((body, content_type));
+        }
+    }
+
+    async fn download_segment_with_retry(
+        &self,
+        url: &Url,
+        headers: &HashMap<String, String>,
+        destination: &Path,
+        cancel: &AtomicBool,
+        label: &str,
+    ) -> Result<i64> {
+        let part_path = PathBuf::from(format!("{}.part", destination.display()));
+        let mut attempts: u32 = 0;
+        let mut last_error: Option<MythraError> = None;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MythraError::InvalidInput("download cancelado".to_owned()));
+            }
+            if attempts >= MAX_SEGMENT_ATTEMPTS {
+                return Err(last_error.unwrap_or_else(|| {
+                    MythraError::Upstream(format!(
+                        "{label}: segmento falhou após {MAX_SEGMENT_ATTEMPTS} tentativas"
+                    ))
+                }));
+            }
+            attempts += 1;
+            let offset = tokio::fs::metadata(&part_path)
+                .await
+                .map(|metadata| metadata.len() as i64)
+                .unwrap_or(0)
+                .max(0);
+            let mut request = self.client.get(url.clone());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            if offset > 0 {
+                request = request.header(RANGE, format!("bytes={offset}-"));
+            }
+            let response = match tokio::time::timeout(CHUNK_TIMEOUT, request.send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    last_error = Some(MythraError::Upstream(format!(
+                        "{label} (tentativa {attempts}): {error}"
+                    )));
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Some(MythraError::Upstream(format!(
+                        "{label}: timeout de {}s aguardando resposta do segmento (tentativa {attempts})",
+                        CHUNK_TIMEOUT.as_secs()
+                    )));
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+            };
+            let status = response.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+                let complete_total = response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_content_range_total);
+                if complete_total.is_none() || complete_total == Some(offset) {
+                    if tokio::fs::try_exists(destination).await.unwrap_or(false) {
+                        let _ = tokio::fs::remove_file(destination).await;
+                    }
+                    tokio::fs::rename(&part_path, destination)
+                        .await
+                        .map_err(|error| {
+                            MythraError::Storage(format!(
+                                "{label}: não foi possível finalizar segmento: {error}"
+                            ))
+                        })?;
+                    return Ok(offset);
+                }
+                let _ = tokio::fs::remove_file(&part_path).await;
+                continue;
+            }
+            if !status.is_success() {
+                let retryable = is_retryable_status(status);
+                last_error = Some(if retryable {
+                    MythraError::Upstream(format!(
+                        "{label}: HTTP {} (tentando novamente)",
+                        status.as_u16()
+                    ))
+                } else {
+                    MythraError::UpstreamStatus {
+                        provider: "hls".to_owned(),
+                        status: status.as_u16(),
+                        message: format!("{label} recusado"),
+                    }
+                });
+                if retryable {
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+                return Err(last_error.unwrap());
+            }
+            let resume = status == reqwest::StatusCode::PARTIAL_CONTENT && offset > 0;
+            let effective_offset = if resume { offset } else { 0 };
+            let content_length = response.content_length().unwrap_or(0) as i64;
+            let mut file = if resume {
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part_path)
+                    .await
+            } else {
+                tokio::fs::File::create(&part_path).await
+            }
+            .map_err(|error| {
+                MythraError::Storage(format!(
+                    "{label}: falha ao abrir segmento '{}': {error}",
+                    part_path.display()
+                ))
+            })?;
+            let mut downloaded = effective_offset;
+            let mut attempt_bytes = 0i64;
+            let mut stream = response.bytes_stream();
+            let mut failure: Option<String> = None;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = file.flush().await;
+                    return Err(MythraError::InvalidInput("download cancelado".to_owned()));
+                }
+                let next = match tokio::time::timeout(CHUNK_TIMEOUT, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(Some(Err(error))) => {
+                        failure = Some(format!(
+                            "{label} (tentativa {attempts}): falha no stream do segmento: {error}"
+                        ));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        failure = Some(format!(
+                            "{label}: timeout de {}s sem dados no segmento",
+                            CHUNK_TIMEOUT.as_secs()
+                        ));
+                        break;
+                    }
+                };
+                file.write_all(&next).await.map_err(|error| {
+                    MythraError::Storage(format!("{label}: falha ao gravar segmento: {error}"))
+                })?;
+                let written = next.len() as i64;
+                downloaded += written;
+                attempt_bytes += written;
+            }
+            let flush_result = file.flush().await;
+            drop(file);
+            flush_result.map_err(|error| {
+                MythraError::Storage(format!("{label}: falha ao finalizar segmento: {error}"))
+            })?;
+            if let Some(message) = failure {
+                last_error = Some(MythraError::Upstream(message));
+                tokio::time::sleep(retry_delay(attempts - 1)).await;
+                continue;
+            }
+            let short_read = content_length > 0 && attempt_bytes < content_length;
+            if short_read || downloaded <= 0 {
+                last_error = Some(MythraError::Upstream(format!(
+                    "{label}: segmento incompleto ({downloaded} de {} bytes); retomando",
+                    content_length.max(downloaded)
+                )));
+                tokio::time::sleep(retry_delay(attempts - 1)).await;
+                continue;
+            }
+            if tokio::fs::try_exists(destination).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(destination).await;
+            }
+            tokio::fs::rename(&part_path, destination)
+                .await
+                .map_err(|error| {
+                    MythraError::Storage(format!(
+                        "{label}: não foi possível salvar segmento '{}': {error}",
+                        destination.display()
+                    ))
+                })?;
+            return Ok(downloaded);
+        }
     }
 
     async fn download_hls(
@@ -813,21 +1380,26 @@ impl DownloadManager {
                 "playlist HLS sem segmentos .ts/.m4s".to_owned(),
             ));
         }
-        let dir = self.base_dir.join("hls").join(format!(
+        let base_dir = self.base_dir();
+        let slug = format!(
             "{}-{}",
             sanitize_filename(&record.title, "video"),
             short_id(&record.id)
-        ));
-        tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-            MythraError::Storage(format!(
-                "não foi possível criar '{}': {error}",
-                dir.display()
-            ))
-        })?;
+        );
+        let dir = base_dir.join("hls").join(&slug);
+        let segments_dir = dir.join("segments");
+        tokio::fs::create_dir_all(&segments_dir)
+            .await
+            .map_err(|error| {
+                MythraError::Storage(format!(
+                    "não foi possível criar '{}': {error}",
+                    segments_dir.display()
+                ))
+            })?;
         let mut local_playlist =
             String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n");
-        let mut total_bytes = 0i64;
-        let mut expected_total = 0i64;
+        let mut segment_files: Vec<PathBuf> = Vec::with_capacity(segments.len());
+        let mut downloaded_total = 0i64;
         let segment_total = segments.len();
         for (index, segment) in segments.iter().enumerate() {
             if cancel.load(Ordering::SeqCst) {
@@ -836,66 +1408,94 @@ impl DownloadManager {
             let segment_url = media_url.join(segment).map_err(|error| {
                 MythraError::InvalidResponse(format!("segmento HLS inválido: {error}"))
             })?;
-            let mut request = self.client.get(segment_url.clone());
-            let segment_headers = apply_default_headers(&headers, &segment_url);
-            for (name, value) in &segment_headers {
-                request = request.header(name.as_str(), value.as_str());
-            }
-            let response = request.send().await.map_err(|error| {
-                MythraError::Upstream(format!("falha ao baixar segmento HLS: {error}"))
-            })?;
-            if !response.status().is_success() {
-                return Err(MythraError::UpstreamStatus {
-                    provider: "hls".to_owned(),
-                    status: response.status().as_u16(),
-                    message: format!("segmento HLS {} recusado", index + 1),
-                });
-            }
-            expected_total += response.content_length().unwrap_or(0) as i64;
             let extension =
                 extension_from_url(segment_url.as_str()).unwrap_or_else(|| "ts".to_owned());
             let file_name = format!("{:04}.{}", index + 1, extension);
-            let path = dir.join(&file_name);
-            let mut file = tokio::fs::File::create(&path).await.map_err(|error| {
-                MythraError::Storage(format!(
-                    "falha ao criar segmento '{}': {error}",
-                    path.display()
-                ))
-            })?;
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(MythraError::InvalidInput("download cancelado".to_owned()));
-                }
-                let chunk = chunk.map_err(|error| {
-                    MythraError::Upstream(format!("falha no segmento HLS: {error}"))
-                })?;
-                file.write_all(&chunk).await.map_err(|error| {
-                    MythraError::Storage(format!("falha ao gravar segmento HLS: {error}"))
-                })?;
-                total_bytes += chunk.len() as i64;
-                tracker.record.total_bytes = expected_total.max(total_bytes);
-                tracker.record.downloaded_bytes = total_bytes;
-                tracker.flush(false).await?;
-            }
-            file.flush().await.map_err(|error| {
-                MythraError::Storage(format!("falha ao finalizar segmento HLS: {error}"))
-            })?;
-            local_playlist.push_str(&format!("#EXTINF:10,\n{file_name}\n"));
+            let path = segments_dir.join(&file_name);
+            let segment_headers = apply_default_headers(&headers, &segment_url);
+            let written = self
+                .download_segment_with_retry(
+                    &segment_url,
+                    &segment_headers,
+                    &path,
+                    cancel,
+                    &format!("segmento HLS {}", index + 1),
+                )
+                .await?;
+            downloaded_total += written;
+            segment_files.push(path);
+            tracker.record.downloaded_bytes = downloaded_total;
+            let avg = downloaded_total / (index + 1) as i64;
+            let remaining = (segment_total - index - 1) as i64;
+            tracker.record.total_bytes = (downloaded_total + avg * remaining).max(downloaded_total);
+            tracker.flush(false).await?;
+            local_playlist.push_str(&format!("#EXTINF:10,\nsegments/{file_name}\n"));
         }
         local_playlist.push_str("#EXT-X-ENDLIST\n");
         let playlist_path = dir.join("index.m3u8");
-        tokio::fs::write(&playlist_path, local_playlist.as_bytes())
+        let _ = tokio::fs::write(&playlist_path, local_playlist.as_bytes()).await;
+
+        // Concatena os segmentos MPEG-TS em um único arquivo reproduzível.
+        let output_dir = base_dir.join("videos");
+        tokio::fs::create_dir_all(&output_dir)
             .await
             .map_err(|error| {
                 MythraError::Storage(format!(
-                    "não foi possível escrever playlist local '{}': {error}",
-                    playlist_path.display()
+                    "não foi possível criar '{}': {error}",
+                    output_dir.display()
                 ))
             })?;
-        tracker.record.total_bytes = total_bytes.max(segment_total as i64);
+        let output_path = output_dir.join(format!("{slug}.ts"));
+        let mut output = tokio::fs::File::create(&output_path)
+            .await
+            .map_err(|error| {
+                MythraError::Storage(format!(
+                    "não foi possível criar vídeo concatenado '{}': {error}",
+                    output_path.display()
+                ))
+            })?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        for path in &segment_files {
+            let mut input = tokio::fs::File::open(path).await.map_err(|error| {
+                MythraError::Storage(format!(
+                    "segmento HLS ausente '{}': {error}",
+                    path.display()
+                ))
+            })?;
+            loop {
+                let read = input.read(&mut buffer).await.map_err(|error| {
+                    MythraError::Storage(format!(
+                        "falha ao ler segmento HLS '{}': {error}",
+                        path.display()
+                    ))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..read]).await.map_err(|error| {
+                    MythraError::Storage(format!("falha ao concatenar segmento HLS: {error}"))
+                })?;
+            }
+        }
+        output.flush().await.map_err(|error| {
+            MythraError::Storage(format!("falha ao finalizar vídeo HLS concatenado: {error}"))
+        })?;
+        drop(output);
+        let metadata = tokio::fs::metadata(&output_path).await.map_err(|error| {
+            MythraError::Storage(format!(
+                "vídeo HLS concatenado indisponível '{}': {error}",
+                output_path.display()
+            ))
+        })?;
+        if metadata.len() == 0 {
+            return Err(MythraError::InvalidResponse(
+                "vídeo HLS concatenado resultou vazio".to_owned(),
+            ));
+        }
+        let total_bytes = metadata.len() as i64;
+        tracker.record.total_bytes = total_bytes;
         tracker.record.downloaded_bytes = total_bytes;
-        Ok((playlist_path, total_bytes.max(1)))
+        Ok((output_path, total_bytes))
     }
 
     async fn download_manga(
@@ -918,7 +1518,8 @@ impl DownloadManager {
             .unwrap_or_else(|| "capitulo".to_owned());
         let title_slug = sanitize_filename(&record.title, "manga");
         let chapter_slug = sanitize_filename(&chapter_label, "capitulo");
-        let parent = self.base_dir.join("manga").join(&title_slug);
+        let base_dir = self.base_dir();
+        let parent = base_dir.join("manga").join(&title_slug);
         let chapter_dir = parent.join(&chapter_slug);
         tokio::fs::create_dir_all(&chapter_dir)
             .await
@@ -947,40 +1548,26 @@ impl DownloadManager {
                 merged_headers.insert(name.clone(), value.clone());
             }
             let headers = apply_default_headers(&merged_headers, &url);
-            let mut request = self.client.get(url.clone());
-            for (name, value) in &headers {
-                request = request.header(name.as_str(), value.as_str());
-            }
-            let response = request.send().await.map_err(|error| {
-                MythraError::Upstream(format!(
-                    "falha ao baixar página {} do mangá: {error}",
+            let (bytes, content_type) = self
+                .fetch_bytes_with_retry(
+                    &url,
+                    &headers,
+                    cancel,
+                    &format!("página {} do mangá", index + 1),
+                )
+                .await?;
+            if bytes.is_empty() {
+                return Err(MythraError::InvalidResponse(format!(
+                    "página {} do mangá retornou vazia",
                     index + 1
-                ))
-            })?;
-            if !response.status().is_success() {
-                return Err(MythraError::UpstreamStatus {
-                    provider: "manga".to_owned(),
-                    status: response.status().as_u16(),
-                    message: format!("página {} recusada", index + 1),
-                });
+                )));
             }
-            let content_type = response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
             let extension = content_type
                 .as_deref()
                 .map(|value| extension_from_content_type(Some(value), ""))
                 .filter(|value| !value.is_empty())
                 .or_else(|| extension_from_url(url.as_str()))
                 .unwrap_or_else(|| "jpg".to_owned());
-            let bytes = response.bytes().await.map_err(|error| {
-                MythraError::Upstream(format!(
-                    "falha ao ler página {} do mangá: {error}",
-                    index + 1
-                ))
-            })?;
             let file_name = format!("{:03}.{}", index + 1, extension);
             tokio::fs::write(chapter_dir.join(&file_name), &bytes)
                 .await
@@ -991,14 +1578,14 @@ impl DownloadManager {
                     ))
                 })?;
             total_bytes += bytes.len() as i64;
-            entries.push((file_name, bytes.to_vec()));
+            entries.push((file_name, bytes));
             tracker.record.total_bytes = pages.len() as i64;
             tracker.record.downloaded_bytes = (index + 1) as i64;
             tracker.flush(true).await?;
         }
         let cbz_path = parent.join(format!("{chapter_slug}.cbz"));
         let cbz_bytes = build_store_zip(&entries)?;
-        tokio::fs::write(&cbz_path, cbz_bytes)
+        tokio::fs::write(&cbz_path, &cbz_bytes)
             .await
             .map_err(|error| {
                 MythraError::Storage(format!(
@@ -1006,7 +1593,18 @@ impl DownloadManager {
                     cbz_path.display()
                 ))
             })?;
-        tracker.record.total_bytes = total_bytes.max(pages.len() as i64);
+        let metadata = tokio::fs::metadata(&cbz_path).await.map_err(|error| {
+            MythraError::Storage(format!(
+                "CBZ final indisponível '{}': {error}",
+                cbz_path.display()
+            ))
+        })?;
+        if metadata.len() == 0 {
+            return Err(MythraError::InvalidResponse(
+                "CBZ do mangá resultou vazio".to_owned(),
+            ));
+        }
+        tracker.record.total_bytes = total_bytes.max(metadata.len() as i64);
         tracker.record.downloaded_bytes = tracker.record.total_bytes;
         Ok((cbz_path, tracker.record.total_bytes))
     }
@@ -1016,35 +1614,84 @@ impl DownloadManager {
         url: &Url,
         headers: &HashMap<String, String>,
     ) -> Result<(Url, String)> {
-        let mut request = self
-            .client
-            .get(url.clone())
-            .timeout(Duration::from_secs(30));
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
+        let mut attempts: u32 = 0;
+        let mut last_error: Option<MythraError> = None;
+        loop {
+            if attempts >= 5 {
+                return Err(last_error.unwrap_or_else(|| {
+                    MythraError::Upstream("falha ao carregar playlist HLS".to_owned())
+                }));
+            }
+            attempts += 1;
+            let mut request = self.client.get(url.clone());
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            request = request.header(ACCEPT, "*/*");
+            let response = match tokio::time::timeout(CHUNK_TIMEOUT, request.send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    last_error = Some(MythraError::Upstream(format!(
+                        "falha ao carregar playlist HLS: {error}"
+                    )));
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Some(MythraError::Upstream(format!(
+                        "timeout de {}s ao aguardar playlist HLS",
+                        CHUNK_TIMEOUT.as_secs()
+                    )));
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+            };
+            let status = response.status();
+            let final_url = response.url().clone();
+            if !status.is_success() {
+                let retryable = is_retryable_status(status);
+                last_error = Some(MythraError::UpstreamStatus {
+                    provider: "hls".to_owned(),
+                    status: status.as_u16(),
+                    message: "playlist HLS recusada".to_owned(),
+                });
+                if retryable {
+                    tokio::time::sleep(retry_delay(attempts - 1)).await;
+                    continue;
+                }
+                return Err(last_error.unwrap());
+            }
+            let mut bytes = Vec::new();
+            let mut stream = response.bytes_stream();
+            let mut failure: Option<String> = None;
+            loop {
+                match tokio::time::timeout(CHUNK_TIMEOUT, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        if bytes.len().saturating_add(chunk.len()) > MAX_PLAYLIST_BYTES {
+                            return Err(MythraError::InvalidResponse(
+                                "playlist HLS excede o limite de 4 MiB".to_owned(),
+                            ));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(Some(Err(error))) => {
+                        failure = Some(format!("falha ao ler playlist HLS: {error}"));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        failure = Some("timeout ao ler playlist HLS".to_owned());
+                        break;
+                    }
+                }
+            }
+            if let Some(message) = failure {
+                last_error = Some(MythraError::Upstream(message));
+                tokio::time::sleep(retry_delay(attempts - 1)).await;
+                continue;
+            }
+            return Ok((final_url, String::from_utf8_lossy(&bytes).into_owned()));
         }
-        request = request.header(ACCEPT, "*/*");
-        let response = request.send().await.map_err(|error| {
-            MythraError::Upstream(format!("falha ao carregar playlist HLS: {error}"))
-        })?;
-        let status = response.status();
-        let final_url = response.url().clone();
-        if !status.is_success() {
-            return Err(MythraError::UpstreamStatus {
-                provider: "hls".to_owned(),
-                status: status.as_u16(),
-                message: "playlist HLS recusada".to_owned(),
-            });
-        }
-        let bytes = response.bytes().await.map_err(|error| {
-            MythraError::Upstream(format!("falha ao ler playlist HLS: {error}"))
-        })?;
-        if bytes.len() > MAX_PLAYLIST_BYTES {
-            return Err(MythraError::InvalidResponse(
-                "playlist HLS excede o limite de 4 MiB".to_owned(),
-            ));
-        }
-        Ok((final_url, String::from_utf8_lossy(&bytes).into_owned()))
     }
 }
 
@@ -1257,6 +1904,122 @@ fn build_store_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn resumes_partial_download_with_range_and_saves_real_file() {
+        const FULL: &[u8] = b"0123456789ABCDEFGHIJ";
+        #[derive(Clone, Default)]
+        struct ResumeState {
+            ranges: Arc<Mutex<Vec<Option<String>>>>,
+        }
+        let state = ResumeState::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request_bytes = Vec::new();
+                let mut buffer = [0u8; 2048];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request_bytes.extend_from_slice(&buffer[..read]);
+                    if request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request_bytes);
+                let range = request.lines().find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("range:")
+                        .map(|value| value.trim().to_owned())
+                });
+                server_state.ranges.lock().unwrap().push(range.clone());
+                if let Some(raw_range) = range {
+                    let offset = raw_range
+                        .trim_start_matches("bytes=")
+                        .trim_end_matches('-')
+                        .parse::<usize>()
+                        .unwrap_or(0);
+                    let rest = &FULL[offset.min(FULL.len())..];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        rest.len(),
+                        offset,
+                        FULL.len() - 1,
+                        FULL.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(rest).await;
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        FULL.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&FULL[..10]).await;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let storage = crate::storage::SqliteStorage::open(directory.path().join("dl.db"))
+            .await
+            .unwrap();
+        let storage: Arc<dyn StorageRepository> = Arc::new(storage);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let manager = Arc::new(DownloadManager::new(
+            Arc::clone(&storage),
+            client,
+            directory.path().join("downloads"),
+        ));
+        let record = manager
+            .enqueue(CreateDownloadRequest {
+                title: "Resume Test".to_owned(),
+                media_type: "movie".to_owned(),
+                source_url: format!("http://{address}/video.mp4"),
+                source_kind: Some("file".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut finished = record.clone();
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(current) = storage.get_download(&record.id).await.unwrap() {
+                finished = current;
+                if finished.status == DownloadStatus::Completed
+                    || finished.status == DownloadStatus::Failed
+                {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            finished.status,
+            DownloadStatus::Completed,
+            "download deveria retomar após corte: {finished:?}"
+        );
+        let file_path = finished.file_path.expect("caminho final");
+        let bytes = tokio::fs::read(&file_path).await.unwrap();
+        assert_eq!(bytes, FULL);
+        let ranges = state.ranges.lock().unwrap().clone();
+        assert_eq!(
+            ranges.len(),
+            2,
+            "deve fazer primeira tentativa + Range: {ranges:?}"
+        );
+        assert_eq!(ranges[0], None);
+        assert_eq!(ranges[1].as_deref(), Some("bytes=10-"));
+        server.abort();
+    }
 
     #[test]
     fn sanitizes_names_and_infers_kinds() {

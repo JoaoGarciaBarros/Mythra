@@ -72,6 +72,7 @@ use tokio::sync::RwLock;
 const DEFAULT_PROGRESS_LIMIT: usize = 50;
 const MAX_PROGRESS_LIMIT: usize = 500;
 const TMDB_API_KEY_SETTING: &str = "tmdb_api_key";
+const DOWNLOADS_DIR_SETTING: &str = "downloads_dir";
 
 /// Registra o catálogo oficial de filmes/séries conforme a credencial TMDB.
 ///
@@ -126,6 +127,7 @@ struct AppState {
     storage: Arc<dyn StorageRepository>,
     plugins: Arc<PluginManager>,
     downloads: Arc<DownloadManager>,
+    downloads_fallback_dir: std::path::PathBuf,
 }
 
 impl AppState {
@@ -162,11 +164,21 @@ impl AppState {
             .await?,
         );
 
-        let downloads_dir = database_path
+        let downloads_fallback_dir = database_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| FsPath::new("."))
             .join("downloads");
+        let downloads_dir = storage
+            .get_setting(DOWNLOADS_DIR_SETTING)
+            .await?
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| crate::downloads::default_downloads_dir(&downloads_fallback_dir));
+        let _ = tokio::fs::create_dir_all(&downloads_dir).await;
+        let (google_books_key, _) = effective_google_books_credential(storage.as_ref()).await?;
+        crate::plugins::runtime::set_google_books_api_key(google_books_key.as_deref());
         let downloads = Arc::new(DownloadManager::new(
             Arc::clone(&storage),
             build_proxy_client()?,
@@ -178,6 +190,7 @@ impl AppState {
             storage,
             plugins,
             downloads,
+            downloads_fallback_dir,
         })
     }
 }
@@ -611,34 +624,89 @@ struct SettingsResponse {
     tmdb_api_key_hint: Option<String>,
     tmdb_active: bool,
     catalog_provider: &'static str,
+    /// Pasta real onde os downloads são salvos no disco.
+    downloads_dir: String,
+    google_books_api_key_configured: bool,
+    google_books_api_key_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    google_books_api_key_hint: Option<String>,
 }
 
-fn settings_response(credential: Option<&str>, source: &'static str) -> SettingsResponse {
-    let hint = credential.map(|value| {
-        let chars: Vec<char> = value.chars().collect();
-        if chars.len() <= 4 {
-            "••••".to_owned()
-        } else {
-            let tail: String = chars[chars.len() - 4..].iter().collect();
-            format!("••••{tail}")
-        }
-    });
+fn settings_response(
+    credential: Option<&str>,
+    source: &'static str,
+    downloads_dir: String,
+    google_books_credential: Option<&str>,
+    google_books_source: &'static str,
+) -> SettingsResponse {
+    let hint_for = |value: Option<&str>| {
+        value.map(|value| {
+            let chars: Vec<char> = value.chars().collect();
+            if chars.len() <= 4 {
+                "••••".to_owned()
+            } else {
+                let tail: String = chars[chars.len() - 4..].iter().collect();
+                format!("••••{tail}")
+            }
+        })
+    };
     SettingsResponse {
         tmdb_api_key_configured: credential.is_some(),
         tmdb_api_key_source: source,
-        tmdb_api_key_hint: hint,
+        tmdb_api_key_hint: hint_for(credential),
         tmdb_active: credential.is_some(),
         catalog_provider: if credential.is_some() {
             "tmdb"
         } else {
             "cinemeta"
         },
+        downloads_dir,
+        google_books_api_key_configured: google_books_credential.is_some(),
+        google_books_api_key_source: google_books_source,
+        google_books_api_key_hint: hint_for(google_books_credential),
     }
 }
 
-async fn get_settings(State(state): State<AppState>) -> Result<Json<SettingsResponse>> {
+const GOOGLE_BOOKS_API_KEY_SETTING: &str = "google_books_api_key";
+
+async fn effective_google_books_credential(
+    storage: &dyn StorageRepository,
+) -> Result<(Option<String>, &'static str)> {
+    let stored = storage
+        .get_setting(GOOGLE_BOOKS_API_KEY_SETTING)
+        .await?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(stored) = stored {
+        return Ok((Some(stored), "settings"));
+    }
+    for key in ["GOOGLE_BOOKS_API_KEY", "GOOGLE_API_KEY"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim().to_owned();
+            if !trimmed.is_empty() {
+                return Ok((Some(trimmed), "env"));
+            }
+        }
+    }
+    Ok((None, "none"))
+}
+
+async fn current_settings_response(state: &AppState) -> Result<SettingsResponse> {
     let (credential, source) = effective_tmdb_credential(state.storage.as_ref()).await?;
-    Ok(Json(settings_response(credential.as_deref(), source)))
+    let (google_credential, google_source) =
+        effective_google_books_credential(state.storage.as_ref()).await?;
+    crate::plugins::runtime::set_google_books_api_key(google_credential.as_deref());
+    Ok(settings_response(
+        credential.as_deref(),
+        source,
+        state.downloads.base_dir().to_string_lossy().to_string(),
+        google_credential.as_deref(),
+        google_source,
+    ))
+}
+
+async fn get_settings(State(state): State<AppState>) -> Result<Json<SettingsResponse>> {
+    Ok(Json(current_settings_response(&state).await?))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -647,6 +715,12 @@ struct UpdateSettingsRequest {
     tmdb_api_key: Option<String>,
     #[serde(default)]
     clear_tmdb_api_key: Option<bool>,
+    #[serde(default, alias = "downloads_directory")]
+    downloads_dir: Option<String>,
+    #[serde(default, alias = "google_books_key", alias = "google_books_api_key")]
+    google_books_api_key: Option<String>,
+    #[serde(default)]
+    clear_google_books_api_key: Option<bool>,
 }
 
 /// `PUT /api/settings` - salva/remove a credencial TMDB no SQLite e reconfigura
@@ -655,12 +729,14 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(body): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsResponse>> {
-    let clear = body.clear_tmdb_api_key.unwrap_or(false);
-    if clear {
+    let mut changed = false;
+    let clear_tmdb = body.clear_tmdb_api_key.unwrap_or(false);
+    if clear_tmdb {
         state
             .storage
             .set_setting(TMDB_API_KEY_SETTING, None)
             .await?;
+        changed = true;
     } else if let Some(raw) = body.tmdb_api_key {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -674,19 +750,65 @@ async fn update_settings(
                 .set_setting(TMDB_API_KEY_SETTING, Some(trimmed))
                 .await?;
         }
-    } else {
+        changed = true;
+    }
+
+    if body.clear_google_books_api_key.unwrap_or(false) {
+        state
+            .storage
+            .set_setting(GOOGLE_BOOKS_API_KEY_SETTING, None)
+            .await?;
+        changed = true;
+    } else if let Some(raw) = body.google_books_api_key {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            state
+                .storage
+                .set_setting(GOOGLE_BOOKS_API_KEY_SETTING, None)
+                .await?;
+        } else {
+            state
+                .storage
+                .set_setting(GOOGLE_BOOKS_API_KEY_SETTING, Some(trimmed))
+                .await?;
+        }
+        changed = true;
+    }
+
+    if let Some(raw) = body.downloads_dir {
+        let trimmed = raw.trim();
+        let target = if trimmed.is_empty() {
+            state
+                .storage
+                .set_setting(DOWNLOADS_DIR_SETTING, None)
+                .await?;
+            crate::downloads::default_downloads_dir(&state.downloads_fallback_dir)
+        } else {
+            state
+                .storage
+                .set_setting(DOWNLOADS_DIR_SETTING, Some(trimmed))
+                .await?;
+            std::path::PathBuf::from(trimmed)
+        };
+        state.downloads.set_base_dir(target)?;
+        changed = true;
+    }
+
+    if !changed {
         return Err(MythraError::InvalidInput(
-            "informe 'tmdb_api_key' (string) ou 'clear_tmdb_api_key': true".to_owned(),
+            "informe 'tmdb_api_key', 'clear_tmdb_api_key', 'google_books_api_key', 'clear_google_books_api_key' ou 'downloads_dir'".to_owned(),
         ));
     }
 
-    let (credential, source) = effective_tmdb_credential(state.storage.as_ref()).await?;
+    let (credential, _) = effective_tmdb_credential(state.storage.as_ref()).await?;
+    let (google_credential, _) = effective_google_books_credential(state.storage.as_ref()).await?;
+    crate::plugins::runtime::set_google_books_api_key(google_credential.as_deref());
     let api_client = build_api_client()?;
     {
         let mut registry = state.registry.write().await;
         configure_catalog_providers(&mut registry, api_client, credential.as_deref())?;
     }
-    Ok(Json(settings_response(credential.as_deref(), source)))
+    Ok(Json(current_settings_response(&state).await?))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -767,6 +889,9 @@ struct SearchParams {
     #[serde(default, alias = "language")]
     lang: Option<String>,
     limit: Option<usize>,
+    /// Diagnóstico completo: testa todos os espelhos da busca sem early-exit.
+    #[serde(default, alias = "test_all", alias = "include_all")]
+    all: bool,
 }
 
 fn parse_provider_filter(provider: Option<&str>, providers: Option<&str>) -> Option<Vec<String>> {
@@ -817,7 +942,8 @@ async fn search(
 
     let provider_filter =
         parse_provider_filter(params.provider.as_deref(), params.providers.as_deref());
-    let options = RequestOptions::new(None, params.lang.as_deref());
+    let options =
+        RequestOptions::new(None, params.lang.as_deref()).with_include_all_mirrors(params.all);
     let registry = state.registry.read().await.clone();
     let mut items = registry
         .search_filtered_with_options(query, media_type, provider_filter.as_deref(), &options)
@@ -908,6 +1034,9 @@ struct SourceQuery {
     /// Idioma preferido (`?lang=` ou `?language=`).
     #[serde(default, alias = "language")]
     lang: Option<String>,
+    /// Diagnóstico completo: não usa early-exit nem cooldown.
+    #[serde(default, alias = "test_all", alias = "include_all")]
+    all: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -921,6 +1050,9 @@ struct ActionQuery {
     /// Força nova busca por título em outro espelho (livros).
     #[serde(default, alias = "title_fallback")]
     by_title: bool,
+    /// Diagnóstico completo: testa todos os espelhos sem pular/early-exit.
+    #[serde(default, alias = "test_all", alias = "include_all")]
+    all: bool,
 }
 
 /// Ponte Catálogo → Stream/Reader: devolve o item de catálogo e as fontes
@@ -937,7 +1069,8 @@ async fn sources(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref());
+    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref())
+        .with_include_all_mirrors(params.all);
     // Para extensões externas, usa primeiro o item em cache (evita refazer
     // details em espelhos lentos). Para catálogos nativos, mantém a busca
     // fresca com fallback para o cache em caso de erro.
@@ -1041,7 +1174,8 @@ async fn streams(
     Query(params): Query<ActionQuery>,
 ) -> Response {
     let registry = state.registry.read().await.clone();
-    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref());
+    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref())
+        .with_include_all_mirrors(params.all);
     match registry
         .get_streams_with_options(&provider, &episode_id, &options)
         .await
@@ -1078,7 +1212,8 @@ async fn chapters(
 ) -> Response {
     let registry = state.registry.read().await.clone();
     let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref())
-        .with_by_title(params.by_title);
+        .with_by_title(params.by_title)
+        .with_include_all_mirrors(params.all);
     match registry
         .get_chapters_with_options(&provider, &media_id, &options)
         .await
@@ -1114,7 +1249,8 @@ async fn pages(
     Query(params): Query<ActionQuery>,
 ) -> Response {
     let registry = state.registry.read().await.clone();
-    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref());
+    let options = RequestOptions::new(params.mirror.as_deref(), params.lang.as_deref())
+        .with_include_all_mirrors(params.all);
     match registry
         .get_pages_with_options(&provider, &chapter_id, &options)
         .await
@@ -1296,9 +1432,11 @@ fn content_type_for_download(path: &FsPath) -> &'static str {
         "mp4" | "m4v" => "video/mp4",
         "mkv" => "video/x-matroska",
         "webm" => "video/webm",
+        "ts" => "video/mp2t",
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "webp" => "image/webp",
+        "avif" => "image/avif",
         _ => "application/octet-stream",
     }
 }

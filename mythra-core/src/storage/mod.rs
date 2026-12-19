@@ -157,6 +157,12 @@ pub trait StorageRepository: Send + Sync {
     /// Salva ou remove (`None`/vazio) uma configuração persistida.
     async fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()>;
 
+    /// Lê uma resposta de busca em cache local (ex.: Google Books).
+    async fn get_search_cache(&self, cache_key: &str) -> Result<Option<String>>;
+
+    /// Grava uma resposta de busca no cache local (SQLite).
+    async fn set_search_cache(&self, cache_key: &str, payload: &str) -> Result<()>;
+
     /// Guarda um item de catálogo no cache local com colunas estruturadas para
     /// `tmdb_id`, `imdb_id` e `anilist_id`.
     async fn cache_media_item(&self, item: &MediaItem) -> Result<()>;

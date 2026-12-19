@@ -748,6 +748,8 @@ export default function Plugins() {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsReloadToken, setSettingsReloadToken] = useState(0);
   const [tmdbKey, setTmdbKey] = useState("");
+  const [googleBooksKey, setGoogleBooksKey] = useState("");
+  const [downloadsDir, setDownloadsDir] = useState("");
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [tmdbTest, setTmdbTest] = useState<{ ok: boolean; message: string } | null>(null);
   const [mirrorPendingKeys, setMirrorPendingKeys] = useState<Set<string>>(new Set());
@@ -813,6 +815,7 @@ export default function Plugins() {
       .then((data) => {
         if (!cancelled) {
           setSettings(data);
+          setDownloadsDir(data.downloads_dir ?? "");
           setSettingsLoading(false);
         }
       })
@@ -881,6 +884,85 @@ export default function Plugins() {
       setFeedback({
         tone: "error",
         message: errorMessage(error, "Não foi possível remover a TMDB API Key."),
+      });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const handleSaveGoogleBooksKey = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (settingsBusy) {
+      return;
+    }
+    const trimmed = googleBooksKey.trim();
+    if (!trimmed) {
+      setFeedback({
+        tone: "error",
+        message: "Informe uma Google Books API Key para salvar.",
+      });
+      return;
+    }
+    setSettingsBusy(true);
+    try {
+      const updated = await updateSettings({ google_books_api_key: trimmed });
+      setSettings(updated);
+      setGoogleBooksKey("");
+      setFeedback({
+        tone: "success",
+        message: "Google Books API Key salva no SQLite. O espelho google-books usará a chave nas buscas.",
+      });
+    } catch (error) {
+      setFeedback({
+        tone: "error",
+        message: errorMessage(error, "Não foi possível salvar a Google Books API Key."),
+      });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const handleClearGoogleBooksKey = async () => {
+    if (settingsBusy) {
+      return;
+    }
+    setSettingsBusy(true);
+    try {
+      const updated = await updateSettings({ clear_google_books_api_key: true });
+      setSettings(updated);
+      setGoogleBooksKey("");
+      setFeedback({
+        tone: "success",
+        message: "Google Books API Key removida.",
+      });
+    } catch (error) {
+      setFeedback({
+        tone: "error",
+        message: errorMessage(error, "Não foi possível remover a Google Books API Key."),
+      });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const handleSaveDownloadsDir = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (settingsBusy) {
+      return;
+    }
+    setSettingsBusy(true);
+    try {
+      const updated = await updateSettings({ downloads_dir: downloadsDir.trim() });
+      setSettings(updated);
+      setDownloadsDir(updated.downloads_dir ?? "");
+      setFeedback({
+        tone: "success",
+        message: "Pasta de downloads atualizada.",
+      });
+    } catch (error) {
+      setFeedback({
+        tone: "error",
+        message: errorMessage(error, "Não foi possível atualizar a pasta de downloads."),
       });
     } finally {
       setSettingsBusy(false);
@@ -1438,6 +1520,98 @@ export default function Plugins() {
                       <span className="min-w-0 flex-1 break-words">{tmdbTest.message}</span>
                     </div>
                   )}
+
+                  <form onSubmit={handleSaveGoogleBooksKey} className="mt-5 space-y-2.5 border-t border-white/15 pt-4">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <label htmlFor="google-books-api-key" className="text-xs font-semibold text-white/75">
+                        Google Books API Key (opcional)
+                      </label>
+                      <span className="rounded-sm border border-white/60 bg-white/[0.03] px-2 py-0.5 text-white/60">
+                        {settings?.google_books_api_key_configured
+                          ? settings.google_books_api_key_source === "env"
+                            ? "configurada via ambiente"
+                            : `configurada (${settings.google_books_api_key_hint ?? "salva"})`
+                          : "sem chave (sujeito a HTTP 429 com backoff)"}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        id="google-books-api-key"
+                        type="password"
+                        value={googleBooksKey}
+                        onChange={(event) => setGoogleBooksKey(event.target.value)}
+                        disabled={settingsBusy}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder={
+                          settings?.google_books_api_key_configured
+                            ? `Configurada (${settings.google_books_api_key_hint ?? "••••"}). Informe outra para substituir.`
+                            : "Cole sua Google Books API Key"
+                        }
+                        className="h-12 min-h-12 w-full min-w-0 shrink-0 rounded border border-white/80 bg-black/80 px-3.5 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-white focus:ring-2 focus:ring-white/40 disabled:opacity-60 sm:flex-1"
+                      />
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="submit"
+                          disabled={settingsBusy || !googleBooksKey.trim()}
+                          className="btn-primary min-h-12 shrink-0 px-4 text-sm disabled:cursor-wait disabled:opacity-50"
+                        >
+                          Salvar chave
+                        </button>
+                        {settings?.google_books_api_key_configured &&
+                          settings.google_books_api_key_source !== "env" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void handleClearGoogleBooksKey();
+                              }}
+                              disabled={settingsBusy}
+                              className="inline-flex min-h-12 shrink-0 items-center gap-1.5 rounded px-3 text-xs font-semibold text-white/70 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                            >
+                              <Trash2 size={14} aria-hidden="true" />
+                              Remover
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-white/45">
+                      A chave fica salva no SQLite local e é anexada automaticamente às buscas do
+                      espelho google-books; o runtime também aplica debounce de 500 ms, cache
+                      SQLite e exponential backoff em HTTP 429. Variáveis aceitas:{" "}
+                      <code className="font-mono text-white/65">GOOGLE_BOOKS_API_KEY</code> /{" "}
+                      <code className="font-mono text-white/65">GOOGLE_API_KEY</code>.
+                    </p>
+                  </form>
+
+                  <form onSubmit={handleSaveDownloadsDir} className="mt-5 space-y-2.5 border-t border-white/15 pt-4">
+                    <label htmlFor="downloads-dir" className="block text-xs font-semibold text-white/75">
+                      Pasta de downloads no computador
+                    </label>
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        id="downloads-dir"
+                        type="text"
+                        value={downloadsDir}
+                        onChange={(event) => setDownloadsDir(event.target.value)}
+                        disabled={settingsBusy}
+                        spellCheck={false}
+                        placeholder="Deixe vazio para usar ~/Downloads/Mythra"
+                        className="h-12 min-h-12 w-full min-w-0 shrink-0 rounded border border-white/80 bg-black/80 px-3.5 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-white focus:ring-2 focus:ring-white/40 disabled:opacity-60 sm:flex-1"
+                      />
+                      <button
+                        type="submit"
+                        disabled={settingsBusy}
+                        className="btn-secondary min-h-12 shrink-0 px-4 text-sm disabled:cursor-wait disabled:opacity-50"
+                      >
+                        Salvar pasta
+                      </button>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-white/45">
+                      Padrão visível ao usuário: <code className="font-mono text-white/65">~/Downloads/Mythra</code>.
+                      A pasta é criada automaticamente e exibida na aba Downloads com os botões
+                      “Abrir pasta” e “Reproduzir / Abrir no Mythra”.
+                    </p>
+                  </form>
                 </>
               )}
             </div>

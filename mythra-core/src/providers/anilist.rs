@@ -226,7 +226,7 @@ impl MetadataProvider for AniListProvider {
 
         // AniList cobre animes e mangás; light novels (`NOVEL`) não entram
         // como livros no catálogo de leitura para não poluir a busca `book`
-        // (os catálogos de livros são Open Library, Archive, Standard Ebooks
+        // (os catálogos de livros são Open Library, Archive, Gutendex, Google Books
         // também).
         if media_type == Some(MediaType::Book) {
             return Ok(Vec::new());

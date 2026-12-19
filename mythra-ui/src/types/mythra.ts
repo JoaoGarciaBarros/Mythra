@@ -57,7 +57,7 @@ export interface MirrorDiagnostic {
   mirror_name: string;
   action: string;
   enabled: boolean;
-  /** `ok` | `failed` | `empty` | `ignored_off` | `pending` | `skipped`. */
+  /** `ok` | `failed` | `empty` | `ignored_off` | `pending` | `skipped` | `cooldown`. */
   status: string;
   elapsed_ms: number;
   reason?: string | null;
@@ -374,6 +374,10 @@ export interface SettingsResponse {
   tmdb_api_key_hint?: string | null;
   tmdb_active: boolean;
   catalog_provider: "tmdb" | "cinemeta" | string;
+  downloads_dir?: string | null;
+  google_books_api_key_configured?: boolean;
+  google_books_api_key_source?: "settings" | "env" | "none" | string;
+  google_books_api_key_hint?: string | null;
 }
 
 export interface TmdbTestResponse {

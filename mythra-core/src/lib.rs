@@ -28,6 +28,7 @@
 //! O cliente HTTP usa `reqwest` com `rustls` (sem OpenSSL). O SQLite é embutido
 //! via `rusqlite/bundled`, evitando dependências externas em Desktop e Android.
 
+pub mod circuit_breaker;
 pub mod downloads;
 pub mod error;
 pub mod kairou;
@@ -40,6 +41,7 @@ pub mod registry;
 pub mod server;
 pub mod storage;
 pub mod traits;
+pub mod webview;
 
 pub use downloads::{
     BookProgress, CreateDownloadRequest, DownloadEngine, DownloadManager, DownloadPage,

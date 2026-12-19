@@ -4,12 +4,14 @@ import {
   BookOpen,
   CircleAlert,
   Download,
-  ExternalLink,
   Film,
+  FolderOpen,
   HardDriveDownload,
   LoaderCircle,
+  Play,
   RefreshCw,
   Trash2,
+  X,
 } from "lucide-react";
 
 import {
@@ -31,6 +33,10 @@ import {
   removeLocalBook,
   type LocalBookMeta,
 } from "../lib/localLibrary";
+import {
+  localAssetUrl,
+  openDownloadFolderInSystem,
+} from "../lib/tauriBridge";
 import type { DownloadRecord, DownloadStatus, MediaType } from "../types/mythra";
 
 const POLL_INTERVAL_MS = 1500;
@@ -117,6 +123,12 @@ export default function Downloads({ onBack }: DownloadsProps) {
   const [error, setError] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [bookOverlay, setBookOverlay] = useState<BookReaderSource | null>(null);
+  const [videoOverlay, setVideoOverlay] = useState<{
+    title: string;
+    url: string;
+    fallbackUrl?: string;
+    filePath: string;
+  } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [localBooks, setLocalBooks] = useState<LocalBookMeta[]>([]);
   const [localProgress, setLocalProgress] = useState<Record<string, number>>({});
@@ -237,29 +249,44 @@ export default function Downloads({ onBack }: DownloadsProps) {
     markBusy(record.id, true);
     setActionError(null);
     try {
-      const url = await getDownloadFileUrl(record.id);
+      const serverUrl = await getDownloadFileUrl(record.id);
       if (isBookRecord(record)) {
         setBookOverlay({
           itemId: record.metadata?.item_id?.trim() || record.id,
           title: record.title,
           format: recordFormat(record),
-          url,
+          url: serverUrl,
           downloadId: record.id,
           filePath: record.file_path ?? undefined,
         });
         return;
       }
-      const link = document.createElement("a");
-      link.href = url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.download = record.title;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      setVideoOverlay({
+        title: record.title,
+        url: localAssetUrl(record.file_path, serverUrl),
+        fallbackUrl: serverUrl,
+        filePath: record.file_path ?? "",
+      });
     } catch (reason) {
       setActionError(
         reason instanceof Error ? reason.message : "Não foi possível abrir o arquivo.",
+      );
+    } finally {
+      markBusy(record.id, false);
+    }
+  };
+
+  const handleOpenFolder = async (record: DownloadRecord) => {
+    markBusy(record.id, true);
+    setActionError(null);
+    try {
+      if (!record.file_path?.trim()) {
+        throw new Error("O download ainda não possui um arquivo salvo no disco.");
+      }
+      await openDownloadFolderInSystem(record.file_path);
+    } catch (reason) {
+      setActionError(
+        reason instanceof Error ? reason.message : "Não foi possível abrir a pasta.",
       );
     } finally {
       markBusy(record.id, false);
@@ -343,6 +370,80 @@ export default function Downloads({ onBack }: DownloadsProps) {
       window.location.hash = "#/";
     }
   };
+
+  if (videoOverlay) {
+    return (
+      <div className="fixed inset-0 z-[70] flex flex-col bg-black text-white">
+        <header className="flex items-center gap-3 border-b border-white/30 bg-black/90 px-3 py-2">
+          <button
+            type="button"
+            className="inline-flex min-h-11 items-center gap-2 rounded-sm px-2 text-sm font-medium text-white/80 hover:bg-white/10 hover:text-white"
+            onClick={() => setVideoOverlay(null)}
+          >
+            <ArrowLeft size={18} aria-hidden="true" />
+            Voltar
+          </button>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-semibold">{videoOverlay.title}</p>
+            {videoOverlay.filePath && (
+              <p className="truncate font-mono text-[10px] text-white/50">
+                {videoOverlay.filePath}
+              </p>
+            )}
+          </div>
+          {videoOverlay.filePath && (
+            <button
+              type="button"
+              className="btn-secondary min-h-10 px-3 text-xs"
+              onClick={() => {
+                void openDownloadFolderInSystem(videoOverlay.filePath).catch((reason: unknown) => {
+                  setActionError(
+                    reason instanceof Error
+                      ? reason.message
+                      : "Não foi possível abrir a pasta.",
+                  );
+                });
+              }}
+            >
+              <FolderOpen size={14} aria-hidden="true" />
+              Abrir pasta
+            </button>
+          )}
+          <button
+            type="button"
+            className="inline-flex h-11 w-11 items-center justify-center rounded-sm text-white/75 hover:bg-white/10"
+            aria-label="Fechar player"
+            onClick={() => setVideoOverlay(null)}
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
+        </header>
+        <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
+          <video
+            key={videoOverlay.url}
+            src={videoOverlay.url}
+            controls
+            autoPlay
+            playsInline
+            onError={() => {
+              if (
+                videoOverlay.fallbackUrl &&
+                videoOverlay.url !== videoOverlay.fallbackUrl
+              ) {
+                const fallback = videoOverlay.fallbackUrl;
+                setVideoOverlay((previous) =>
+                  previous && previous.url !== fallback
+                    ? { ...previous, url: fallback }
+                    : previous,
+                );
+              }
+            }}
+            className="h-full w-full bg-black"
+          />
+        </div>
+      </div>
+    );
+  }
 
   if (bookOverlay) {
     return (
@@ -611,21 +712,36 @@ export default function Downloads({ onBack }: DownloadsProps) {
                       {statusMeta.label}
                     </span>
                     {record.status === "completed" && (
-                      <button
-                        type="button"
-                        className="btn-primary min-h-10 px-3.5 text-xs"
-                        onClick={() => {
-                          void handleOpen(record);
-                        }}
-                        disabled={busy}
-                      >
-                        {book ? (
-                          <BookOpen size={14} aria-hidden="true" />
-                        ) : (
-                          <ExternalLink size={14} aria-hidden="true" />
+                      <>
+                        <button
+                          type="button"
+                          className="btn-primary min-h-10 px-3.5 text-xs"
+                          onClick={() => {
+                            void handleOpen(record);
+                          }}
+                          disabled={busy}
+                        >
+                          {book ? (
+                            <BookOpen size={14} aria-hidden="true" />
+                          ) : (
+                            <Play size={14} aria-hidden="true" />
+                          )}
+                          {book ? "Abrir no Mythra" : "Reproduzir no Mythra"}
+                        </button>
+                        {record.file_path?.trim() && (
+                          <button
+                            type="button"
+                            className="btn-secondary min-h-10 px-3.5 text-xs"
+                            onClick={() => {
+                              void handleOpenFolder(record);
+                            }}
+                            disabled={busy}
+                          >
+                            <FolderOpen size={14} aria-hidden="true" />
+                            Abrir pasta
+                          </button>
                         )}
-                        Abrir
-                      </button>
+                      </>
                     )}
                     <button
                       type="button"
@@ -666,8 +782,11 @@ export default function Downloads({ onBack }: DownloadsProps) {
                       {` · ${Math.round(percent)}%`}
                     </span>
                     {record.file_path && (
-                      <span className="max-w-full truncate font-mono text-[10px] text-white/40">
-                        {record.file_path}
+                      <span
+                        className="max-w-full truncate font-mono text-[10px] text-white/40"
+                        title={record.file_path}
+                      >
+                        Pasta/arquivo real: {record.file_path}
                       </span>
                     )}
                   </div>

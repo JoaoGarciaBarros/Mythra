@@ -6,16 +6,17 @@
 //! registros via `json_path` ou `html_css`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE};
 use reqwest::{Client, Method};
 use scraper::{ElementRef, Html, Selector};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
@@ -24,22 +25,298 @@ use super::manifest::{
     PluginAction, PluginManifest, SingleEndpointSpec, ValidationStatus, ALLOWED_PLACEHOLDERS,
     DEFAULT_ENDPOINT_TIMEOUT_MS, DIRECT_ID_PLACEHOLDERS,
 };
+use crate::circuit_breaker::{self, FailureKind};
 use crate::error::{MythraError, Result};
 use crate::models::{
     language_english_name, language_iso639_2, language_matches, language_short_code,
     normalize_language_code, ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource,
     StreamFormat, StreamKind, StreamSource,
 };
+use crate::storage::StorageRepository;
 use crate::traits::{
     DirectUnitContext, MetadataProvider, ReadingProvider, RequestOptions, VideoProvider,
 };
+use crate::webview::{self, WebViewFallbackRequest, WebViewFallbackResult};
 use crate::BROWSER_USER_AGENT;
+
+const GOOGLE_BOOKS_API_KEY_ENV: [&str; 2] = ["GOOGLE_BOOKS_API_KEY", "GOOGLE_API_KEY"];
+const GOOGLE_BOOKS_BACKOFF_BASE_MS: u64 = 200;
+const GOOGLE_BOOKS_BACKOFF_MAX_MS: u64 = 2_000;
+const GOOGLE_BOOKS_MAX_ATTEMPTS: u32 = 4;
+const GOOGLE_BOOKS_CACHE_TTL_SECS: i64 = 6 * 60 * 60;
+
+static GOOGLE_BOOKS_API_KEY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static MEMORY_SEARCH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+
+fn memory_search_cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
+    MEMORY_SEARCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn google_books_backoff_ms(attempt: u32) -> u64 {
+    let factor = 1u64.checked_shl(attempt.min(5)).unwrap_or(32);
+    GOOGLE_BOOKS_BACKOFF_BASE_MS
+        .saturating_mul(factor)
+        .min(GOOGLE_BOOKS_BACKOFF_MAX_MS)
+}
+
+fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(seconds) = raw.parse::<f64>() {
+        if seconds.is_finite() && seconds >= 0.0 {
+            return Some(((seconds * 1000.0) as u64).min(GOOGLE_BOOKS_BACKOFF_MAX_MS));
+        }
+    }
+    None
+}
+
+fn mirror_is_google_books(mirror: &MirrorConfig) -> bool {
+    if mirror.id.eq_ignore_ascii_case("google-books") {
+        return true;
+    }
+    mirror
+        .specs_for(PluginAction::Search)
+        .iter()
+        .filter_map(|spec| Url::parse(spec.url_template.trim()).ok())
+        .any(|url| is_google_books_url(&url))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedFetchResult {
+    records: Vec<HashMap<String, String>>,
+    base_url: String,
+    raw_body: String,
+    headers: HashMap<String, String>,
+    mirror_mode: MirrorMode,
+    mirror_id: Option<String>,
+    cached_at: i64,
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_free_book_doc(doc: &Value) -> Option<bool> {
+    let has_fulltext = doc.get("has_fulltext").and_then(Value::as_bool);
+    let public_scan = doc.get("public_scan_b").and_then(Value::as_bool);
+    let ebook_access = doc.get("ebook_access").and_then(Value::as_str);
+    if has_fulltext.is_none() && public_scan.is_none() && ebook_access.is_none() {
+        return None;
+    }
+    if has_fulltext == Some(true)
+        || public_scan == Some(true)
+        || ebook_access.is_some_and(|access| access.eq_ignore_ascii_case("public"))
+    {
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
+/// Filtra resultados de Open Library/Archive que exigem empréstimo/login,
+/// preservando os de leitura livre e colocando-os primeiro. Respostas sem os
+/// campos de acesso (mocks/APIs mínimas) são preservadas por compatibilidade.
+fn filter_book_search_body(body: &[u8]) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
+        return body.to_vec();
+    };
+    let pointer = if value.pointer("/response/docs").is_some() {
+        "/response/docs"
+    } else if value.pointer("/docs").is_some() {
+        "/docs"
+    } else {
+        return body.to_vec();
+    };
+    let has_access_fields = value
+        .pointer(pointer)
+        .and_then(Value::as_array)
+        .is_some_and(|docs| {
+            docs.iter().any(|doc| {
+                doc.get("has_fulltext").is_some()
+                    || doc.get("public_scan_b").is_some()
+                    || doc.get("ebook_access").is_some()
+            })
+        });
+    if !has_access_fields {
+        return body.to_vec();
+    }
+    let Some(docs) = value.pointer_mut(pointer).and_then(Value::as_array_mut) else {
+        return body.to_vec();
+    };
+    let mut free = Vec::new();
+    let mut unknown = Vec::new();
+    for doc in docs.drain(..) {
+        match is_free_book_doc(&doc) {
+            Some(true) => free.push(doc),
+            Some(false) => {}
+            None => unknown.push(doc),
+        }
+    }
+    free.extend(unknown);
+    *docs = free;
+    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
+fn google_books_key_slot() -> &'static RwLock<Option<String>> {
+    GOOGLE_BOOKS_API_KEY.get_or_init(|| RwLock::new(None))
+}
+
+/// Configura a API key do Google Books em runtime (salva no SQLite/settings ou
+/// variáveis de ambiente). `None`/vazio remove a chave.
+pub fn set_google_books_api_key(value: Option<&str>) {
+    let normalized = value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Ok(mut guard) = google_books_key_slot().write() {
+        *guard = normalized;
+    }
+}
+
+fn google_books_api_key() -> Option<String> {
+    if let Ok(guard) = google_books_key_slot().read() {
+        if let Some(value) = guard.as_ref().filter(|value| !value.trim().is_empty()) {
+            return Some(value.clone());
+        }
+    }
+    for key in GOOGLE_BOOKS_API_KEY_ENV {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_google_books_url(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("www.googleapis.com"))
+        && url.path().contains("/books/v1/")
+}
 
 const MAX_PLUGIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_SNIPPET_BYTES: usize = 16 * 1024;
 const MAX_EMBED_DEPTH: usize = 2;
 const MAX_EMBED_PAGES: usize = 8;
 const EMBED_FETCH_TIMEOUT_MS: u64 = 8_000;
+
+/// Tetos por ação para requisições externas de plugins. O `min_timeout_ms` do
+/// manifesto pode encurtar o timeout, mas nunca alongá-lo além destes tetos.
+const SEARCH_TIMEOUT_CAP_MS: u64 = 5_000;
+const METADATA_TIMEOUT_CAP_MS: u64 = 5_000;
+const CHAPTERS_PAGES_TIMEOUT_CAP_MS: u64 = 6_000;
+const STREAMS_TIMEOUT_CAP_MS: u64 = 8_000;
+/// Janela curta para agregar espelhos saudáveis que já estão quase prontos
+/// quando o primeiro resultado válido chega; espelhos lentos/travados são
+/// cancelados sem bloquear a resposta.
+const PARALLEL_MIRROR_GRACE_MS: u64 = 250;
+
+const ACCEPT_LANGUAGE_PT_BR: &str = "pt-BR,pt;q=0.9,en;q=0.8";
+const DEFAULT_ACCEPT_HEADER: &str =
+    "text/html, application/xhtml+xml, application/json;q=0.9, */*;q=0.8";
+
+fn effective_action_timeout_ms(action: PluginAction, configured_ms: u64) -> u64 {
+    let configured = configured_ms.max(1);
+    match action {
+        PluginAction::Search => configured.min(SEARCH_TIMEOUT_CAP_MS),
+        PluginAction::Details | PluginAction::Episodes => configured.min(METADATA_TIMEOUT_CAP_MS),
+        PluginAction::Chapters | PluginAction::Pages => {
+            configured.min(CHAPTERS_PAGES_TIMEOUT_CAP_MS)
+        }
+        PluginAction::Streams => configured.min(STREAMS_TIMEOUT_CAP_MS),
+    }
+}
+
+/// No modo "Testar todos (sem pular)" cada espelho recebe um orçamento
+/// individual maior (até 8 s), compatível com o painel de diagnóstico.
+fn effective_action_timeout_ms_for(
+    _action: PluginAction,
+    configured_ms: u64,
+    include_all_mirrors: bool,
+) -> u64 {
+    if include_all_mirrors {
+        // O painel de diagnóstico pede um orçamento individual entre 6 s e 8 s
+        // por espelho.
+        if configured_ms == u64::MAX {
+            STREAMS_TIMEOUT_CAP_MS
+        } else {
+            configured_ms.clamp(6_000, STREAMS_TIMEOUT_CAP_MS)
+        }
+    } else {
+        effective_action_timeout_ms(_action, configured_ms)
+    }
+}
+
+fn is_year_token(token: &str) -> bool {
+    let tail_clean = token.trim_end_matches(['.', ')', ']', ',', ';', '!', '?']);
+    tail_clean.len() == 4
+        && (tail_clean.starts_with("19") || tail_clean.starts_with("20"))
+        && tail_clean
+            .chars()
+            .all(|character| character.is_ascii_digit())
+}
+
+/// Higieniza títulos/consultas para todas as buscas (filmes, séries, animes,
+/// mangás, manhwas e livros): normaliza aspas tipográficas, remove caracteres
+/// que quebram URLs de busca, descarta ano final (`\s+(19|20)\d{2}$`) e colapsa
+/// espaços extras.
+///
+/// Ex.: `"Frieren: Beyond Journey’s End 2020"` → `"Frieren: Beyond Journey's End"`.
+fn sanitize_search_text(query: &str) -> String {
+    let sanitized: String = query
+        .chars()
+        .map(|character| match character {
+            '’' | '‘' | '‛' | '′' | 'ʼ' => '\'',
+            '“' | '”' | '„' | '‟' | '″' => '"',
+            // Controles, zero-width e caracteres que quebram query/path URLs.
+            '?' | '&' | '#' | '%' | '\\' | '/' | '<' | '>' | '{' | '}' | '|' | '^' | '`' => ' ',
+            '\u{0000}'..='\u{001f}'
+            | '\u{007f}'
+            | '\u{00a0}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}' => ' ',
+            _ => character,
+        })
+        .collect();
+    sanitized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Sanitiza títulos para placeholders (`{title}`/`{alternative_titles}`) sem
+/// remover um ano que faça parte do nome (ex.: `Blade Runner 2049`).
+fn sanitize_title_placeholder(raw: &str) -> String {
+    sanitize_search_text(raw)
+}
+
+pub fn normalize_search_query(query: &str) -> String {
+    let sanitized = sanitize_search_text(query);
+    let mut tokens: Vec<&str> = sanitized.split_whitespace().collect();
+    if tokens.len() > 1 {
+        if let Some(last) = tokens.last().copied() {
+            if is_year_token(last) {
+                tokens.pop();
+            }
+        }
+    }
+    tokens.join(" ")
+}
+
+/// Compatibilidade com o nome anterior (usado pela ponte AniList → Mangá).
+/// Mantém o comportamento histórico de descartar uma consulta composta apenas
+/// por um ano (ex.: `"1999"` → `""`).
+pub fn normalize_manga_search_query(query: &str) -> String {
+    let normalized = normalize_search_query(query);
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.len() == 1 && is_year_token(tokens[0]) {
+        String::new()
+    } else {
+        normalized
+    }
+}
 
 /// Manifestos conhecidos por plugin (atualizados a cada `DynamicPluginProvider::new`).
 /// Permite que o registro/API descrevam os espelhos mesmo antes da primeira
@@ -264,6 +541,8 @@ pub struct DynamicPluginProvider {
     manifest: Arc<PluginManifest>,
     client: Client,
     state: Arc<Mutex<RuntimeState>>,
+    storage: Option<Arc<dyn StorageRepository>>,
+    google_books_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -653,7 +932,26 @@ impl DynamicPluginProvider {
             manifest: Arc::new(manifest),
             client,
             state: Arc::new(Mutex::new(RuntimeState::default())),
+            storage: None,
+            google_books_api_key: None,
         })
+    }
+
+    /// Injeta o repositório local (usado para cache SQLite de buscas, como
+    /// Google Books).
+    pub fn with_storage(mut self, storage: Option<Arc<dyn StorageRepository>>) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    /// Define uma API key explícita do Google Books para este executor
+    /// (sobrepõe a configuração global/ambiente).
+    pub fn with_google_books_api_key(mut self, key: Option<&str>) -> Self {
+        self.google_books_api_key = key
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        self
     }
 
     /// Executor isolado (ex.: validação de um único espelho) que **não**
@@ -664,6 +962,8 @@ impl DynamicPluginProvider {
             manifest: Arc::new(manifest),
             client,
             state: Arc::new(Mutex::new(RuntimeState::default())),
+            storage: None,
+            google_books_api_key: None,
         })
     }
 
@@ -674,6 +974,57 @@ impl DynamicPluginProvider {
 
     fn request_client(&self) -> Client {
         self.client.clone()
+    }
+
+    async fn load_search_cache(&self, key: &str) -> Option<FetchResult> {
+        let payload = match &self.storage {
+            Some(storage) => storage.get_search_cache(key).await.ok().flatten(),
+            None => memory_search_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(key)
+                .map(|(_, payload)| payload.clone()),
+        }?;
+        let cached = serde_json::from_str::<CachedFetchResult>(&payload).ok()?;
+        if unix_now_secs().saturating_sub(cached.cached_at) > GOOGLE_BOOKS_CACHE_TTL_SECS {
+            return None;
+        }
+        let base_url = Url::parse(&cached.base_url).ok()?;
+        Some(FetchResult {
+            records: cached.records,
+            base_url,
+            raw_body: cached.raw_body,
+            headers: cached.headers,
+            mirror_mode: cached.mirror_mode,
+            mirror_id: cached.mirror_id,
+        })
+    }
+
+    async fn store_search_cache(&self, key: &str, result: &FetchResult) {
+        let Ok(payload) = serde_json::to_string(&CachedFetchResult {
+            records: result.records.clone(),
+            base_url: result.base_url.to_string(),
+            raw_body: result.raw_body.clone(),
+            headers: result.headers.clone(),
+            mirror_mode: result.mirror_mode,
+            mirror_id: result.mirror_id.clone(),
+            cached_at: unix_now_secs(),
+        }) else {
+            return;
+        };
+        match &self.storage {
+            Some(storage) => {
+                if let Err(error) = storage.set_search_cache(key, &payload).await {
+                    tracing::debug!(%error, "não foi possível gravar cache de busca no SQLite");
+                }
+            }
+            None => {
+                memory_search_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key.to_owned(), (Instant::now(), payload));
+            }
+        }
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
@@ -864,6 +1215,46 @@ impl DynamicPluginProvider {
         for (name, value) in spec_headers {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
+        if !headers.contains_key("accept-language") {
+            headers.insert(
+                "accept-language".to_owned(),
+                ACCEPT_LANGUAGE_PT_BR.to_owned(),
+            );
+        }
+        if !headers.contains_key("accept") {
+            headers.insert("accept".to_owned(), DEFAULT_ACCEPT_HEADER.to_owned());
+        }
+        if !headers.contains_key("sec-fetch-mode") {
+            headers.insert("sec-fetch-mode".to_owned(), "cors".to_owned());
+        }
+        if !headers.contains_key("sec-fetch-dest") {
+            headers.insert("sec-fetch-dest".to_owned(), "empty".to_owned());
+        }
+        if !headers.contains_key("sec-fetch-site") {
+            let same_origin = match (
+                request_url.host_str(),
+                self.manifest
+                    .base_url
+                    .as_deref()
+                    .and_then(|base| Url::parse(base.trim()).ok())
+                    .and_then(|base| base.host_str().map(str::to_owned)),
+            ) {
+                (Some(request_host), Some(base_host)) => {
+                    request_host.eq_ignore_ascii_case(&base_host)
+                }
+                _ => true,
+            };
+            headers.insert(
+                "sec-fetch-site".to_owned(),
+                if same_origin {
+                    "same-origin"
+                } else {
+                    "cross-site"
+                }
+                .to_owned(),
+            );
+        }
+        crate::webview::apply_session_headers(&mut headers, request_url);
         headers
     }
 
@@ -949,7 +1340,14 @@ impl DynamicPluginProvider {
             .filter(|(_, mirror)| mirror.enabled)
             .filter(|(_, mirror)| !requested_known || requested.is_some_and(|id| mirror.id == id))
             .collect();
-        enabled.sort_by_key(|(index, mirror)| (validation_rank(mirror.validation_status), *index));
+        enabled.sort_by_key(|(index, mirror)| {
+            let cooling = circuit_breaker::is_in_cooldown(&mirror_circuit_key(manifest, mirror));
+            (
+                u8::from(cooling),
+                validation_rank(mirror.validation_status),
+                *index,
+            )
+        });
         Some(MirrorPlan {
             compatible,
             diagnostics,
@@ -962,6 +1360,7 @@ impl DynamicPluginProvider {
         action: PluginAction,
         mirror: &MirrorConfig,
         context: &TemplateContext,
+        include_all_mirrors: bool,
     ) -> (
         Result<FetchResult>,
         u64,
@@ -992,6 +1391,40 @@ impl DynamicPluginProvider {
             );
         }
 
+        let google_books_cache_key =
+            (action == PluginAction::Search && mirror_is_google_books(mirror)).then(|| {
+                let language = context.language.to_ascii_lowercase();
+                let query = context.query.to_ascii_lowercase();
+                format!(
+                    "google-books:{plugin_id}:{}:{}:{language}|{query}",
+                    mirror.id, context.media_type
+                )
+            });
+        if let Some(cache_key) = &google_books_cache_key {
+            if let Some(mut cached) = self.load_search_cache(cache_key).await {
+                cached.mirror_id = Some(mirror.id.clone());
+                let snippet = Some(format!(
+                    "cache local SQLite: {}",
+                    snippet_300(&cached.raw_body)
+                ));
+                let request_url = mirror
+                    .specs_for(action)
+                    .iter()
+                    .find_map(|spec| {
+                        render_url_template(&spec.url_template, context, plugin_id).ok()
+                    })
+                    .map(|url| url.to_string());
+                return (
+                    Ok(cached),
+                    (started.elapsed().as_millis() as u64).max(1),
+                    Some(200),
+                    had_specs,
+                    request_url,
+                    snippet,
+                );
+            }
+        }
+
         let spec_count = specs.len();
         let mut last_error: Option<MythraError> = None;
         let mut last_empty: Option<FetchResult> = None;
@@ -1005,11 +1438,8 @@ impl DynamicPluginProvider {
                 last_request_url = attempted_url;
             }
             let configured_timeout = spec.min_timeout_ms.unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
-            let timeout_ms = match action {
-                PluginAction::Search => configured_timeout.min(15_000),
-                PluginAction::Chapters | PluginAction::Episodes => configured_timeout.min(15_000),
-                _ => configured_timeout,
-            };
+            let timeout_ms =
+                effective_action_timeout_ms_for(action, configured_timeout, include_all_mirrors);
             let result = self
                 .request_single_endpoint(
                     action,
@@ -1018,15 +1448,21 @@ impl DynamicPluginProvider {
                     timeout_ms,
                     &mirror.headers,
                     mirror.mode,
+                    mirror_is_google_books(mirror),
                 )
                 .await;
             match result {
                 Ok(mut result) if !result_is_empty(&result) || mirror.mode != MirrorMode::Auto => {
                     result.mirror_id = Some(mirror.id.clone());
+                    if let Some(cache_key) = &google_books_cache_key {
+                        if !result_is_empty(&result) {
+                            self.store_search_cache(cache_key, &result).await;
+                        }
+                    }
                     let snippet = Some(snippet_300(&result.raw_body));
                     return (
                         Ok(result),
-                        started.elapsed().as_millis() as u64,
+                        (started.elapsed().as_millis() as u64).max(1),
                         Some(200),
                         had_specs,
                         last_request_url,
@@ -1065,7 +1501,11 @@ impl DynamicPluginProvider {
                 }
             }
         }
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let elapsed_ms = if had_specs {
+            (started.elapsed().as_millis() as u64).max(1)
+        } else {
+            started.elapsed().as_millis() as u64
+        };
         if let Some(empty) = last_empty {
             (
                 Ok(empty),
@@ -1106,31 +1546,137 @@ impl DynamicPluginProvider {
         context: &TemplateContext,
         enabled_mirrors: Vec<(usize, MirrorConfig)>,
         diagnostics: &mut [MirrorDiagnostic],
+        include_all_mirrors: bool,
     ) -> Vec<MirrorFetchOutcome> {
-        let futures = enabled_mirrors
+        let parallel_started = Instant::now();
+        let assigned_indices: Vec<usize> = enabled_mirrors
+            .iter()
+            .filter(|(_, mirror)| mirror.enabled)
+            .map(|(index, _)| *index)
+            .collect();
+        let mirror_timeout_cap_ms =
+            effective_action_timeout_ms_for(action, u64::MAX, include_all_mirrors);
+
+        // Se há pelo menos um espelho saudável (fora de cooldown), espelhos em
+        // cooldown são ignorados nesta consulta. Se todos estiverem em
+        // cooldown, tenta novamente para permitir recuperação automática.
+        // No modo "Testar todos (sem pular)" nenhum espelho habilitado é pulado.
+        let candidates: Vec<(usize, MirrorConfig, String)> = enabled_mirrors
             .into_iter()
             .filter(|(_, mirror)| mirror.enabled)
-            .map(|(compat_index, mirror)| async move {
+            .map(|(index, mirror)| {
+                let key = mirror_circuit_key(&self.manifest, &mirror);
+                (index, mirror, key)
+            })
+            .collect();
+        let any_healthy = candidates
+            .iter()
+            .any(|(_, _, key)| !circuit_breaker::is_in_cooldown(key));
+        let mut active = Vec::with_capacity(candidates.len());
+        for (compat_index, mirror, key) in candidates {
+            if any_healthy && !include_all_mirrors {
+                if let Some(remaining) = circuit_breaker::cooldown_remaining(&key) {
+                    if let Some(slot) = diagnostics.get_mut(compat_index) {
+                        slot.status = "cooldown".to_owned();
+                        slot.elapsed_ms = 0;
+                        slot.http_status = None;
+                        slot.reason = Some(format!(
+                            "Em cooldown ({}) após falhas consecutivas; espelho saudável priorizado",
+                            format_cooldown(remaining)
+                        ));
+                    }
+                    continue;
+                }
+            }
+            active.push((compat_index, mirror, key));
+        }
+
+        let mut futures: FuturesUnordered<_> = active
+            .into_iter()
+            .map(|(compat_index, mirror, circuit_key)| async move {
+                let mirror_started = Instant::now();
                 let (result, elapsed_ms, http_status, had_specs, request_url, response_snippet) =
-                    self.execute_mirror_specs(action, &mirror, context).await;
+                    match tokio::time::timeout(
+                        Duration::from_millis(mirror_timeout_cap_ms),
+                        self.execute_mirror_specs(action, &mirror, context, include_all_mirrors),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(_) => (
+                            Err(MythraError::Upstream(format!(
+                                "espelho '{}' excedeu o timeout de {} ms",
+                                mirror.id, mirror_timeout_cap_ms
+                            ))),
+                            (mirror_started.elapsed().as_millis() as u64).max(1),
+                            None,
+                            true,
+                            None,
+                            Some(format!("timeout de {} ms", mirror_timeout_cap_ms)),
+                        ),
+                    };
                 MirrorFetchOutcome {
                     compat_index,
+                    circuit_key,
                     mirror_name: mirror.name.clone(),
                     validation_status: mirror.validation_status,
                     allow_unsandboxed: mirror.allow_unsandboxed,
                     mirror_mode: mirror.mode,
                     result,
-                    elapsed_ms,
+                    elapsed_ms: elapsed_ms.max(1),
                     http_status,
                     had_specs,
                     request_url,
                     response_snippet,
                 }
-            });
-        let outcomes = join_all(futures).await;
+            })
+            .collect();
+
+        // Coleta em streaming: assim que um espelho saudável responde, espera
+        // apenas uma janela curta de graça para agregar os demais saudáveis que
+        // já estão quase prontos; espelhos lentos/travados são cancelados sem
+        // consumir o timeout máximo.
+        let mut outcomes: Vec<MirrorFetchOutcome> = Vec::new();
+        let mut completed: HashSet<usize> = HashSet::new();
+        let mut grace_deadline: Option<Instant> = None;
+        loop {
+            let next = match grace_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        outcome = futures.next() => outcome,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+                    }
+                }
+                None => futures.next().await,
+            };
+            let Some(outcome) = next else {
+                break;
+            };
+            completed.insert(outcome.compat_index);
+            let viable = match &outcome.result {
+                Ok(result) => !result_is_empty(result) || outcome.mirror_mode != MirrorMode::Auto,
+                Err(_) => false,
+            };
+            outcomes.push(outcome);
+            if viable && !include_all_mirrors && grace_deadline.is_none() {
+                grace_deadline =
+                    Some(Instant::now() + Duration::from_millis(PARALLEL_MIRROR_GRACE_MS));
+            }
+        }
+        for outcome in &outcomes {
+            record_mirror_circuit_outcome(&outcome.circuit_key, &outcome.result);
+        }
+        outcomes.sort_by_key(|outcome| {
+            (
+                validation_rank(outcome.validation_status),
+                outcome.compat_index,
+            )
+        });
+
         for outcome in &outcomes {
             if let Some(slot) = diagnostics.get_mut(outcome.compat_index) {
-                slot.elapsed_ms = outcome.elapsed_ms;
+                slot.elapsed_ms = outcome.elapsed_ms.max(1);
                 slot.http_status = outcome.http_status;
                 slot.request_url = outcome.request_url.clone();
                 slot.response_snippet = outcome.response_snippet.clone();
@@ -1157,6 +1703,23 @@ impl DynamicPluginProvider {
                             diagnostic_reason(error)
                         });
                     }
+                }
+            }
+        }
+
+        let elapsed_ms = (parallel_started.elapsed().as_millis() as u64).max(1);
+        for index in assigned_indices {
+            if completed.contains(&index) {
+                continue;
+            }
+            if let Some(slot) = diagnostics.get_mut(index) {
+                if slot.status == "pending" {
+                    slot.status = "skipped".to_owned();
+                    slot.elapsed_ms = elapsed_ms;
+                    slot.http_status = None;
+                    slot.reason = Some(
+                        "Não aguardado: outro espelho já retornou resultado válido".to_owned(),
+                    );
                 }
             }
         }
@@ -1228,7 +1791,13 @@ impl DynamicPluginProvider {
             }
 
             let mut outcomes = self
-                .execute_mirrors_parallel(action, context, enabled_mirrors, &mut diagnostics)
+                .execute_mirrors_parallel(
+                    action,
+                    context,
+                    enabled_mirrors,
+                    &mut diagnostics,
+                    options.include_all_mirrors(),
+                )
                 .await;
             outcomes.sort_by_key(|outcome| {
                 (
@@ -1301,11 +1870,7 @@ impl DynamicPluginProvider {
                 .min_timeout_ms
                 .or(default_timeout_ms)
                 .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
-            let timeout_ms = match action {
-                PluginAction::Search => configured_timeout.min(15_000),
-                PluginAction::Chapters | PluginAction::Episodes => configured_timeout.min(15_000),
-                _ => configured_timeout,
-            };
+            let timeout_ms = effective_action_timeout_ms(action, configured_timeout);
             match self
                 .request_single_endpoint(
                     action,
@@ -1314,6 +1879,7 @@ impl DynamicPluginProvider {
                     timeout_ms,
                     &empty_mirror_headers,
                     MirrorMode::Auto,
+                    false,
                 )
                 .await
             {
@@ -1409,20 +1975,135 @@ impl DynamicPluginProvider {
             .into_iter()
             .filter(|(_, mirror)| mirror.enabled)
             .partition(|(_, mirror)| mirror.id.eq_ignore_ascii_case("kairou"));
+        let other_healthy_exists = other_mirrors.iter().any(|(_, mirror)| {
+            let key = mirror_circuit_key(&self.manifest, mirror);
+            !circuit_breaker::is_in_cooldown(&key)
+        });
+
+        // Kairou roda em tarefa própria (paralelo com os demais espelhos) e
+        // com timeout curto/configurável. A latência só é medida depois do
+        // await completo, nunca antes da requisição.
+        let mut kairou_tasks = Vec::new();
+        let include_all_mirrors = options.include_all_mirrors();
         for (compat_index, mirror) in kairou_mirrors {
-            let started = Instant::now();
-            let url = mirror
+            let circuit_key = mirror_circuit_key(&self.manifest, &mirror);
+            if other_healthy_exists && !include_all_mirrors {
+                if let Some(remaining) = circuit_breaker::cooldown_remaining(&circuit_key) {
+                    if let Some(slot) = diagnostics.get_mut(compat_index) {
+                        slot.status = "cooldown".to_owned();
+                        slot.elapsed_ms = 0;
+                        slot.http_status = None;
+                        slot.reason = Some(format!(
+                            "Em cooldown ({}) após falhas consecutivas; espelho saudável priorizado",
+                            format_cooldown(remaining)
+                        ));
+                    }
+                    continue;
+                }
+            }
+            let specs: Vec<SingleEndpointSpec> = mirror
                 .specs_for(action)
                 .into_iter()
                 .filter(|spec| spec_matches_context(&spec.url_template, context))
+                .collect();
+            let url = specs
+                .iter()
                 .find_map(|spec| render_url_template(&spec.url_template, context, plugin_id).ok())
                 .map(|url| url.to_string())
                 .unwrap_or_else(|| fallback_kairou_url(context));
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            match crate::kairou::fetch_streams(&self.client, &url, mirror.allow_unsandboxed).await {
+            let configured_timeout = specs
+                .iter()
+                .filter_map(|spec| spec.min_timeout_ms)
+                .min()
+                .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_MS);
+            let timeout_ms =
+                effective_action_timeout_ms_for(action, configured_timeout, include_all_mirrors);
+            let client = self.client.clone();
+            let request_url = url.clone();
+            let allow_unsandboxed = mirror.allow_unsandboxed;
+            let started = Instant::now();
+            let handle = tokio::spawn(async move {
+                match tokio::time::timeout(
+                    Duration::from_millis(timeout_ms.max(1)),
+                    crate::kairou::fetch_streams(
+                        &client,
+                        &request_url,
+                        allow_unsandboxed,
+                        timeout_ms,
+                    ),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(MythraError::Upstream(format!(
+                        "Kairou nativo excedeu o timeout de {timeout_ms} ms"
+                    ))),
+                }
+            });
+            kairou_tasks.push((compat_index, url, started, timeout_ms, handle, circuit_key));
+        }
+
+        let outcomes = if other_mirrors.is_empty() {
+            Vec::new()
+        } else {
+            self.execute_mirrors_parallel(
+                action,
+                context,
+                other_mirrors,
+                &mut diagnostics,
+                include_all_mirrors,
+            )
+            .await
+        };
+        let other_has_viable = outcomes.iter().any(|outcome| match &outcome.result {
+            Ok(result) => !result_is_empty(result) || outcome.mirror_mode != MirrorMode::Auto,
+            Err(_) => false,
+        });
+
+        for (compat_index, url, started, _timeout_ms, handle, circuit_key) in kairou_tasks {
+            if !include_all_mirrors && other_has_viable && !handle.is_finished() {
+                handle.abort();
+                let elapsed_ms = (started.elapsed().as_millis() as u64).max(1);
+                if let Some(slot) = diagnostics.get_mut(compat_index) {
+                    slot.status = "skipped".to_owned();
+                    slot.elapsed_ms = elapsed_ms;
+                    slot.http_status = None;
+                    slot.reason = Some(
+                        "Não aguardado: outro espelho já retornou resultado válido".to_owned(),
+                    );
+                    slot.request_url = Some(url);
+                }
+                continue;
+            }
+            let result = match handle.await {
+                Ok(result) => result,
+                Err(join_error) => Err(MythraError::Upstream(format!(
+                    "Kairou nativo: tarefa interrompida: {join_error}"
+                ))),
+            };
+            match &result {
+                Ok(_) => circuit_breaker::record_success(&circuit_key),
+                Err(error) => {
+                    if let Some(kind) = classify_mirror_failure(error) {
+                        if circuit_breaker::record_failure(&circuit_key, kind) {
+                            tracing::info!(
+                                circuit = %circuit_key,
+                                failure = kind.as_str(),
+                                "circuit breaker aberto: espelho entrou em cooldown"
+                            );
+                        }
+                    }
+                }
+            }
+            match result {
                 Ok(fetched) => {
                     let streams = fetched.streams;
                     let count = streams.len();
+                    // Medido sempre depois do await completo (inclui PoW/retries);
+                    // fallback para totalLatencyMs apenas se o relógio local marcar 0 ms.
+                    let raw_elapsed_ms = started.elapsed().as_millis() as u64;
+                    let elapsed_ms =
+                        kairou_resolved_elapsed_ms(raw_elapsed_ms, fetched.reported_latency_ms);
                     if let Some(slot) = diagnostics.get_mut(compat_index) {
                         slot.status = "ok".to_owned();
                         slot.elapsed_ms = elapsed_ms;
@@ -1438,6 +2119,7 @@ impl DynamicPluginProvider {
                     }
                 }
                 Err(error) => {
+                    let elapsed_ms = (started.elapsed().as_millis() as u64).max(1);
                     if let Some(slot) = diagnostics.get_mut(compat_index) {
                         slot.status = "failed".to_owned();
                         slot.elapsed_ms = elapsed_ms;
@@ -1452,13 +2134,6 @@ impl DynamicPluginProvider {
                 }
             }
         }
-        if other_mirrors.is_empty() && !all_streams.is_empty() {
-            store_diagnostics(plugin_id, action, &diagnostics);
-            return Ok(all_streams);
-        }
-        let outcomes = self
-            .execute_mirrors_parallel(action, context, other_mirrors, &mut diagnostics)
-            .await;
         for outcome in outcomes {
             match outcome.result {
                 Ok(fetch_result) => {
@@ -1544,6 +2219,7 @@ impl DynamicPluginProvider {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_single_endpoint(
         &self,
         action: PluginAction,
@@ -1552,60 +2228,79 @@ impl DynamicPluginProvider {
         timeout_ms: u64,
         mirror_headers: &HashMap<String, String>,
         mirror_mode: MirrorMode,
+        is_google_books_mirror: bool,
     ) -> Result<FetchResult> {
         let manifest = &self.manifest;
         let plugin_id = manifest.id.as_str();
-        let url = render_url_template(&spec.url_template, context, plugin_id)?;
+        let mut request_url = render_url_template(&spec.url_template, context, plugin_id)?;
+        let is_google_books = is_google_books_mirror || is_google_books_url(&request_url);
+        if is_google_books {
+            let has_key = request_url
+                .query_pairs()
+                .any(|(name, _)| name.eq_ignore_ascii_case("key"));
+            if !has_key {
+                let api_key = self
+                    .google_books_api_key
+                    .clone()
+                    .or_else(google_books_api_key);
+                if let Some(api_key) = api_key {
+                    request_url.query_pairs_mut().append_pair("key", &api_key);
+                }
+            }
+        }
         let method = match spec.method {
             HttpMethod::Get => Method::GET,
             HttpMethod::Post => Method::POST,
         };
-        let effective_headers = self.effective_headers(&spec.headers, mirror_headers, &url);
-        let mut header_pairs: Vec<(HeaderName, HeaderValue)> = Vec::new();
-        for (name, value) in &effective_headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                MythraError::Config(format!(
-                    "plugin '{plugin_id}': header efetivo inválido '{name}': {error}"
-                ))
-            })?;
-            let header_value = HeaderValue::from_str(value).map_err(|error| {
-                MythraError::Config(format!(
-                    "plugin '{plugin_id}': valor inválido para header '{name}': {error}"
-                ))
-            })?;
-            header_pairs.push((header_name, header_value));
-        }
         let body_payload = if spec.method == HttpMethod::Post {
-            if let Some(body_template) = &spec.body_template {
-                if !effective_headers.contains_key("content-type") {
-                    header_pairs.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
+            match &spec.body_template {
+                Some(body_template) => {
+                    Some(render_body_template(body_template, context, plugin_id)?)
                 }
-                Some(render_body_template(body_template, context, plugin_id)?)
-            } else {
-                None
+                None => None,
             }
         } else {
             None
         };
-        let is_kairou = crate::kairou::is_kairou_url(&url);
-
-        let mut kairou_retry_available = is_kairou;
-        let response = loop {
+        let expects_json = matches!(spec.extractor, ExtractorRule::JsonPath { .. })
+            && !matches!(mirror_mode, MirrorMode::Embed | MirrorMode::Stremio);
+        let mut kairou_retry_available = crate::kairou::is_kairou_url(&request_url);
+        let mut webview_attempted = false;
+        let kairou_url = kairou_retry_available;
+        let mut google_books_429_attempts = 0u32;
+        let (body, base_url, effective_headers) = loop {
+            let effective_headers =
+                self.effective_headers(&spec.headers, mirror_headers, &request_url);
+            let mut header_pairs: Vec<(HeaderName, HeaderValue)> = Vec::new();
+            for (name, value) in &effective_headers {
+                let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                    MythraError::Config(format!(
+                        "plugin '{plugin_id}': header efetivo inválido '{name}': {error}"
+                    ))
+                })?;
+                let header_value = HeaderValue::from_str(value).map_err(|error| {
+                    MythraError::Config(format!(
+                        "plugin '{plugin_id}': valor inválido para header '{name}': {error}"
+                    ))
+                })?;
+                header_pairs.push((header_name, header_value));
+            }
+            if body_payload.is_some() && !effective_headers.contains_key("content-type") {
+                header_pairs.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
+            }
             let mut request = self
                 .request_client()
-                .request(method.clone(), url.clone())
-                .timeout(Duration::from_millis(timeout_ms));
+                .request(method.clone(), request_url.clone())
+                .timeout(Duration::from_millis(timeout_ms.max(1)));
             for (header_name, header_value) in &header_pairs {
                 request = request.header(header_name.clone(), header_value.clone());
-            }
-            if !effective_headers.contains_key("accept") {
-                request = request.header(ACCEPT, "application/json, text/html;q=0.9, */*;q=0.8");
             }
             if let Some(body) = &body_payload {
                 request = request.body(body.clone());
             }
+            let is_kairou = crate::kairou::is_kairou_url(&request_url);
             if is_kairou {
-                let cookie = crate::kairou::ensure_session(&self.client).await?;
+                let cookie = crate::kairou::ensure_session(&self.client, timeout_ms).await?;
                 request = request.header(COOKIE, cookie);
             }
             let response = request.send().await.map_err(|error| {
@@ -1614,7 +2309,28 @@ impl DynamicPluginProvider {
                     action.as_str()
                 ))
             })?;
-            if kairou_retry_available && response.status() == reqwest::StatusCode::FORBIDDEN {
+            let status = response.status();
+            if is_google_books
+                && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && google_books_429_attempts + 1 < GOOGLE_BOOKS_MAX_ATTEMPTS
+            {
+                let delay = parse_retry_after_ms(response.headers())
+                    .map(Duration::from_millis)
+                    .unwrap_or_else(|| {
+                        Duration::from_millis(google_books_backoff_ms(google_books_429_attempts))
+                    });
+                drop(response);
+                google_books_429_attempts += 1;
+                tracing::debug!(
+                    plugin = %plugin_id,
+                    attempt = google_books_429_attempts,
+                    delay_ms = delay.as_millis() as u64,
+                    "Google Books retornou HTTP 429; aplicando exponential backoff"
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if kairou_retry_available && status == reqwest::StatusCode::FORBIDDEN {
                 kairou_retry_available = false;
                 crate::kairou::invalidate_session().await;
                 tracing::debug!(
@@ -1623,39 +2339,187 @@ impl DynamicPluginProvider {
                 );
                 continue;
             }
-            break response;
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = read_body_limited(response, MAX_ERROR_SNIPPET_BYTES, plugin_id)
-                .await
-                .unwrap_or_default();
-            let snippet: String = String::from_utf8_lossy(&body).chars().take(240).collect();
-            return Err(MythraError::UpstreamStatus {
-                provider: plugin_id.to_owned(),
-                status: status.as_u16(),
-                message: format!(
-                    "endpoint '{}': {}",
-                    action.as_str(),
-                    if snippet.trim().is_empty() {
-                        "corpo vazio".to_owned()
-                    } else {
-                        snippet
+            let response_headers = response.headers().clone();
+            let final_url = response.url().clone();
+            if !status.is_success() {
+                let error_body = read_body_limited(response, MAX_ERROR_SNIPPET_BYTES, plugin_id)
+                    .await
+                    .unwrap_or_default();
+                let snippet: String = String::from_utf8_lossy(&error_body)
+                    .chars()
+                    .take(240)
+                    .collect();
+                let issue = classify_response_issue(
+                    Some(status.as_u16()),
+                    &response_headers,
+                    &error_body,
+                    expects_json,
+                );
+                let allows_webview = matches!(
+                    issue,
+                    Some(ChallengeKind::Cloudflare) | Some(ChallengeKind::HttpBlocked(403 | 429))
+                );
+                if allows_webview && !webview_attempted && !kairou_url && !is_google_books {
+                    webview_attempted = true;
+                    if let Some(fallback) = self
+                        .try_webview_fallback(&request_url, issue.unwrap(), timeout_ms)
+                        .await
+                    {
+                        webview::remember_webview_session(request_url.as_str(), &fallback);
+                        if action == PluginAction::Streams {
+                            if let Some(embed_url) = fallback
+                                .embed_url
+                                .as_deref()
+                                .and_then(|value| Url::parse(value).ok())
+                                .filter(|url| {
+                                    matches!(url.scheme(), "http" | "https")
+                                        && url.host_str().is_some()
+                                })
+                            {
+                                let mut record = HashMap::new();
+                                record.insert("url".to_owned(), embed_url.to_string());
+                                record.insert("quality".to_owned(), "auto".to_owned());
+                                return Ok(FetchResult {
+                                    records: vec![record],
+                                    base_url: embed_url,
+                                    raw_body: String::new(),
+                                    headers: effective_headers,
+                                    mirror_mode,
+                                    mirror_id: None,
+                                });
+                            }
+                        }
+                        if let Some(html) =
+                            fallback.html.clone().filter(|html| !html.trim().is_empty())
+                        {
+                            let resolved_url = fallback
+                                .final_url
+                                .as_deref()
+                                .and_then(|value| Url::parse(value).ok())
+                                .unwrap_or_else(|| request_url.clone());
+                            break (html.into_bytes(), resolved_url, effective_headers);
+                        }
+                        if let Some(next) = fallback
+                            .final_url
+                            .as_deref()
+                            .and_then(|value| Url::parse(value).ok())
+                        {
+                            if matches!(next.scheme(), "http" | "https")
+                                && next.host_str().is_some()
+                                && next != request_url
+                            {
+                                request_url = next;
+                            }
+                        }
+                        continue;
                     }
-                ),
-            });
-        }
-
-        let response_headers = response.headers().clone();
-        let base_url = response.url().clone();
-        let body = read_body_limited(response, MAX_PLUGIN_RESPONSE_BYTES, plugin_id).await?;
-        if looks_like_challenge(&response_headers, &body) {
-            return Err(MythraError::InvalidResponse(format!(
-                "plugin '{plugin_id}': endpoint '{}' retornou página de desafio/Cloudflare",
-                action.as_str()
-            )));
-        }
+                }
+                let detail = match issue {
+                    Some(kind) => format!(
+                        "{}: {}",
+                        kind.label(),
+                        if snippet.trim().is_empty() {
+                            "corpo vazio".to_owned()
+                        } else {
+                            snippet
+                        }
+                    ),
+                    None => {
+                        if snippet.trim().is_empty() {
+                            "corpo vazio".to_owned()
+                        } else {
+                            snippet
+                        }
+                    }
+                };
+                return Err(MythraError::UpstreamStatus {
+                    provider: plugin_id.to_owned(),
+                    status: status.as_u16(),
+                    message: format!("endpoint '{}': {detail}", action.as_str()),
+                });
+            }
+            let mut response_body =
+                read_body_limited(response, MAX_PLUGIN_RESPONSE_BYTES, plugin_id).await?;
+            if action == PluginAction::Search {
+                let filtered = filter_book_search_body(&response_body);
+                if filtered != response_body {
+                    response_body = filtered;
+                }
+            }
+            if let Some(issue) = classify_response_issue(
+                Some(status.as_u16()),
+                &response_headers,
+                &response_body,
+                expects_json,
+            ) {
+                if matches!(issue, ChallengeKind::Cloudflare) && !webview_attempted {
+                    webview_attempted = true;
+                    if let Some(fallback) = self
+                        .try_webview_fallback(&request_url, issue, timeout_ms)
+                        .await
+                    {
+                        webview::remember_webview_session(request_url.as_str(), &fallback);
+                        if action == PluginAction::Streams {
+                            if let Some(embed_url) = fallback
+                                .embed_url
+                                .as_deref()
+                                .and_then(|value| Url::parse(value).ok())
+                                .filter(|url| {
+                                    matches!(url.scheme(), "http" | "https")
+                                        && url.host_str().is_some()
+                                })
+                            {
+                                let mut record = HashMap::new();
+                                record.insert("url".to_owned(), embed_url.to_string());
+                                record.insert("quality".to_owned(), "auto".to_owned());
+                                return Ok(FetchResult {
+                                    records: vec![record],
+                                    base_url: embed_url,
+                                    raw_body: String::new(),
+                                    headers: effective_headers,
+                                    mirror_mode,
+                                    mirror_id: None,
+                                });
+                            }
+                        }
+                        if let Some(html) =
+                            fallback.html.clone().filter(|html| !html.trim().is_empty())
+                        {
+                            let resolved_url = fallback
+                                .final_url
+                                .as_deref()
+                                .and_then(|value| Url::parse(value).ok())
+                                .unwrap_or_else(|| request_url.clone());
+                            break (html.into_bytes(), resolved_url, effective_headers);
+                        }
+                        if let Some(next) = fallback
+                            .final_url
+                            .as_deref()
+                            .and_then(|value| Url::parse(value).ok())
+                        {
+                            if matches!(next.scheme(), "http" | "https")
+                                && next.host_str().is_some()
+                                && next != request_url
+                            {
+                                request_url = next;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if matches!(issue, ChallengeKind::UnexpectedHtml) {
+                    return Err(MythraError::InvalidResponse(format!(
+                        "plugin '{plugin_id}': endpoint '{}' retornou HTML inesperado em endpoint JSON",
+                        action.as_str()
+                    )));
+                }
+                return Err(MythraError::InvalidResponse(format!(
+                    "plugin '{plugin_id}': endpoint '{}' retornou página de desafio/Cloudflare",
+                    action.as_str()
+                )));
+            }
+            break (response_body, final_url, effective_headers);
+        };
         let raw_body = String::from_utf8_lossy(&body).into_owned();
 
         let extraction = match &spec.extractor {
@@ -1722,6 +2586,43 @@ impl DynamicPluginProvider {
         })
     }
 
+    async fn try_webview_fallback(
+        &self,
+        url: &Url,
+        issue: ChallengeKind,
+        timeout_ms: u64,
+    ) -> Option<WebViewFallbackResult> {
+        if !webview::has_webview_fallback()
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+        {
+            return None;
+        }
+        let fallback_timeout = timeout_ms.clamp(1_000, 6_000);
+        let result = webview::resolve_with_webview(WebViewFallbackRequest {
+            url: url.to_string(),
+            reason: issue.code().to_owned(),
+            timeout_ms: fallback_timeout,
+        })
+        .await?;
+        if result.cookies.is_empty()
+            && result.user_agent.is_none()
+            && result.final_url.is_none()
+            && result.embed_url.is_none()
+            && result.html.is_none()
+        {
+            return None;
+        }
+        tracing::info!(
+            plugin = %self.manifest.id,
+            url = %url,
+            reason = issue.code(),
+            cookies = result.cookies.len(),
+            "fallback de WebView resolveu/coletou sessão para o desafio"
+        );
+        Some(result)
+    }
+
     async fn execute_search(
         &self,
         query: &str,
@@ -1738,12 +2639,20 @@ impl DynamicPluginProvider {
         if !self.manifest.supports_media_type(media_type) {
             return Ok(Vec::new());
         }
+        let effective_media_type =
+            media_type.unwrap_or_else(|| self.manifest.fallback_media_type());
+        let normalized_query = normalize_search_query(query);
+        if normalized_query.is_empty() {
+            return Err(MythraError::InvalidInput(
+                "a consulta de busca não pode ser vazia".to_owned(),
+            ));
+        }
         let runtime = RuntimeContext {
-            media_type: Some(media_type.unwrap_or_else(|| self.manifest.fallback_media_type())),
+            media_type: Some(effective_media_type),
             ..RuntimeContext::default()
         };
         let mut context = TemplateContext::new(
-            query,
+            &normalized_query,
             "",
             "",
             "",
@@ -1756,6 +2665,8 @@ impl DynamicPluginProvider {
         let result = self
             .request_endpoint(PluginAction::Search, &context, options)
             .await?;
+        // A busca textual acima pode ter usado múltiplos espelhos; o resultado
+        // consolidado mantém os registros e o espelho de origem em `mirror_id`.
 
         let mut items: Vec<MediaItem> = result
             .records
@@ -2358,87 +3269,219 @@ impl DynamicPluginProvider {
         timeout_ms: u64,
     ) -> Result<(Url, Option<String>, String)> {
         let plugin_id = self.manifest.id.as_str();
-        let mut effective_headers: HashMap<String, String> = headers
-            .iter()
-            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.clone()))
-            .collect();
-        if !effective_headers.contains_key("user-agent") {
-            effective_headers.insert("user-agent".to_owned(), BROWSER_USER_AGENT.to_owned());
-        }
-        if !effective_headers.contains_key("referer") {
-            if let Some(host) = url.host_str() {
-                let origin = match url.port() {
-                    Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
-                    None => format!("{}://{}", url.scheme(), host),
+        let request_timeout = timeout_ms.max(1);
+        let mut request_url = url.clone();
+        let mut webview_attempted = false;
+        loop {
+            let mut effective_headers: HashMap<String, String> = headers
+                .iter()
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.clone()))
+                .collect();
+            if !effective_headers.contains_key("user-agent") {
+                effective_headers.insert("user-agent".to_owned(), BROWSER_USER_AGENT.to_owned());
+            }
+            if !effective_headers.contains_key("accept-language") {
+                effective_headers.insert(
+                    "accept-language".to_owned(),
+                    ACCEPT_LANGUAGE_PT_BR.to_owned(),
+                );
+            }
+            if !effective_headers.contains_key("sec-fetch-mode") {
+                effective_headers.insert("sec-fetch-mode".to_owned(), "navigate".to_owned());
+            }
+            if !effective_headers.contains_key("sec-fetch-dest") {
+                effective_headers.insert("sec-fetch-dest".to_owned(), "document".to_owned());
+            }
+            if !effective_headers.contains_key("sec-fetch-site") {
+                effective_headers.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+            }
+            if let Some(host) = request_url.host_str() {
+                let origin = match request_url.port() {
+                    Some(port) => format!("{}://{}:{}", request_url.scheme(), host, port),
+                    None => format!("{}://{}", request_url.scheme(), host),
                 };
-                effective_headers.insert("referer".to_owned(), format!("{origin}/"));
+                if !effective_headers.contains_key("referer") {
+                    effective_headers.insert("referer".to_owned(), format!("{origin}/"));
+                }
+                if !effective_headers.contains_key("origin") {
+                    effective_headers.insert("origin".to_owned(), origin);
+                }
             }
-        }
-        let mut request = self
-            .request_client()
-            .get(url.clone())
-            .timeout(Duration::from_millis(timeout_ms.max(1)));
-        for (name, value) in &effective_headers {
-            if name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("content-type") {
-                continue;
+            webview::apply_session_headers(&mut effective_headers, &request_url);
+            let mut request = self
+                .request_client()
+                .get(request_url.clone())
+                .timeout(Duration::from_millis(request_timeout));
+            for (name, value) in &effective_headers {
+                if name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("content-type")
+                {
+                    continue;
+                }
+                let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                    MythraError::Config(format!(
+                        "plugin '{plugin_id}': header inválido '{name}': {error}"
+                    ))
+                })?;
+                let header_value = HeaderValue::from_str(value).map_err(|error| {
+                    MythraError::Config(format!(
+                        "plugin '{plugin_id}': valor inválido para header '{name}': {error}"
+                    ))
+                })?;
+                request = request.header(header_name, header_value);
             }
-            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                MythraError::Config(format!(
-                    "plugin '{plugin_id}': header inválido '{name}': {error}"
-                ))
-            })?;
-            let header_value = HeaderValue::from_str(value).map_err(|error| {
-                MythraError::Config(format!(
-                    "plugin '{plugin_id}': valor inválido para header '{name}': {error}"
-                ))
-            })?;
-            request = request.header(header_name, header_value);
-        }
-        request = request.header(
-            ACCEPT,
-            "text/html, application/xhtml+xml, application/json;q=0.9, */*;q=0.8",
-        );
+            request = request.header(
+                ACCEPT,
+                "text/html, application/xhtml+xml, application/json;q=0.9, */*;q=0.8",
+            );
 
-        let response = request.send().await.map_err(|error| {
-            MythraError::Upstream(format!(
-                "plugin '{plugin_id}': falha ao carregar página/embed '{url}': {error}"
-            ))
-        })?;
-        let status = response.status();
-        let final_url = response.url().clone();
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        if !status.is_success() {
-            let body = read_body_limited(response, MAX_ERROR_SNIPPET_BYTES, plugin_id)
-                .await
-                .unwrap_or_default();
-            let snippet: String = String::from_utf8_lossy(&body).chars().take(200).collect();
-            return Err(MythraError::UpstreamStatus {
-                provider: plugin_id.to_owned(),
-                status: status.as_u16(),
-                message: format!(
-                    "etapa embed/player '{}': {}",
-                    final_url,
-                    if snippet.trim().is_empty() {
-                        "corpo vazio".to_owned()
-                    } else {
-                        snippet
+            let response = request.send().await.map_err(|error| {
+                MythraError::Upstream(format!(
+                    "plugin '{plugin_id}': falha ao carregar página/embed '{request_url}': {error}"
+                ))
+            })?;
+            let status = response.status();
+            let final_url = response.url().clone();
+            let response_headers = response.headers().clone();
+            if !status.is_success() {
+                let body = read_body_limited(response, MAX_ERROR_SNIPPET_BYTES, plugin_id)
+                    .await
+                    .unwrap_or_default();
+                let snippet: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+                let issue =
+                    classify_response_issue(Some(status.as_u16()), &response_headers, &body, false);
+                let allows_webview = matches!(
+                    issue,
+                    Some(ChallengeKind::Cloudflare) | Some(ChallengeKind::HttpBlocked(403 | 429))
+                );
+                if allows_webview && !webview_attempted {
+                    webview_attempted = true;
+                    if let Some(fallback) = self
+                        .try_webview_fallback(&final_url, issue.unwrap(), request_timeout)
+                        .await
+                    {
+                        webview::remember_webview_session(request_url.as_str(), &fallback);
+                        if let Some(html) =
+                            fallback.html.clone().filter(|html| !html.trim().is_empty())
+                        {
+                            let resolved_url = fallback
+                                .final_url
+                                .as_deref()
+                                .and_then(|value| Url::parse(value).ok())
+                                .unwrap_or(final_url);
+                            return Ok((resolved_url, Some("text/html".to_owned()), html));
+                        }
+                        if let Some(embed_url) = fallback
+                            .embed_url
+                            .as_deref()
+                            .and_then(|value| Url::parse(value).ok())
+                            .filter(|url| {
+                                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                            })
+                        {
+                            let html = format!(
+                                "<!doctype html><html><body><video src=\"{embed_url}\"></video></body></html>"
+                            );
+                            return Ok((embed_url, Some("text/html".to_owned()), html));
+                        }
+                        if let Some(next) = fallback
+                            .final_url
+                            .as_deref()
+                            .and_then(|value| Url::parse(value).ok())
+                        {
+                            if matches!(next.scheme(), "http" | "https")
+                                && next.host_str().is_some()
+                                && next != request_url
+                            {
+                                request_url = next;
+                            }
+                        }
+                        continue;
                     }
-                ),
-            });
+                }
+                let detail = match issue {
+                    Some(kind) => format!(
+                        "{}: {}",
+                        kind.label(),
+                        if snippet.trim().is_empty() {
+                            "corpo vazio".to_owned()
+                        } else {
+                            snippet
+                        }
+                    ),
+                    None => {
+                        if snippet.trim().is_empty() {
+                            "corpo vazio".to_owned()
+                        } else {
+                            snippet
+                        }
+                    }
+                };
+                return Err(MythraError::UpstreamStatus {
+                    provider: plugin_id.to_owned(),
+                    status: status.as_u16(),
+                    message: format!("etapa embed/player '{final_url}': {detail}"),
+                });
+            }
+            let content_type = response_headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = read_body_limited(response, MAX_PLUGIN_RESPONSE_BYTES, plugin_id).await?;
+            if let Some(issue) =
+                classify_response_issue(Some(status.as_u16()), &response_headers, &body, false)
+            {
+                if matches!(issue, ChallengeKind::Cloudflare) && !webview_attempted {
+                    webview_attempted = true;
+                    if let Some(fallback) = self
+                        .try_webview_fallback(&final_url, issue, request_timeout)
+                        .await
+                    {
+                        webview::remember_webview_session(request_url.as_str(), &fallback);
+                        if let Some(html) =
+                            fallback.html.clone().filter(|html| !html.trim().is_empty())
+                        {
+                            let resolved_url = fallback
+                                .final_url
+                                .as_deref()
+                                .and_then(|value| Url::parse(value).ok())
+                                .unwrap_or(final_url);
+                            return Ok((resolved_url, Some("text/html".to_owned()), html));
+                        }
+                        if let Some(embed_url) = fallback
+                            .embed_url
+                            .as_deref()
+                            .and_then(|value| Url::parse(value).ok())
+                            .filter(|url| {
+                                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                            })
+                        {
+                            let html = format!(
+                                "<!doctype html><html><body><video src=\"{embed_url}\"></video></body></html>"
+                            );
+                            return Ok((embed_url, Some("text/html".to_owned()), html));
+                        }
+                        if let Some(next) = fallback
+                            .final_url
+                            .as_deref()
+                            .and_then(|value| Url::parse(value).ok())
+                        {
+                            if matches!(next.scheme(), "http" | "https")
+                                && next.host_str().is_some()
+                                && next != request_url
+                            {
+                                request_url = next;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                return Err(MythraError::InvalidResponse(format!(
+                    "plugin '{plugin_id}': página/embed '{final_url}' retornou desafio/Cloudflare"
+                )));
+            }
+            let text = String::from_utf8_lossy(&body).into_owned();
+            return Ok((final_url, content_type, text));
         }
-        let response_headers = response.headers().clone();
-        let body = read_body_limited(response, MAX_PLUGIN_RESPONSE_BYTES, plugin_id).await?;
-        if looks_like_challenge(&response_headers, &body) {
-            return Err(MythraError::InvalidResponse(format!(
-                "plugin '{plugin_id}': página/embed '{final_url}' retornou desafio/Cloudflare"
-            )));
-        }
-        let text = String::from_utf8_lossy(&body).into_owned();
-        Ok((final_url, content_type, text))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2573,15 +3616,15 @@ impl DynamicPluginProvider {
         for raw in std::iter::once(runtime.title.as_deref().unwrap_or(""))
             .chain(runtime.alternative_titles.iter().map(String::as_str))
         {
-            let trimmed = raw.trim();
+            let trimmed = normalize_search_query(raw);
             if trimmed.is_empty()
                 || queries
                     .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                    .any(|existing| existing.eq_ignore_ascii_case(&trimmed))
             {
                 continue;
             }
-            queries.push(trimmed.to_owned());
+            queries.push(trimmed);
         }
         if queries.is_empty() {
             return None;
@@ -3048,6 +4091,7 @@ struct MirrorPlan {
 #[derive(Debug)]
 struct MirrorFetchOutcome {
     compat_index: usize,
+    circuit_key: String,
     mirror_name: String,
     validation_status: ValidationStatus,
     allow_unsandboxed: bool,
@@ -3181,6 +4225,9 @@ fn infer_reading_mirror(
                 || is_md5_hex(context.media_id.trim())
             {
                 return pick(Some("libgen"), Some("libgen"));
+            }
+            if joined.contains("gutendex") || joined.contains("gutenberg") {
+                return pick(Some("gutendex"), Some("gutendex.com"));
             }
             if joined.contains("/ebooks/") || joined.contains("standardebooks") {
                 return pick(Some("standardebooks"), Some("standardebooks.org"));
@@ -3379,8 +4426,9 @@ fn looks_like_valid_embed_html(text: &str) -> bool {
         "just a moment",
         "cf-chl",
         "cf_chl",
+        "cf-browser-verification",
         "challenge-platform",
-        "attention required! | cloudflare",
+        "attention required",
         "checking your browser before accessing",
         "enable javascript and cookies to continue",
         "ddos protection by cloudflare",
@@ -3698,20 +4746,41 @@ fn result_is_empty(result: &FetchResult) -> bool {
     result.records.is_empty() || result.records.iter().all(HashMap::is_empty)
 }
 
-fn looks_like_challenge(headers: &HeaderMap, body: &[u8]) -> bool {
-    if headers
-        .get("cf-mitigated")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
-    {
-        return true;
+/// Classificação limpa de bloqueios/desafios de borda (Cloudflare, 403/429 e
+/// HTML inesperado em endpoints JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChallengeKind {
+    Cloudflare,
+    HttpBlocked(u16),
+    UnexpectedHtml,
+}
+
+impl ChallengeKind {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare_challenge",
+            Self::HttpBlocked(403) => "http_403",
+            Self::HttpBlocked(429) => "http_429",
+            Self::HttpBlocked(_) => "http_blocked",
+            Self::UnexpectedHtml => "unexpected_html",
+        }
     }
-    let sample_len = body.len().min(64 * 1024);
-    let sample = String::from_utf8_lossy(&body[..sample_len]).to_ascii_lowercase();
-    if !(sample.contains("<html") || sample.contains("<!doctype html") || sample.contains("<title"))
-    {
-        return false;
+
+    fn label(self) -> String {
+        match self {
+            Self::Cloudflare => "desafio Cloudflare".to_owned(),
+            Self::HttpBlocked(403) => "bloqueio HTTP 403".to_owned(),
+            Self::HttpBlocked(429) => "limite/bloqueio HTTP 429".to_owned(),
+            Self::HttpBlocked(status) => format!("bloqueio HTTP {status}"),
+            Self::UnexpectedHtml => "HTML inesperado em endpoint JSON".to_owned(),
+        }
     }
+}
+
+fn text_has_cloudflare_challenge(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let sample_len = bytes.len().min(64 * 1024);
+    let sample = String::from_utf8_lossy(&bytes[..sample_len]).to_ascii_lowercase();
     if sample.contains("cloudflare")
         && (sample.contains("challenge")
             || sample.contains("just a moment")
@@ -3722,17 +4791,166 @@ fn looks_like_challenge(headers: &HeaderMap, body: &[u8]) -> bool {
         return true;
     }
     [
+        "just a moment...",
         "just a moment",
-        "cf-chl",
-        "cf_chl",
+        "cf-browser-verification",
+        "cf-chl-",
+        "cf_chl_",
         "challenge-platform",
         "attention required! | cloudflare",
+        "attention required",
         "checking your browser before accessing",
         "enable javascript and cookies to continue",
         "ddos protection by cloudflare",
     ]
     .iter()
     .any(|marker| sample.contains(marker))
+}
+
+fn headers_have_cloudflare_challenge(headers: &HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
+}
+
+fn body_has_cloudflare_challenge(body: &[u8]) -> bool {
+    let sample_len = body.len().min(64 * 1024);
+    text_has_cloudflare_challenge(&String::from_utf8_lossy(&body[..sample_len]))
+}
+
+fn looks_like_challenge(headers: &HeaderMap, body: &[u8]) -> bool {
+    headers_have_cloudflare_challenge(headers) || body_has_cloudflare_challenge(body)
+}
+
+fn looks_like_html_body(body: &[u8]) -> bool {
+    let sample_len = body.len().min(4 * 1024);
+    let sample = String::from_utf8_lossy(&body[..sample_len])
+        .trim_start()
+        .to_ascii_lowercase();
+    sample.starts_with("<!doctype html")
+        || sample.starts_with("<html")
+        || sample.starts_with("<head")
+        || sample.starts_with("<body")
+        || (sample.starts_with('<') && sample.contains("<html"))
+}
+
+fn classify_response_issue(
+    status: Option<u16>,
+    headers: &HeaderMap,
+    body: &[u8],
+    expects_json: bool,
+) -> Option<ChallengeKind> {
+    if looks_like_challenge(headers, body) {
+        return Some(ChallengeKind::Cloudflare);
+    }
+    if let Some(status) = status {
+        if status == 403 || status == 429 {
+            return Some(ChallengeKind::HttpBlocked(status));
+        }
+    }
+    if expects_json && looks_like_html_body(body) {
+        return Some(ChallengeKind::UnexpectedHtml);
+    }
+    None
+}
+
+fn mirror_origin(manifest: &PluginManifest, mirror: &MirrorConfig) -> String {
+    let from_template = mirror
+        .primary_action()
+        .and_then(|action| mirror.specs_for(action).into_iter().next())
+        .and_then(|spec| Url::parse(spec.url_template.trim()).ok())
+        .and_then(|url| {
+            url.host_str().map(|host| {
+                let port = url.port_or_known_default().unwrap_or(0);
+                format!("{}://{}:{}", url.scheme(), host.to_ascii_lowercase(), port)
+            })
+        });
+    from_template
+        .or_else(|| {
+            manifest
+                .base_url
+                .as_deref()
+                .and_then(|base| Url::parse(base.trim()).ok())
+                .and_then(|url| {
+                    url.host_str().map(|host| {
+                        let port = url.port_or_known_default().unwrap_or(0);
+                        format!("{}://{}:{}", url.scheme(), host.to_ascii_lowercase(), port)
+                    })
+                })
+        })
+        .unwrap_or_default()
+}
+
+fn mirror_circuit_key(manifest: &PluginManifest, mirror: &MirrorConfig) -> String {
+    format!(
+        "{}|{}|{}",
+        manifest.id,
+        mirror.id,
+        mirror_origin(manifest, mirror)
+    )
+}
+
+fn classify_mirror_failure(error: &MythraError) -> Option<FailureKind> {
+    let full = error.to_string().to_ascii_lowercase();
+    if full.contains("cloudflare")
+        || full.contains("just a moment")
+        || full.contains("cf-chl")
+        || full.contains("desafio")
+        || full.contains("challenge")
+    {
+        return Some(FailureKind::Cloudflare);
+    }
+    if full.contains("timeout")
+        || full.contains("timed out")
+        || full.contains("excedeu o timeout")
+        || full.contains("tempo limite")
+    {
+        return Some(FailureKind::Timeout);
+    }
+    match error {
+        MythraError::UpstreamStatus { status, .. } => match *status {
+            403 => Some(FailureKind::Http403),
+            404 => Some(FailureKind::Http404),
+            429 => Some(FailureKind::Http429),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn record_mirror_circuit_outcome(circuit_key: &str, result: &Result<FetchResult>) {
+    match result {
+        Ok(_) => circuit_breaker::record_success(circuit_key),
+        Err(error) => {
+            if let Some(kind) = classify_mirror_failure(error) {
+                if circuit_breaker::record_failure(circuit_key, kind) {
+                    tracing::info!(
+                        circuit = %circuit_key,
+                        failure = kind.as_str(),
+                        "circuit breaker aberto: espelho entrou em cooldown"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn kairou_resolved_elapsed_ms(raw_elapsed_ms: u64, reported_latency_ms: Option<u64>) -> u64 {
+    if raw_elapsed_ms == 0 {
+        reported_latency_ms.unwrap_or(1).max(1)
+    } else {
+        raw_elapsed_ms
+    }
+}
+
+fn format_cooldown(remaining: Duration) -> String {
+    let seconds = remaining.as_secs();
+    if seconds >= 60 {
+        format!("{} min {} s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds} s")
+    }
 }
 
 struct TemplateContext {
@@ -3773,8 +4991,13 @@ impl TemplateContext {
         fallback_media_type: MediaType,
         base_url: &str,
     ) -> Self {
+        let raw_title = runtime
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| query.to_owned());
         Self {
-            query: query.to_owned(),
+            query: normalize_search_query(query),
             id: id.to_owned(),
             media_id: media_id.to_owned(),
             unit_id: unit_id.to_owned(),
@@ -3801,12 +5024,14 @@ impl TemplateContext {
             media_type: media_type_key(runtime.media_type.unwrap_or(fallback_media_type))
                 .to_owned(),
             base_url: base_url.trim().trim_end_matches('/').to_owned(),
-            title: runtime
-                .title
-                .clone()
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or_else(|| query.to_owned()),
-            alternative_titles: runtime.alternative_titles.join("|"),
+            title: sanitize_title_placeholder(&raw_title),
+            alternative_titles: runtime
+                .alternative_titles
+                .iter()
+                .map(|title| sanitize_title_placeholder(title))
+                .filter(|title| !title.is_empty())
+                .collect::<Vec<_>>()
+                .join("|"),
             year: runtime
                 .year
                 .map(|year| year.to_string())
@@ -6949,22 +8174,44 @@ mod tests {
                 "response": {
                     "docs": [{
                         "identifier": "archive-book",
-                        "title": "Archive Book"
+                        "title": "Archive Book",
+                        "has_fulltext": true,
+                        "public_scan_b": true
+                    }, {
+                        "identifier": "archive-lending",
+                        "title": "Archive Lending Book",
+                        "has_fulltext": false,
+                        "public_scan_b": false
                     }]
                 }
             }))
             .into_response(),
-            "standardebooks" => (
-                [("content-type", "text/html; charset=utf-8")],
-                r#"<!doctype html><html><body><ol class="ebooks-list"><li typeof="schema:Book"><a property="schema:url" href="/ebooks/a/standard-book"><img src="/cover.jpg"/></a><p><a property="schema:url" href="/ebooks/a/standard-book"><span property="schema:name">Standard Ebooks Book</span></a></p></li></ol></body></html>"#,
-            )
-                .into_response(),
+            "gutendex" => Json(json!({
+                "results": [{
+                    "id": 1342,
+                    "title": "Gutendex Book",
+                    "authors": [{ "name": "Jane Austen" }],
+                    "languages": ["en"],
+                    "formats": {
+                        "image/jpeg": "https://example.test/gutendex.jpg",
+                        "text/html": "https://example.test/gutendex.html"
+                    }
+                }]
+            }))
+            .into_response(),
+            "google-books" => Json(json!({
+                "items": [{
+                    "id": "gb1",
+                    "volumeInfo": { "title": "Google Book" }
+                }]
+            }))
+            .into_response(),
             _ => (StatusCode::NOT_FOUND, "not found").into_response(),
         }
     }
 
     #[tokio::test]
-    async fn book_plugin_search_aggregates_openlibrary_archive_and_standardebooks() {
+    async fn book_plugin_search_aggregates_gutendex_openlibrary_archive_and_google_books() {
         let state = BookMirrorState::default();
         let router = Router::new()
             .route("/{provider}", get(book_mirror))
@@ -6979,9 +8226,6 @@ mod tests {
                 if let Some(search) = endpoints.get_mut("search") {
                     if let Some(fallbacks) = search["fallbacks"].as_array_mut() {
                         for spec in fallbacks {
-                            if id == "google-books" {
-                                continue;
-                            }
                             spec["url_template"] = json!(format!("{base}/{id}?q={{query}}"));
                         }
                     }
@@ -6999,8 +8243,14 @@ mod tests {
         titles.sort();
         assert_eq!(
             titles,
-            vec!["Archive Book", "Open Library Book", "Standard Ebooks Book"]
+            vec![
+                "Archive Book",
+                "Google Book",
+                "Gutendex Book",
+                "Open Library Book"
+            ]
         );
+        assert!(!titles.contains(&"Archive Lending Book"));
         assert!(items
             .iter()
             .all(|item| item.provider_id == "niche-books-comics"));
@@ -7021,10 +8271,10 @@ mod tests {
                 .find(|diag| diag.mirror_id == id)
                 .unwrap_or_else(|| panic!("diagnóstico ausente para {id}: {diagnostics:?}"))
         };
-        for id in ["openlibrary", "archive", "standardebooks"] {
+        for id in ["gutendex", "openlibrary", "archive", "google-books"] {
             let diag = status_for(id);
             assert_eq!(diag.status, "ok", "{diag:?}");
-            assert!(diag.elapsed_ms < 5_000, "{diag:?}");
+            assert!(diag.elapsed_ms >= 1, "{diag:?}");
             assert!(
                 diag.request_url
                     .as_deref()
@@ -7038,28 +8288,840 @@ mod tests {
                 "log deve registrar o início da resposta: {diag:?}"
             );
         }
-        let google = status_for("google-books");
-        assert_eq!(google.status, "ignored_off");
         assert!(diagnostics.iter().all(|diag| diag.status != "skipped"));
-        assert!(state
-            .hits
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|hit| hit == "openlibrary"));
-        assert!(state
-            .hits
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|hit| hit == "archive"));
-        assert!(state
-            .hits
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|hit| hit == "standardebooks"));
+        let hits = state.hits.lock().unwrap().clone();
+        for id in ["gutendex", "openlibrary", "archive", "google-books"] {
+            assert!(hits.iter().any(|hit| hit == id), "hit ausente: {id}");
+        }
 
         server.abort();
+    }
+
+    #[test]
+    fn normalizes_manga_search_query_removes_year_and_curly_apostrophes() {
+        assert_eq!(
+            normalize_manga_search_query("Frieren: Beyond Journey’s End 2020"),
+            "Frieren: Beyond Journey's End"
+        );
+        assert_eq!(
+            normalize_manga_search_query("  “Solo   Leveling”  2021  "),
+            "\"Solo Leveling\""
+        );
+        assert_eq!(normalize_manga_search_query("Berserk 1997"), "Berserk");
+        assert_eq!(normalize_manga_search_query("1999"), "");
+    }
+
+    #[test]
+    fn action_timeout_caps_are_short_and_configurable() {
+        assert_eq!(
+            effective_action_timeout_ms(PluginAction::Search, 15_000),
+            5_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms(PluginAction::Search, 1_200),
+            1_200
+        );
+        assert_eq!(
+            effective_action_timeout_ms(PluginAction::Details, 15_000),
+            5_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms(PluginAction::Chapters, 15_000),
+            6_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms(PluginAction::Pages, 15_000),
+            6_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms(PluginAction::Streams, 20_000),
+            8_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms(PluginAction::Streams, 4_000),
+            4_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms_for(PluginAction::Search, 15_000, true),
+            8_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms_for(PluginAction::Search, 1_000, true),
+            6_000
+        );
+        assert_eq!(
+            effective_action_timeout_ms_for(PluginAction::Search, u64::MAX, true),
+            8_000
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_search_returns_when_healthy_mirror_responds_without_waiting_slow_mirror() {
+        async fn fast() -> Response {
+            Json(json!({
+                "results": [{ "id": "fast-1", "title": "Fast Book" }]
+            }))
+            .into_response()
+        }
+        async fn slow() -> Response {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            Json(json!({
+                "results": [{ "id": "slow-1", "title": "Slow Book" }]
+            }))
+            .into_response()
+        }
+        let router = Router::new()
+            .route("/fast", get(fast))
+            .route("/slow", get(slow));
+        let (base, server) = spawn_router(router).await;
+
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "parallel-search-early",
+            "name": "Parallel Search Early",
+            "version": "1.0.0",
+            "capabilities": ["metadata"],
+            "default_media_type": "book",
+            "media_types": ["book"],
+            "mirrors": [
+                {
+                    "id": "slow",
+                    "name": "slow",
+                    "enabled": true,
+                    "validation_status": "validated",
+                    "endpoints": {
+                        "search": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/slow"),
+                                "min_timeout_ms": 15000,
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        },
+                        "details": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/slow"),
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        }
+                    }
+                },
+                {
+                    "id": "fast",
+                    "name": "fast",
+                    "enabled": true,
+                    "validation_status": "pending",
+                    "endpoints": {
+                        "search": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/fast"),
+                                "min_timeout_ms": 15000,
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        },
+                        "details": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/fast"),
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("manifesto de busca paralela");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+
+        let started = Instant::now();
+        let items = MetadataProvider::search(&provider, "fast", Some(MediaType::Book))
+            .await
+            .expect("busca deve retornar resultados do espelho saudável");
+        let elapsed = started.elapsed();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "fast-1");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "espelho lento não deve bloquear a resposta: {elapsed:?}"
+        );
+        let diagnostics = last_diagnostics("parallel-search-early", "search");
+        let slow_diag = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.mirror_id == "slow")
+            .expect("diagnóstico do espelho lento");
+        assert_eq!(slow_diag.status, "skipped");
+        assert!(slow_diag.elapsed_ms >= 1, "{slow_diag:?}");
+        assert!(slow_diag
+            .reason
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty()));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn full_test_mode_queries_all_mirrors_without_early_exit() {
+        async fn fast() -> Response {
+            Json(json!({
+                "results": [{ "id": "fast-1", "title": "Fast Book" }]
+            }))
+            .into_response()
+        }
+        async fn slow() -> Response {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Json(json!({
+                "results": [{ "id": "slow-1", "title": "Slow Book" }]
+            }))
+            .into_response()
+        }
+        let router = Router::new()
+            .route("/fast", get(fast))
+            .route("/slow", get(slow));
+        let (base, server) = spawn_router(router).await;
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "diagnostics-full-test-all",
+            "name": "Diagnostics Full Test All",
+            "version": "1.0.0",
+            "capabilities": ["metadata"],
+            "default_media_type": "book",
+            "media_types": ["book"],
+            "mirrors": [
+                {
+                    "id": "slow",
+                    "name": "slow",
+                    "enabled": true,
+                    "validation_status": "validated",
+                    "endpoints": {
+                        "search": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/slow"),
+                                "min_timeout_ms": 8000,
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        },
+                        "details": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/slow"),
+                                "min_timeout_ms": 8000,
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        }
+                    }
+                },
+                {
+                    "id": "fast",
+                    "name": "fast",
+                    "enabled": true,
+                    "validation_status": "pending",
+                    "endpoints": {
+                        "search": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/fast"),
+                                "min_timeout_ms": 8000,
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        },
+                        "details": {
+                            "fallbacks": [{
+                                "url_template": format!("{base}/fast"),
+                                "min_timeout_ms": 8000,
+                                "extractor": {
+                                    "type": "json_path",
+                                    "root_path": "/results",
+                                    "fields": { "id": "id", "title": "title" }
+                                }
+                            }]
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("manifesto full test");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+        let options = RequestOptions::default().with_include_all_mirrors(true);
+        let started = Instant::now();
+        let items = MetadataProvider::search_with_options(
+            &provider,
+            "book",
+            Some(MediaType::Book),
+            &options,
+        )
+        .await
+        .expect("busca full test");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "modo testar todos deve aguardar o espelho lento até o fim"
+        );
+        assert_eq!(items.len(), 2);
+        let diagnostics = last_diagnostics("diagnostics-full-test-all", "search");
+        for id in ["slow", "fast"] {
+            let diag = diagnostics
+                .iter()
+                .find(|diag| diag.mirror_id == id)
+                .unwrap_or_else(|| panic!("diagnóstico ausente para {id}"));
+            assert_eq!(diag.status, "ok", "{diag:?}");
+            assert!(diag.elapsed_ms >= 1);
+        }
+        let slow_diag = diagnostics
+            .iter()
+            .find(|diag| diag.mirror_id == "slow")
+            .unwrap();
+        assert!(slow_diag.elapsed_ms >= 300, "{slow_diag:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn google_books_retries_429_uses_api_key_and_caches_in_sqlite() {
+        #[derive(Clone, Default)]
+        struct GoogleBooksState {
+            hits: Arc<Mutex<Vec<String>>>,
+            attempts: Arc<Mutex<u32>>,
+        }
+        async fn volumes(
+            State(state): State<GoogleBooksState>,
+            Query(params): Query<BTreeMap<String, String>>,
+        ) -> Response {
+            state
+                .hits
+                .lock()
+                .unwrap()
+                .push(params.get("key").cloned().unwrap_or_default());
+            let mut attempts = state.attempts.lock().unwrap();
+            *attempts += 1;
+            if *attempts <= 2 {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "0.01")],
+                    "quota",
+                )
+                    .into_response();
+            }
+            Json(json!({
+                "items": [{
+                    "id": "gb-1",
+                    "volumeInfo": { "title": "Google Book Cached" }
+                }]
+            }))
+            .into_response()
+        }
+        let state = GoogleBooksState::default();
+        let router = Router::new()
+            .route("/volumes", get(volumes))
+            .with_state(state.clone());
+        let (base, server) = spawn_router(router).await;
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "google-books-cache-test",
+            "name": "Google Books Cache Test",
+            "version": "1.0.0",
+            "capabilities": ["metadata"],
+            "default_media_type": "book",
+            "media_types": ["book"],
+            "mirrors": [{
+                "id": "google-books",
+                "name": "google-books",
+                "enabled": true,
+                "validation_status": "pending",
+                "endpoints": {
+                    "search": {
+                        "fallbacks": [{
+                            "url_template": format!("{base}/volumes?q={{query}}"),
+                            "min_timeout_ms": 8000,
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/items",
+                                "fields": { "id": "id", "title": "volumeInfo.title" }
+                            }
+                        }]
+                    },
+                    "details": {
+                        "fallbacks": [{
+                            "url_template": format!("{base}/volumes?id={{id}}"),
+                            "min_timeout_ms": 8000,
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/items",
+                                "fields": { "id": "id", "title": "volumeInfo.title" }
+                            }
+                        }]
+                    }
+                }
+            }]
+        }))
+        .expect("manifesto google books");
+        let storage: Arc<dyn StorageRepository> = Arc::new(
+            crate::storage::SqliteStorage::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let provider = DynamicPluginProvider::new(manifest, test_client())
+            .unwrap()
+            .with_storage(Some(Arc::clone(&storage)))
+            .with_google_books_api_key(Some("test-google-key"));
+        let first = MetadataProvider::search(&provider, "dune", Some(MediaType::Book))
+            .await
+            .expect("busca google books");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title, "Google Book Cached");
+        {
+            let hits = state.hits.lock().unwrap();
+            assert_eq!(hits.len(), 3, "deve tentar 2x 429 + 1x sucesso");
+            assert!(hits.iter().all(|key| key == "test-google-key"), "{hits:?}");
+        }
+        let second = MetadataProvider::search(&provider, "dune", Some(MediaType::Book))
+            .await
+            .expect("busca em cache");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].title, "Google Book Cached");
+        assert_eq!(
+            state.hits.lock().unwrap().len(),
+            3,
+            "cache evitou nova busca"
+        );
+        assert!(storage
+            .get_search_cache("google-books:google-books-cache-test:google-books:book:|dune")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(google_books_backoff_ms(0) < google_books_backoff_ms(1));
+        assert!(google_books_backoff_ms(10) <= GOOGLE_BOOKS_BACKOFF_MAX_MS);
+        server.abort();
+    }
+
+    #[test]
+    fn filters_openlibrary_and_archive_lending_items() {
+        let openlibrary = serde_json::to_vec(&json!({
+            "docs": [
+                {"key": "/works/OL1W", "title": "Free", "has_fulltext": true, "public_scan_b": true},
+                {"key": "/works/OL2W", "title": "Lending", "has_fulltext": false, "public_scan_b": false},
+                {"key": "/works/OL3W", "title": "Unknown"}
+            ]
+        }))
+        .unwrap();
+        let filtered = filter_book_search_body(&openlibrary);
+        let payload: Value = serde_json::from_slice(&filtered).unwrap();
+        let docs = payload["docs"].as_array().unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0]["title"], "Free");
+        assert_eq!(docs[1]["title"], "Unknown");
+
+        let archive = serde_json::to_vec(&json!({
+            "response": {"docs": [
+                {"identifier": "lend", "title": "Archive Lend", "has_fulltext": false},
+                {"identifier": "free", "title": "Archive Free", "public_scan_b": true}
+            ]}
+        }))
+        .unwrap();
+        let filtered = filter_book_search_body(&archive);
+        let payload: Value = serde_json::from_slice(&filtered).unwrap();
+        let docs = payload["response"]["docs"].as_array().unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["identifier"], "free");
+    }
+
+    #[test]
+    fn normalizes_search_queries_for_all_media_types_and_url_hygiene() {
+        assert_eq!(
+            normalize_search_query("  Dune:   Part Two & 2024  "),
+            "Dune: Part Two"
+        );
+        assert_eq!(
+            normalize_search_query("Alice’s Adventures? 1965"),
+            "Alice's Adventures"
+        );
+        assert_eq!(
+            normalize_search_query("Frieren: Beyond Journey’s End 2020"),
+            "Frieren: Beyond Journey's End"
+        );
+        assert_eq!(
+            normalize_search_query("“Solo Leveling” 2021"),
+            "\"Solo Leveling\""
+        );
+        // Título/placeholder preserva anos que fazem parte do nome.
+        assert_eq!(
+            sanitize_title_placeholder("Blade Runner 2049"),
+            "Blade Runner 2049"
+        );
+        assert_eq!(normalize_search_query("1984"), "1984");
+        assert_eq!(normalize_manga_search_query("1999"), "");
+    }
+
+    #[test]
+    fn classifies_cloudflare_challenges_http_blocks_and_unexpected_json_html() {
+        use reqwest::header::HeaderValue;
+
+        let headers = HeaderMap::new();
+        for body in [
+            "<html><title>Just a moment...</title></html>",
+            "<html><body>cf-browser-verification</body></html>",
+            "<html><body><div id=\"cf-chl-widget\"></div></body></html>",
+            "<html><title>Attention Required! | Cloudflare</title></html>",
+        ] {
+            assert_eq!(
+                classify_response_issue(Some(200), &headers, body.as_bytes(), false),
+                Some(ChallengeKind::Cloudflare),
+                "{body}"
+            );
+        }
+        let mut challenge_headers = HeaderMap::new();
+        challenge_headers.insert("cf-mitigated", HeaderValue::from_static("challenge"));
+        assert_eq!(
+            classify_response_issue(Some(403), &challenge_headers, b"{}", false),
+            Some(ChallengeKind::Cloudflare)
+        );
+        assert_eq!(
+            classify_response_issue(Some(403), &headers, b"blocked", false),
+            Some(ChallengeKind::HttpBlocked(403))
+        );
+        assert_eq!(
+            classify_response_issue(Some(429), &headers, b"slow down", false),
+            Some(ChallengeKind::HttpBlocked(429))
+        );
+        assert_eq!(
+            classify_response_issue(
+                Some(200),
+                &headers,
+                b"<!doctype html><html><body>x</body></html>",
+                true
+            ),
+            Some(ChallengeKind::UnexpectedHtml)
+        );
+        assert_eq!(
+            classify_response_issue(Some(200), &headers, br#"{"results":[]}"#, true),
+            None
+        );
+        assert!(!looks_like_valid_embed_html(
+            "<html><title>Just a moment...</title><body>cf-browser-verification</body></html>"
+        ));
+    }
+
+    #[test]
+    fn effective_headers_include_realistic_browser_defaults() {
+        let manifest = html_manifest("https://reader.example");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+        let url = Url::parse("https://reader.example/search").unwrap();
+        let headers = provider.effective_headers(&HashMap::new(), &HashMap::new(), &url);
+        assert_eq!(
+            headers.get("accept-language").map(String::as_str),
+            Some(ACCEPT_LANGUAGE_PT_BR)
+        );
+        assert!(headers
+            .get("accept")
+            .is_some_and(|value| value.contains("text/html")));
+        assert_eq!(
+            headers.get("sec-fetch-mode").map(String::as_str),
+            Some("cors")
+        );
+        assert_eq!(
+            headers.get("sec-fetch-dest").map(String::as_str),
+            Some("empty")
+        );
+        assert_eq!(
+            headers.get("sec-fetch-site").map(String::as_str),
+            Some("same-origin")
+        );
+        assert!(headers.contains_key("user-agent"));
+    }
+
+    #[tokio::test]
+    async fn search_normalizes_query_before_request_for_all_media_types() {
+        #[derive(Clone, Default)]
+        struct QueryCaptureState {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        async fn capture(
+            State(state): State<QueryCaptureState>,
+            Query(params): Query<BTreeMap<String, String>>,
+        ) -> Response {
+            state
+                .seen
+                .lock()
+                .unwrap()
+                .push(params.get("q").cloned().unwrap_or_default());
+            Json(json!({
+                "results": [{ "id": "r1", "title": "Result" }]
+            }))
+            .into_response()
+        }
+        let state = QueryCaptureState::default();
+        let router = Router::new()
+            .route("/search", get(capture))
+            .with_state(state.clone());
+        let (base, server) = spawn_router(router).await;
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "query-hygiene-search",
+            "name": "Query Hygiene Search",
+            "version": "1.0.0",
+            "capabilities": ["metadata"],
+            "default_media_type": "book",
+            "media_types": ["book", "movie", "series", "anime", "manga", "manhwa"],
+            "mirrors": [{
+                "id": "mirror",
+                "name": "mirror",
+                "enabled": true,
+                "validation_status": "validated",
+                "endpoints": {
+                    "search": {
+                        "url_template": format!("{base}/search?q={{query}}"),
+                        "extractor": {
+                            "type": "json_path",
+                            "root_path": "/results",
+                            "fields": { "id": "id", "title": "title" }
+                        }
+                    },
+                    "details": {
+                        "url_template": format!("{base}/search?q={{id}}"),
+                        "extractor": {
+                            "type": "json_path",
+                            "root_path": "/results",
+                            "fields": { "id": "id", "title": "title" }
+                        }
+                    }
+                }
+            }]
+        }))
+        .expect("manifesto de higiene de query");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+
+        for query in [
+            "  Dune:   Part Two & 2024  ",
+            "Alice’s Adventures? 1965",
+            "Frieren: Beyond Journey’s End 2020",
+            "“Solo Leveling” 2021",
+        ] {
+            let items = MetadataProvider::search(&provider, query, None)
+                .await
+                .unwrap();
+            assert_eq!(items.len(), 1);
+        }
+        let seen = state.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Dune: Part Two".to_owned(),
+                "Alice's Adventures".to_owned(),
+                "Frieren: Beyond Journey's End".to_owned(),
+                "\"Solo Leveling\"".to_owned(),
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_cools_down_failing_mirror_and_prioritizes_healthy() {
+        #[derive(Clone, Default)]
+        struct CircuitMockState {
+            hits: Arc<Mutex<Vec<String>>>,
+        }
+        async fn failing(State(state): State<CircuitMockState>) -> Response {
+            state.hits.lock().unwrap().push("fail".to_owned());
+            (StatusCode::FORBIDDEN, "blocked").into_response()
+        }
+        async fn healthy(State(state): State<CircuitMockState>) -> Response {
+            state.hits.lock().unwrap().push("ok".to_owned());
+            Json(json!({
+                "results": [{ "id": "healthy-1", "title": "Healthy" }]
+            }))
+            .into_response()
+        }
+        let state = CircuitMockState::default();
+        let router = Router::new()
+            .route("/fail", get(failing))
+            .route("/ok", get(healthy))
+            .with_state(state.clone());
+        let (base, server) = spawn_router(router).await;
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "circuit-runtime-test",
+            "name": "Circuit Runtime Test",
+            "version": "1.0.0",
+            "capabilities": ["metadata"],
+            "default_media_type": "book",
+            "media_types": ["book"],
+            "mirrors": [
+                {
+                    "id": "unstable",
+                    "name": "unstable",
+                    "enabled": true,
+                    "validation_status": "validated",
+                    "endpoints": {
+                        "search": {
+                            "url_template": format!("{base}/fail"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/results",
+                                "fields": { "id": "id", "title": "title" }
+                            }
+                        },
+                        "details": {
+                            "url_template": format!("{base}/fail"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/results",
+                                "fields": { "id": "id", "title": "title" }
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "stable",
+                    "name": "stable",
+                    "enabled": true,
+                    "validation_status": "pending",
+                    "endpoints": {
+                        "search": {
+                            "url_template": format!("{base}/ok"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/results",
+                                "fields": { "id": "id", "title": "title" }
+                            }
+                        },
+                        "details": {
+                            "url_template": format!("{base}/ok"),
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/results",
+                                "fields": { "id": "id", "title": "title" }
+                            }
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("manifesto de circuit breaker");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+
+        for _ in 0..2 {
+            let items = MetadataProvider::search(&provider, "book", Some(MediaType::Book))
+                .await
+                .expect("espelho saudável deve responder");
+            assert_eq!(items.len(), 1);
+        }
+        let hits_after_two = state.hits.lock().unwrap().clone();
+        assert_eq!(
+            hits_after_two.iter().filter(|hit| *hit == "fail").count(),
+            2
+        );
+        assert_eq!(hits_after_two.iter().filter(|hit| *hit == "ok").count(), 2);
+
+        let items = MetadataProvider::search(&provider, "book", Some(MediaType::Book))
+            .await
+            .expect("terceira busca deve usar apenas espelho saudável");
+        assert_eq!(items.len(), 1);
+        let hits = state.hits.lock().unwrap().clone();
+        assert_eq!(hits.iter().filter(|hit| *hit == "fail").count(), 2);
+        assert_eq!(hits.iter().filter(|hit| *hit == "ok").count(), 3);
+
+        let diagnostics = last_diagnostics("circuit-runtime-test", "search");
+        let unstable = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.mirror_id == "unstable")
+            .expect("diagnóstico do espelho instável");
+        assert_eq!(unstable.status, "cooldown");
+        assert!(unstable
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cooldown")));
+        let stable = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.mirror_id == "stable")
+            .expect("diagnóstico do espelho saudável");
+        assert_eq!(stable.status, "ok");
+        assert!(stable.elapsed_ms >= 1);
+
+        // Modo "Testar todos (sem pular)" ignora cooldown e consulta o espelho
+        // instável novamente.
+        let full_options = RequestOptions::default().with_include_all_mirrors(true);
+        let items = MetadataProvider::search_with_options(
+            &provider,
+            "book",
+            Some(MediaType::Book),
+            &full_options,
+        )
+        .await
+        .expect("testar todos deve consultar inclusive espelho em cooldown");
+        assert_eq!(items.len(), 1);
+        let hits = state.hits.lock().unwrap().clone();
+        assert_eq!(hits.iter().filter(|hit| *hit == "fail").count(), 3);
+        assert_eq!(hits.iter().filter(|hit| *hit == "ok").count(), 4);
+        let diagnostics = last_diagnostics("circuit-runtime-test", "search");
+        let unstable = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.mirror_id == "unstable")
+            .expect("diagnóstico pós full test");
+        assert_eq!(unstable.status, "failed", "{unstable:?}");
+        let stable = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.mirror_id == "stable")
+            .unwrap();
+        assert_eq!(stable.status, "ok");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kairou_latency_is_measured_after_full_await_with_reported_fallback() {
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let raw = started.elapsed().as_millis() as u64;
+        let elapsed = kairou_resolved_elapsed_ms(raw, Some(9999));
+        assert!(elapsed >= 15, "latência real pós-await: {elapsed}");
+        assert!(elapsed < 5_000, "latência inesperada: {elapsed}");
+        assert_eq!(kairou_resolved_elapsed_ms(0, Some(5294)), 5294);
+        assert_eq!(kairou_resolved_elapsed_ms(0, None), 1);
+    }
+
+    #[test]
+    fn classify_mirror_failure_recognizes_timeout_blocks_and_cloudflare() {
+        assert_eq!(
+            classify_mirror_failure(&MythraError::Upstream("operation timed out".to_owned())),
+            Some(FailureKind::Timeout)
+        );
+        assert_eq!(
+            classify_mirror_failure(&MythraError::UpstreamStatus {
+                provider: "p".to_owned(),
+                status: 403,
+                message: "blocked".to_owned(),
+            }),
+            Some(FailureKind::Http403)
+        );
+        assert_eq!(
+            classify_mirror_failure(&MythraError::UpstreamStatus {
+                provider: "p".to_owned(),
+                status: 404,
+                message: "missing".to_owned(),
+            }),
+            Some(FailureKind::Http404)
+        );
+        assert_eq!(
+            classify_mirror_failure(&MythraError::InvalidResponse(
+                "página de desafio/Cloudflare".to_owned()
+            )),
+            Some(FailureKind::Cloudflare)
+        );
     }
 }

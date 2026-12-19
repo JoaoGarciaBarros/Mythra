@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   Clock3,
   Copy,
   EyeOff,
+  LoaderCircle,
   Puzzle,
   RefreshCw,
   SkipForward,
@@ -26,6 +27,12 @@ export interface SourceDiagnosticsPanelProps {
   /** Texto auxiliar quando ainda não há nenhuma consulta. */
   emptyMessage?: string;
   className?: string;
+  /**
+   * Reexecuta a ação atual com `all=true` (sem early-exit/cooldown),
+   * consultando todos os espelhos habilitados até o fim. Pode devolver a lista
+   * completa de diagnósticos para atualização imediata do painel.
+   */
+  onTestAll?: () => Promise<MirrorDiagnostic[] | null | void>;
 }
 
 const VALIDATION_LABEL: Record<string, string> = {
@@ -69,6 +76,12 @@ function visualFor(status: string): DiagnosticVisual {
     case "skipped":
       return {
         label: "Não consultado",
+        icon: SkipForward,
+        className: "border-white/40 bg-white/[0.02] text-white/55",
+      };
+    case "cooldown":
+      return {
+        label: "Em cooldown",
         icon: SkipForward,
         className: "border-white/40 bg-white/[0.02] text-white/55",
       };
@@ -157,13 +170,46 @@ export default function SourceDiagnosticsPanel({
   activeMirrorId,
   emptyMessage = "Nenhum espelho foi consultado ainda para esta mídia.",
   className,
+  onTestAll,
 }: SourceDiagnosticsPanelProps) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
-  const consulted = diagnostics.filter((item) => item.status !== "ignored_off").length;
-  const ignored = diagnostics.filter((item) => item.status === "ignored_off").length;
-  const failed = diagnostics.filter(
+  const [testingAll, setTestingAll] = useState(false);
+  const [testAllError, setTestAllError] = useState<string | null>(null);
+  const [testAllDiagnostics, setTestAllDiagnostics] = useState<MirrorDiagnostic[] | null>(null);
+
+  useEffect(() => {
+    setTestAllDiagnostics(null);
+    setTestAllError(null);
+  }, [diagnostics]);
+
+  const shownDiagnostics = testAllDiagnostics ?? diagnostics;
+  const consulted = shownDiagnostics.filter((item) => item.status !== "ignored_off").length;
+  const ignored = shownDiagnostics.filter((item) => item.status === "ignored_off").length;
+  const failed = shownDiagnostics.filter(
     (item) => item.status === "failed" || item.status === "empty",
   ).length;
+
+  const handleTestAll = async () => {
+    if (!onTestAll || testingAll) {
+      return;
+    }
+    setTestingAll(true);
+    setTestAllError(null);
+    try {
+      const result = await onTestAll();
+      if (Array.isArray(result)) {
+        setTestAllDiagnostics(result);
+      }
+    } catch (reason) {
+      setTestAllError(
+        reason instanceof Error
+          ? reason.message
+          : "Não foi possível testar todos os espelhos.",
+      );
+    } finally {
+      setTestingAll(false);
+    }
+  };
 
   return (
     <details
@@ -197,11 +243,16 @@ export default function SourceDiagnosticsPanel({
       </summary>
 
       <div className="border-t border-white/30 px-3 py-3 sm:px-4">
-        {diagnostics.length === 0 ? (
+        {testAllError && (
+          <p className="mb-2 rounded border border-white/60 bg-black/60 px-2.5 py-2 text-[11px] text-white/85" role="alert">
+            {testAllError}
+          </p>
+        )}
+        {shownDiagnostics.length === 0 ? (
           <p className="px-1 py-1 text-xs leading-relaxed text-white/55">{emptyMessage}</p>
         ) : (
           <ul className="space-y-1.5">
-            {diagnostics.map((diagnostic) => {
+            {shownDiagnostics.map((diagnostic) => {
               const visual = visualFor(diagnostic.status);
               const Icon = visual.icon;
               const active =
@@ -282,7 +333,7 @@ export default function SourceDiagnosticsPanel({
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
           {copyState === "copied" && (
             <span className="text-[11px] font-medium text-white/75" role="status">
-              Log copiado para a área de transferência.
+              Log completo copiado para a área de transferência.
             </span>
           )}
           {copyState === "error" && (
@@ -292,9 +343,24 @@ export default function SourceDiagnosticsPanel({
           )}
           <button
             type="button"
-            disabled={diagnostics.length === 0}
+            disabled={!onTestAll || testingAll}
             onClick={() => {
-              void copyTextToClipboard(buildDiagnosticLog(diagnostics)).then((ok) => {
+              void handleTestAll();
+            }}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-sm border border-white bg-white px-3 text-[11px] font-bold text-black transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {testingAll ? (
+              <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw size={13} aria-hidden="true" />
+            )}
+            {testingAll ? "Testando todos..." : "Testar todos (sem pular)"}
+          </button>
+          <button
+            type="button"
+            disabled={shownDiagnostics.length === 0}
+            onClick={() => {
+              void copyTextToClipboard(buildDiagnosticLog(shownDiagnostics)).then((ok) => {
                 setCopyState(ok ? "copied" : "error");
                 window.setTimeout(() => setCopyState("idle"), 2500);
               });
@@ -306,7 +372,7 @@ export default function SourceDiagnosticsPanel({
             ) : (
               <Copy size={13} aria-hidden="true" />
             )}
-            Copiar log
+            Copiar log completo
           </button>
           <a
             href="#/plugins"

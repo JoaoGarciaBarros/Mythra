@@ -29,8 +29,8 @@ const DB_NAME = "mythra-local-library";
 const STORE_NAME = "books";
 const EVENT_NAME = "mythra:local-library-changed";
 
-export const LOCAL_BOOK_ACCEPT = ".epub,.pdf,.cbz,.mobi";
-const SUPPORTED_EXTENSIONS = ["epub", "pdf", "cbz", "mobi"] as const;
+export const LOCAL_BOOK_ACCEPT = ".epub,.pdf,.cbz,.zip,.mobi";
+const SUPPORTED_EXTENSIONS = ["epub", "pdf", "cbz", "zip", "mobi"] as const;
 
 export const SAMPLE_BOOK = {
   itemId: "local:exemplo-standard-ebooks",
@@ -202,7 +202,7 @@ export async function openLocalBookFile(
   const format = extensionFromFileName(file.name);
   if (!(SUPPORTED_EXTENSIONS as readonly string[]).includes(format)) {
     throw new Error(
-      `Formato .${format || "?"} não suportado aqui. Escolha um arquivo .epub, .pdf, .cbz ou .mobi.`,
+      `Formato .${format || "?"} não suportado aqui. Escolha um arquivo .epub, .pdf, .cbz, .zip ou .mobi.`,
     );
   }
   const data = await file.arrayBuffer();

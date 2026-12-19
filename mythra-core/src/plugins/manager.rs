@@ -40,7 +40,7 @@ const INSTALLER_TIMEOUT_SECS: u64 = 20;
 /// manifestos oficiais (`niche-*`). Ao carregar uma revisão antiga, o estado
 /// do SQLite/JSON dos espelhos oficiais é resetado para os valores canônicos
 /// do manifesto (ex.: provedores `enabled: false` não ficam presos em ON).
-const CURRENT_MIRROR_STATE_REVISION: u32 = 4;
+const CURRENT_MIRROR_STATE_REVISION: u32 = 6;
 const VALIDATION_TIMEOUT_SECS: u64 = 15;
 const VALIDATION_RETRY_DELAY_MS: u64 = 500;
 
@@ -571,9 +571,13 @@ impl PluginManager {
 
             let enabled = !disabled.contains(&manifest.id);
             if enabled {
-                if let Err(error) =
-                    register_provider(&manager.registry, manifest.clone(), manager.client.clone())
-                        .await
+                if let Err(error) = register_provider(
+                    &manager.registry,
+                    manifest.clone(),
+                    manager.client.clone(),
+                    manager.storage.clone(),
+                )
+                .await
                 {
                     tracing::warn!(plugin = %manifest.id, %error, "não foi possível registrar o plugin; ignorando");
                     continue;
@@ -642,7 +646,8 @@ impl PluginManager {
             (entry.manifest.clone(), entry.enabled)
         };
 
-        let provider = DynamicPluginProvider::new(manifest.clone(), self.client.clone())?;
+        let provider = DynamicPluginProvider::new(manifest.clone(), self.client.clone())?
+            .with_storage(self.storage.clone());
         let query_text = query
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1089,7 +1094,14 @@ impl PluginManager {
             return Err(error);
         }
 
-        if let Err(error) = register_provider(&self.registry, manifest, self.client.clone()).await {
+        if let Err(error) = register_provider(
+            &self.registry,
+            manifest,
+            self.client.clone(),
+            self.storage.clone(),
+        )
+        .await
+        {
             installed.remove(&plugin_id);
             let _ = tokio::fs::remove_file(&file_path).await;
             let _ = self.persist_state(&installed).await;
@@ -1192,8 +1204,13 @@ impl PluginManager {
         }
 
         if enabled {
-            if let Err(error) =
-                register_provider(&self.registry, manifest, self.client.clone()).await
+            if let Err(error) = register_provider(
+                &self.registry,
+                manifest,
+                self.client.clone(),
+                self.storage.clone(),
+            )
+            .await
             {
                 if let Some(entry) = installed.get_mut(id) {
                     entry.enabled = previous_enabled;
@@ -1274,7 +1291,13 @@ impl PluginManager {
 
     async fn register_if_enabled(&self, manifest: &PluginManifest, enabled: bool) -> Result<()> {
         if enabled {
-            register_provider(&self.registry, manifest.clone(), self.client.clone()).await?;
+            register_provider(
+                &self.registry,
+                manifest.clone(),
+                self.client.clone(),
+                self.storage.clone(),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -2543,8 +2566,10 @@ async fn register_provider(
     registry: &Arc<RwLock<ProviderRegistry>>,
     manifest: PluginManifest,
     client: Client,
+    storage: Option<Arc<dyn StorageRepository>>,
 ) -> Result<()> {
-    let provider = Arc::new(DynamicPluginProvider::new(manifest.clone(), client)?);
+    let provider =
+        Arc::new(DynamicPluginProvider::new(manifest.clone(), client)?.with_storage(storage));
     let mut guard = registry.write().await;
 
     if manifest.has_capability(PluginCapability::Metadata) {
@@ -2776,7 +2801,7 @@ mod tests {
         let registry_snapshot = registry.read().await.clone();
         // Busca Catalog-First global: extensões externas de vídeo/mangá ficam
         // fora, mas o catálogo externo de livros participa de `type=book` para
-        // que Open Library/Archive/Standard Ebooks participem de `type=book`.
+        // que Open Library/Archive/Gutendex/Google Books participem de `type=book`.
         let global_books = registry_snapshot
             .search("qualquer", Some(crate::models::MediaType::Book))
             .await

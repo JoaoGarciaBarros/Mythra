@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS search_cache (
+    cache_key  TEXT PRIMARY KEY NOT NULL,
+    payload    TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS media_cache (
     provider_id TEXT NOT NULL,
     media_id    TEXT NOT NULL,
@@ -442,6 +448,37 @@ impl StorageRepository for SqliteStorage {
                     connection.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
                 }
             }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_search_cache(&self, cache_key: &str) -> Result<Option<String>> {
+        let cache_key = cache_key.trim().to_owned();
+        ensure_non_empty("search_cache.key", &cache_key)?;
+        self.run(move |connection| {
+            let mut statement =
+                connection.prepare("SELECT payload FROM search_cache WHERE cache_key = ?1")?;
+            let mut rows =
+                statement.query_map(params![cache_key], |row| row.get::<_, String>(0))?;
+            match rows.next() {
+                Some(row) => Ok(Some(row?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn set_search_cache(&self, cache_key: &str, payload: &str) -> Result<()> {
+        let cache_key = cache_key.trim().to_owned();
+        ensure_non_empty("search_cache.key", &cache_key)?;
+        let payload = payload.to_owned();
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO search_cache (cache_key, payload, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+                params![cache_key, payload, now_rfc3339()],
+            )?;
             Ok(())
         })
         .await

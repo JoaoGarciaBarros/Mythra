@@ -454,6 +454,8 @@ export interface ActionRequestOptions {
   language?: string | null;
   /** Força busca por título em outro espelho (capítulos de livros). */
   byTitle?: boolean;
+  /** Diagnóstico completo: testa todos os espelhos sem early-exit/cooldown. */
+  includeAllMirrors?: boolean;
 }
 
 function appendActionOptions(search: URLSearchParams, options?: ActionRequestOptions): void {
@@ -467,6 +469,9 @@ function appendActionOptions(search: URLSearchParams, options?: ActionRequestOpt
   }
   if (options?.byTitle) {
     search.set("by_title", "true");
+  }
+  if (options?.includeAllMirrors) {
+    search.set("all", "true");
   }
 }
 
@@ -898,6 +903,9 @@ export function getSettings(signal?: AbortSignal): Promise<SettingsResponse> {
 export function updateSettings(payload: {
   tmdb_api_key?: string | null;
   clear_tmdb_api_key?: boolean;
+  google_books_api_key?: string | null;
+  clear_google_books_api_key?: boolean;
+  downloads_dir?: string | null;
 }): Promise<SettingsResponse> {
   return request<SettingsResponse>("/api/settings", {
     method: "PUT",

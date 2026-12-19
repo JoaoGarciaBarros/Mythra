@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ExternalLink, LoaderCircle, TriangleAlert } from "lucide-react";
 
+import { openNativeEmbedWindow } from "../lib/tauriBridge";
 import type { StreamSource } from "../types/mythra";
 
 /**
@@ -47,11 +48,13 @@ export default function EmbedPlayerSurface({
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [slow, setSlow] = useState(false);
+  const [nativeError, setNativeError] = useState<string | null>(null);
 
   useEffect(() => {
     setLoaded(false);
     setFailed(false);
     setSlow(false);
+    setNativeError(null);
     const timer = window.setTimeout(() => setSlow(true), 9000);
     return () => window.clearTimeout(timer);
   }, [source.url]);
@@ -104,6 +107,29 @@ export default function EmbedPlayerSurface({
               {failed ? "O player externo falhou." : "O player externo está demorando."}
             </span>
           )}
+          {nativeError && (
+            <span className="rounded-sm border border-white/80 bg-black/70 px-2 py-1 text-[10px] text-white/80 backdrop-blur-sm">
+              {nativeError}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setNativeError(null);
+              void openNativeEmbedWindow(embedUrl, source.quality).catch((error: unknown) => {
+                setNativeError(
+                  error instanceof Error
+                    ? error.message
+                    : "Não foi possível abrir a janela nativa do player.",
+                );
+              });
+            }}
+            className="inline-flex min-h-11 items-center gap-2 rounded-sm border border-white/70 bg-black/70 px-3 text-[11px] font-semibold text-white/85 backdrop-blur-sm transition hover:border-white hover:bg-white/10 hover:text-white"
+            title="Abre o player em uma WebviewWindow nativa do Tauri, sem sandbox e com bloqueio de pop-ups/anúncios"
+          >
+            <ExternalLink size={13} aria-hidden="true" />
+            Abrir em WebView nativa
+          </button>
           {onSwitch && (
             <button
               type="button"

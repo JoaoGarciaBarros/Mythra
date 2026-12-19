@@ -19,6 +19,9 @@ pub struct RequestOptions {
     /// Força uma nova busca por título em outro espelho para capítulos de
     /// livros (usado pelo botão "Buscar por título em outro espelho").
     pub by_title: bool,
+    /// Modo diagnóstico completo: consulta todos os espelhos habilitados até o
+    /// fim, sem retorno antecipado/early-exit, cooldown ou cancelamento.
+    pub include_all_mirrors: bool,
 }
 
 impl RequestOptions {
@@ -33,12 +36,22 @@ impl RequestOptions {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
             by_title: false,
+            include_all_mirrors: false,
         }
     }
 
     pub fn with_by_title(mut self, by_title: bool) -> Self {
         self.by_title = by_title;
         self
+    }
+
+    pub fn with_include_all_mirrors(mut self, include_all_mirrors: bool) -> Self {
+        self.include_all_mirrors = include_all_mirrors;
+        self
+    }
+
+    pub fn include_all_mirrors(&self) -> bool {
+        self.include_all_mirrors
     }
 
     pub fn mirror_id(&self) -> Option<&str> {

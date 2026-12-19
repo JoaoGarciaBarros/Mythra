@@ -23,7 +23,7 @@ export interface LocalBookButtonProps {
  */
 export default function LocalBookButton({
   onSelect,
-  label = "Abrir arquivo local (.epub / .pdf / .cbz)",
+  label = "Abrir arquivo local (.epub / .pdf / .cbz / .zip)",
   className,
   style,
   compact = false,

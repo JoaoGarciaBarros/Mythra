@@ -23,6 +23,7 @@ use crate::models::{StreamFormat, StreamKind, StreamSource, SubtitleTrack};
 use crate::BROWSER_USER_AGENT;
 
 const KAIR0U_BASE: &str = "https://www.kairou.space";
+const ACCEPT_LANGUAGE_PT_BR: &str = "pt-BR,pt;q=0.9,en;q=0.8";
 const SESSION_COOKIE_NAME: &str = "kairou_playback=";
 const SESSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_POW_ATTEMPTS: u32 = 2_000_000;
@@ -48,14 +49,14 @@ pub(crate) fn is_kairou_url(url: &Url) -> bool {
 }
 
 /// Retorna o cookie de sessão válido, criando-o (ou renovando-o) sob demanda.
-pub(crate) async fn ensure_session(client: &Client) -> Result<String> {
+pub(crate) async fn ensure_session(client: &Client, timeout_ms: u64) -> Result<String> {
     let mut guard = session_cache().lock().await;
     if let Some(cached) = guard.as_ref() {
         if cached.obtained_at.elapsed() < SESSION_TTL {
             return Ok(cached.cookie.clone());
         }
     }
-    let cookie = create_session(client).await?;
+    let cookie = create_session(client, timeout_ms).await?;
     *guard = Some(CachedSession {
         cookie: cookie.clone(),
         obtained_at: Instant::now(),
@@ -70,7 +71,8 @@ pub(crate) async fn invalidate_session() {
     *guard = None;
 }
 
-async fn create_session(client: &Client) -> Result<String> {
+async fn create_session(client: &Client, timeout_ms: u64) -> Result<String> {
+    let request_timeout = Duration::from_millis(timeout_ms.max(1));
     let challenge_url = format!("{KAIR0U_BASE}/api/playback/challenge");
     let challenge_response = client
         .get(&challenge_url)
@@ -78,8 +80,12 @@ async fn create_session(client: &Client) -> Result<String> {
         .header(ACCEPT, "application/json")
         .header(ORIGIN, KAIR0U_BASE)
         .header(REFERER, format!("{KAIR0U_BASE}/"))
+        .header("Accept-Language", ACCEPT_LANGUAGE_PT_BR)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
         .header("X-Kairou-Playback", "1")
-        .timeout(Duration::from_secs(10))
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|error| {
@@ -113,10 +119,14 @@ async fn create_session(client: &Client) -> Result<String> {
         .header(ACCEPT, "application/json")
         .header(ORIGIN, KAIR0U_BASE)
         .header(REFERER, format!("{KAIR0U_BASE}/"))
+        .header("Accept-Language", ACCEPT_LANGUAGE_PT_BR)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
         .header("X-Kairou-Playback", "1")
         .header("X-Kairou-Challenge", challenge)
         .header("X-Kairou-Nonce", nonce)
-        .timeout(Duration::from_secs(10))
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|error| {
@@ -184,6 +194,9 @@ pub(crate) fn solve_pow_challenge(challenge: &str) -> Result<String> {
 pub(crate) struct KairouFetch {
     pub streams: Vec<StreamSource>,
     pub response_snippet: String,
+    /// Latência total informada pelo próprio JSON do Kairou (`totalLatencyMs`),
+    /// usada apenas como fallback quando o relógio local medir 0 ms.
+    pub reported_latency_ms: Option<u64>,
 }
 
 /// Extrai fontes diretamente da API do Kairou com o módulo nativo (PoW +
@@ -192,7 +205,9 @@ pub(crate) async fn fetch_streams(
     client: &Client,
     extract_url: &str,
     allow_unsandboxed: bool,
+    timeout_ms: u64,
 ) -> Result<KairouFetch> {
+    let request_timeout = Duration::from_millis(timeout_ms.max(1));
     let base = Url::parse(extract_url.trim()).map_err(|error| {
         MythraError::InvalidInput(format!("URL de extração Kairou inválida: {error}"))
     })?;
@@ -203,16 +218,20 @@ pub(crate) async fn fetch_streams(
     }
     let mut retry = true;
     let response = loop {
-        let cookie = ensure_session(client).await?;
+        let cookie = ensure_session(client, timeout_ms).await?;
         let response = client
             .get(base.clone())
             .header(USER_AGENT, BROWSER_USER_AGENT)
             .header(ACCEPT, "application/json")
             .header(ORIGIN, KAIR0U_BASE)
             .header(REFERER, format!("{KAIR0U_BASE}/"))
+            .header("Accept-Language", ACCEPT_LANGUAGE_PT_BR)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty")
             .header("X-Kairou-Playback", "1")
             .header("Cookie", cookie)
-            .timeout(Duration::from_secs(30))
+            .timeout(request_timeout)
             .send()
             .await
             .map_err(|error| {
@@ -257,6 +276,7 @@ pub(crate) async fn fetch_streams(
             "Kairou nativo: JSON inválido em /api/extract: {error}; trecho: {response_snippet}"
         ))
     })?;
+    let reported_latency_ms = reported_latency_ms_from_payload(&payload);
     let sources = extract_sources_array(&payload);
     let mut streams: Vec<StreamSource> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -367,7 +387,31 @@ pub(crate) async fn fetch_streams(
     Ok(KairouFetch {
         streams,
         response_snippet,
+        reported_latency_ms,
     })
+}
+
+fn reported_latency_ms_from_payload(payload: &Value) -> Option<u64> {
+    fn walk(value: &Value) -> Option<u64> {
+        match value {
+            Value::Object(map) => {
+                for key in ["totalLatencyMs", "total_latency_ms"] {
+                    if let Some(raw) = map.get(key) {
+                        if let Some(ms) = raw.as_u64() {
+                            return Some(ms);
+                        }
+                        if let Some(ms) = raw.as_f64().filter(|ms| *ms >= 0.0) {
+                            return Some(ms.round() as u64);
+                        }
+                    }
+                }
+                map.values().find_map(walk)
+            }
+            Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(payload)
 }
 
 fn kairou_headers() -> HashMap<String, String> {
@@ -375,6 +419,13 @@ fn kairou_headers() -> HashMap<String, String> {
     headers.insert("referer".to_owned(), format!("{KAIR0U_BASE}/"));
     headers.insert("origin".to_owned(), KAIR0U_BASE.to_owned());
     headers.insert("user-agent".to_owned(), BROWSER_USER_AGENT.to_owned());
+    headers.insert(
+        "accept-language".to_owned(),
+        ACCEPT_LANGUAGE_PT_BR.to_owned(),
+    );
+    headers.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+    headers.insert("sec-fetch-mode".to_owned(), "cors".to_owned());
+    headers.insert("sec-fetch-dest".to_owned(), "empty".to_owned());
     headers
 }
 
@@ -420,6 +471,19 @@ mod tests {
         assert!(!is_kairou_url(
             &Url::parse("https://example.com/api/extract").unwrap()
         ));
+    }
+
+    #[test]
+    fn extracts_reported_total_latency_ms_from_kairou_payload() {
+        let payload = serde_json::json!({
+            "sources": [],
+            "totalLatencyMs": 5294
+        });
+        assert_eq!(reported_latency_ms_from_payload(&payload), Some(5294));
+        let nested = serde_json::json!({
+            "data": { "meta": { "total_latency_ms": 10514 } }
+        });
+        assert_eq!(reported_latency_ms_from_payload(&nested), Some(10514));
     }
 
     #[test]

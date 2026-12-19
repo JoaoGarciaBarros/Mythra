@@ -1394,12 +1394,59 @@ export default function Watch({
       />
     ) : null;
 
+  const handleTestAllDiagnostics = async (): Promise<MirrorDiagnostic[]> => {
+    let streamDiagnostics: MirrorDiagnostic[] = [];
+    if (activeProviderId && selectedUnitId) {
+      try {
+        const response = await getStreamsResponse(activeProviderId, selectedUnitId, undefined, {
+          mirror: null,
+          includeAllMirrors: true,
+        });
+        streamDiagnostics = response.diagnostics ?? [];
+      } catch (error) {
+        if (error instanceof ApiError && error.diagnostics.length > 0) {
+          streamDiagnostics = error.diagnostics;
+        } else {
+          throw error;
+        }
+      }
+    }
+    let resolutionDiagnostics = resolution?.diagnostics ?? [];
+    if (!activeProviderId || !selectedUnitId) {
+      try {
+        const resolved = await resolveSources(
+          provider,
+          mediaId,
+          readPreferredSourceProvider(),
+          undefined,
+          { mirror: null, includeAllMirrors: true },
+        );
+        resolutionDiagnostics = resolved.diagnostics ?? resolutionDiagnostics;
+      } catch (error) {
+        if (error instanceof ApiError && error.diagnostics.length > 0) {
+          resolutionDiagnostics = error.diagnostics;
+        } else {
+          throw error;
+        }
+      }
+    }
+    setRuntimeDiagnostics((previous) =>
+      mergeDiagnostics(
+        previous.filter((item) => item.action !== "streams"),
+        streamDiagnostics,
+      ),
+    );
+    const merged = mergeDiagnostics(resolutionDiagnostics, streamDiagnostics);
+    return merged;
+  };
+
   const diagnosticsPanel = resolution ? (
     <SourceDiagnosticsPanel
       diagnostics={combinedDiagnostics}
       activeLabel={activeMirrorLabel}
       activeMirrorId={selectedMirrorId}
       emptyMessage="Os espelhos das extensões compatíveis aparecerão aqui durante a busca por fontes."
+      onTestAll={handleTestAllDiagnostics}
     />
   ) : null;
 

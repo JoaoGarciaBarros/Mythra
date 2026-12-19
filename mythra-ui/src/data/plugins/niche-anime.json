@@ -3,7 +3,7 @@
   "name": "Animes",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Animes (AniList keyed): AniFlow (JSON/HLS + fallback embed), MegaPlay (embed) e Kairou (PoW nativo SHA-256; fontes reais HLS/MP4 de Sakura/Kaze/Hikari) ativos; AniBD, MegaPlay.su, AniNeko, HiAnime e Goyabu (Cloudflare Turnstile) desativados com o motivo real.",
+  "description": "Nicho Animes (AniList keyed): AniFlow (JSON/HLS + fallback embed), MegaPlay (embed) e Kairou (PoW nativo SHA-256; fontes reais HLS/MP4 de Sakura/Kaze/Hikari) ativos; MegaPlay.su verificado pela documentação oficial e Goyabu configurado com bypass Cloudflare via WebviewWindow/cache de cf_clearance. AniBD, AniNeko e HiAnime foram removidos.",
   "capabilities": [
     "video"
   ],
@@ -139,122 +139,36 @@
       }
     },
     {
-      "id": "anibd",
-      "name": "anibd",
-      "enabled": false,
-      "mode": "embed",
-      "validation_status": "failed",
-      "last_error": "HTTP 404",
-      "note": "Desativado após teste real: endpoint api2.php retornou HTTP 404.",
-      "media_types": [
-        "anime"
-      ],
-      "url_template": "https://epeng.animeapps.top/api2.php?epid={anilist_id}",
-      "stream_url_template": "https://epeng.animeapps.top/api2.php?epid={anilist_id}",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://epeng.animeapps.top/api2.php?epid={anilist_id}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "json_path",
-                "root_path": "",
-                "fields": {
-                  "url": "url"
-                }
-              }
-            }
-          ]
-        }
-      }
-    },
-    {
       "id": "megaplay-su",
       "name": "megaplay-su",
       "enabled": false,
       "mode": "embed",
       "validation_status": "failed",
       "last_error": "DNS/Conexão recusada",
-      "note": "Desativado após teste real: API respondeu HTTP 403 forbidden.",
+      "note": "Documentação oficial verificada em https://ani.megaplay.su/#docs-usage: endpoints /ani/{id}/{ep}/sub|dub (embed HTML) e /api/ani/{id}/{ep}/sub|dub (JSON com source HLS). Endpoint atualizado para /api/ani/{anilist_id}/{episode}/sub com fallback embed /ani/{anilist_id}/{episode}/sub. Desativado após teste real anterior (HTTP 403); mantenha OFF até validação ao vivo.",
       "media_types": [
         "anime"
       ],
-      "url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}",
-      "stream_url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}",
+      "url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}/sub",
+      "stream_url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}/sub",
       "endpoints": {
         "streams": {
           "fallbacks": [
             {
-              "url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}",
+              "url_template": "https://ani.megaplay.su/api/ani/{anilist_id}/{episode}/sub",
               "method": "GET",
               "min_timeout_ms": 8000,
               "extractor": {
                 "type": "json_path",
                 "root_path": "",
                 "fields": {
-                  "url": "url"
+                  "url": "source",
+                  "quality": "quality"
                 }
               }
-            }
-          ]
-        }
-      }
-    },
-    {
-      "id": "anineko",
-      "name": "anineko",
-      "enabled": false,
-      "mode": "embed",
-      "validation_status": "failed",
-      "last_error": "DNS/Conexão recusada",
-      "note": "Desativado após teste real: host expirou por timeout e exige busca por slug/HTML.",
-      "media_types": [
-        "anime"
-      ],
-      "url_template": "https://anineko.to/browser?keyword={title}",
-      "stream_url_template": "https://anineko.to/browser?keyword={title}",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
+            },
             {
-              "url_template": "https://anineko.to/browser?keyword={title}",
-              "method": "GET",
-              "min_timeout_ms": 8000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      }
-    },
-    {
-      "id": "hianime",
-      "name": "hianime",
-      "enabled": false,
-      "mode": "embed",
-      "validation_status": "failed",
-      "last_error": "DNS/Conexão recusada",
-      "note": "Desativado após teste real: host expirou por timeout (Cloudflare) e não aceita AniList ID direto.",
-      "media_types": [
-        "anime"
-      ],
-      "url_template": "https://hianime.to/search?keyword={title}",
-      "stream_url_template": "https://hianime.to/search?keyword={title}",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://hianime.to/search?keyword={title}",
+              "url_template": "https://ani.megaplay.su/ani/{anilist_id}/{episode}/sub",
               "method": "GET",
               "min_timeout_ms": 8000,
               "extractor": {
@@ -312,11 +226,10 @@
     {
       "id": "goyabu",
       "name": "goyabu",
-      "enabled": false,
+      "enabled": true,
       "mode": "embed",
-      "validation_status": "failed",
-      "last_error": "HTTP 403 Cloudflare Turnstile",
-      "note": "Goyabu (anime PT-BR legendado/dublado) está atrás de Turnstile/Cloudflare em todas as rotas; busca, detalhes, episódios e player (mp4/m3u8/iframe) não puderam ser verificados por HTTP nativo. Desativado.",
+      "validation_status": "pending",
+      "note": "Goyabu (anime PT-BR legendado/dublado) entrega embeds Blogger (googlevideo) e ativa desafio Cloudflare/Turnstile em requisições diretas. O mythra-core resolve o desafio automaticamente via WebviewWindow oculta + cache de cf_clearance/User-Agent por domínio e reutiliza os cookies no reqwest; falhas 403/Cloudflare ficam isoladas por espelho e entram em cooldown sem derrubar os demais. Mantido ON/pending para o fluxo de bypass.",
       "media_types": [
         "anime"
       ],
@@ -342,6 +255,10 @@
             }
           ]
         }
+      },
+      "headers": {
+        "Referer": "https://goyabu.io/",
+        "Origin": "https://goyabu.io"
       }
     }
   ]

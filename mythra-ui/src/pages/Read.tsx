@@ -41,6 +41,7 @@ import { MythraEmblem, MythraMonogram } from "../components/MythraLogo";
 import BookReader, { type BookReaderSource } from "../components/readers/BookReader";
 import LocalBookButton from "../components/readers/LocalBookButton";
 import { fetchSampleLocalBook } from "../lib/localLibrary";
+import { cleanupReaderDocumentState } from "../lib/viewerCleanup";
 import SourceDiagnosticsPanel from "../components/SourceDiagnosticsPanel";
 import SourceSelector, {
   buildMirrorOptions,
@@ -736,6 +737,14 @@ export default function Read({
     onRegisterFlush(flush);
     return () => onRegisterFlush(null);
   }, [flush, onRegisterFlush]);
+
+  // Garante que nenhum estilo/fullscreen do leitor sobreviva à navegação de
+  // saída (a rota seguinte não pode herdar body overflow/fixed ou backdrop).
+  useEffect(() => {
+    return () => {
+      cleanupReaderDocumentState();
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -2299,7 +2308,7 @@ export default function Read({
           <h2 className="text-sm font-bold uppercase tracking-wider text-white/85">Idioma</h2>
           <p className="mt-1 text-xs leading-relaxed text-white/55">
             Prioriza resultados e capítulos no idioma escolhido e propaga o filtro aos provedores
-            que suportam idioma (Open Library, Archive, LibGen, Comick).
+            que suportam idioma (Gutendex, Open Library, Archive, Google Books, Comick).
           </p>
         </div>
         <label className="relative min-w-[12rem]">
@@ -2329,12 +2338,55 @@ export default function Read({
     </section>
   );
 
+  const handleTestAllDiagnostics = async (): Promise<MirrorDiagnostic[]> => {
+    let actionDiagnostics: MirrorDiagnostic[] = [];
+    try {
+      if (activeProviderId && selectedChapterId) {
+        const response = await getPagesResponse(activeProviderId, selectedChapterId, undefined, {
+          mirror: null,
+          language: selectedLanguage || null,
+          includeAllMirrors: true,
+        });
+        actionDiagnostics = response.diagnostics ?? [];
+      } else if (activeProviderId && activeMediaId) {
+        const response = await getChaptersResponse(activeProviderId, activeMediaId, undefined, {
+          mirror: null,
+          language: selectedLanguage || null,
+          includeAllMirrors: true,
+        });
+        actionDiagnostics = response.diagnostics ?? [];
+      } else {
+        const resolved = await resolveSources(
+          provider,
+          mediaId,
+          readPreferredSourceProvider(),
+          undefined,
+          {
+            mirror: null,
+            language: selectedLanguage || null,
+            includeAllMirrors: true,
+          },
+        );
+        actionDiagnostics = resolved.diagnostics ?? [];
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.diagnostics.length > 0) {
+        actionDiagnostics = error.diagnostics;
+      } else {
+        throw error;
+      }
+    }
+    setRuntimeDiagnostics((previous) => mergeDiagnostics(previous, actionDiagnostics));
+    return mergeDiagnostics(resolution?.diagnostics ?? [], actionDiagnostics);
+  };
+
   const diagnosticsPanel = resolution ? (
     <SourceDiagnosticsPanel
       diagnostics={combinedDiagnostics}
       activeLabel={activeMirrorLabel}
       activeMirrorId={selectedMirrorId}
       emptyMessage="Os espelhos das extensões de leitura aparecerão aqui durante a busca por páginas."
+      onTestAll={handleTestAllDiagnostics}
     />
   ) : null;
 

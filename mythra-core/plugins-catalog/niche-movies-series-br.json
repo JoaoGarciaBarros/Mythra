@@ -3,7 +3,7 @@
   "name": "Filmes & Séries BR",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Filmes & Séries PT-BR (Catalog-First): recebe tmdb_id/imdb_id do catálogo TMDB e resolve reprodução sob demanda via Coruja (watchplay.shop, embed validado em iframe sandbox) e Kairou (agregador com PoW nativo SHA-256, HLS/MP4/DASH via proxy). SuperFlixAPI, Pomfy, SuperFlixAPI .lat, Tucano, Gavião, Zephyr e Jade ficam desativados com o motivo real em note/last_error.",
+  "description": "Nicho Filmes & Séries PT-BR (Catalog-First): recebe tmdb_id/imdb_id do catálogo TMDB e resolve reprodução sob demanda via Coruja (watchplay.shop, embed validado em iframe sandbox) e Kairou (agregador com PoW nativo SHA-256, HLS/MP4/DASH via proxy). SuperFlixAPI (superflixapi.boats/doc), Pomfy (api.pomfy.stream), SuperFlixAPI .lat (superflixapi.lat/docs) e Zephyr/Cinezo (cinezo.live/#features) ficam desativados/verificados conforme documentação oficial; Tucano, Gavião e Jade foram removidos.",
   "capabilities": [
     "video"
   ],
@@ -71,7 +71,7 @@
         }
       },
       "last_error": "DNS/Conexão recusada",
-      "note": "Teste real com fallback DoH (Cloudflare/Google): superflixapi.boats falhou no handshake TLS nesta rede; desativado para não falhar a cada busca."
+      "note": "Documentação oficial verificada em https://superflixapi.boats/doc: GET /filme/{id} (TMDB/IMDb) e GET /serie/{id}/{temporada}/{episodio} (unificado para séries/animes/doramas). Teste real com fallback DoH: superflixapi.boats falhou no handshake TLS nesta rede; desativado para não falhar a cada busca."
     },
     {
       "id": "pomfy",
@@ -84,13 +84,13 @@
         "series",
         "anime"
       ],
-      "url_template": "https://api.pomfy.stream/filme/{tmdb_id}?formato=json",
-      "stream_url_template": "https://api.pomfy.stream/filme/{tmdb_id}?formato=json",
+      "url_template": "https://api.pomfy.stream/filme/{tmdb_id}",
+      "stream_url_template": "https://api.pomfy.stream/filme/{tmdb_id}",
       "endpoints": {
         "streams": {
           "fallbacks": [
             {
-              "url_template": "https://api.pomfy.stream/filme/{tmdb_id}?formato=json",
+              "url_template": "https://api.pomfy.stream/filme/{tmdb_id}",
               "method": "GET",
               "min_timeout_ms": 8000,
               "extractor": {
@@ -104,7 +104,7 @@
               }
             },
             {
-              "url_template": "https://api.pomfy.stream/serie/{tmdb_id}/{season}/{episode}?formato=json",
+              "url_template": "https://api.pomfy.stream/serie/{tmdb_id}/{season}/{episode}",
               "method": "GET",
               "min_timeout_ms": 8000,
               "extractor": {
@@ -121,7 +121,7 @@
         }
       },
       "last_error": "HTTP 403",
-      "note": "Teste real com DoH: api.pomfy.stream/filme/550?formato=json e /serie/1399/1/1?formato=json retornaram HTTP 403; desativado."
+      "note": "Documentação oficial verificada em https://api.pomfy.stream/: base HTTPS/JSON, GET /filme/{tmdb_id} e GET /serie/{tmdb_id}/{temporada}/{episodio} (iframe/webview). Teste real com DoH: api.pomfy.stream retornou HTTP 403; desativado."
     },
     {
       "id": "superflixapi-lat",
@@ -129,19 +129,19 @@
       "enabled": false,
       "mode": "embed",
       "validation_status": "failed",
-      "note": "Teste real com DoH: superflixapi.lat redirecionou para portal do provedor/ISP (200.201.3.207/UserCheck/PortalMain) com certificado não confiável; desativado.",
+      "note": "Documentação oficial verificada em https://superflixapi.lat/docs: host de embed é https://www.superflixapi.lat/filme/{tmdb_id} e /serie/{tmdb_id}/{temporada}/{episodio}. Teste real com DoH: superflixapi.lat redirecionou para portal do provedor/ISP (200.201.3.207/UserCheck/PortalMain) com certificado não confiável; desativado.",
       "media_types": [
         "movie",
         "series",
         "anime"
       ],
-      "url_template": "https://superflixapi.lat/filme/{tmdb_id}",
-      "stream_url_template": "https://superflixapi.lat/filme/{tmdb_id}",
+      "url_template": "https://www.superflixapi.lat/filme/{tmdb_id}",
+      "stream_url_template": "https://www.superflixapi.lat/filme/{tmdb_id}",
       "endpoints": {
         "streams": {
           "fallbacks": [
             {
-              "url_template": "https://superflixapi.lat/filme/{tmdb_id}",
+              "url_template": "https://www.superflixapi.lat/filme/{tmdb_id}",
               "method": "GET",
               "min_timeout_ms": 8000,
               "extractor": {
@@ -156,7 +156,7 @@
               }
             },
             {
-              "url_template": "https://superflixapi.lat/serie/{tmdb_id}/{season}/{episode}",
+              "url_template": "https://www.superflixapi.lat/serie/{tmdb_id}/{season}/{episode}",
               "method": "GET",
               "min_timeout_ms": 8000,
               "extractor": {
@@ -227,100 +227,13 @@
       }
     },
     {
-      "id": "tucano",
-      "name": "tucano",
-      "enabled": false,
-      "mode": "embed",
-      "validation_status": "failed",
-      "last_error": "HTTP 502: player embed-api.clickhost.xyz carrega, mas /embed/stream/11525220 retornou 502 Bad Gateway e o vídeo ficou readyState 0; rota sem ?ad_played=1 exige anúncio.",
-      "note": "Sub-provedor interno do Kairou (Tucano), PT-BR Dub. Player direto exige anúncio e o stream falhou com 502 neste teste; desativado.",
-      "media_types": [
-        "movie",
-        "series"
-      ],
-      "url_template": "https://embed-api.clickhost.xyz/embed/filme/{tmdb_id}",
-      "stream_url_template": "https://embed-api.clickhost.xyz/embed/filme/{tmdb_id}",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://embed-api.clickhost.xyz/embed/filme/{tmdb_id}?ad_played=1",
-              "method": "GET",
-              "min_timeout_ms": 9000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            },
-            {
-              "url_template": "https://embed-api.clickhost.xyz/embed/serie/{tmdb_id}/{season}/{episode}?ad_played=1",
-              "method": "GET",
-              "min_timeout_ms": 9000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      }
-    },
-    {
-      "id": "gaviao",
-      "name": "gaviao",
-      "enabled": false,
-      "mode": "embed",
-      "validation_status": "failed",
-      "last_error": "DNS/Conexão recusada",
-      "note": "Sub-provedor interno do Kairou (Gavião), PT-BR Dub/Leg. Teste com DoH: topflix.actor/filme/{tmdb_id} e topflixfilm.live redirecionam para portal do provedor/ISP (200.201.3.207/UserCheck/PortalMain); template de teste aponta para filme/{tmdb_id}, não a raiz. Desativado.",
-      "media_types": [
-        "movie",
-        "series"
-      ],
-      "url_template": "https://topflix.actor/filme/{tmdb_id}",
-      "stream_url_template": "https://topflix.actor/filme/{tmdb_id}",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://topflix.actor/filme/{tmdb_id}",
-              "method": "GET",
-              "min_timeout_ms": 9000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      }
-    },
-    {
       "id": "zephyr",
       "name": "zephyr",
       "enabled": false,
       "mode": "embed",
       "validation_status": "failed",
       "last_error": "DNS/Conexão recusada",
-      "note": "Sub-provedor interno do Kairou (Zephyr), 1080p HEVC DASH/MP4 via player.cinezo.live + proxy.yenime.net. Teste com DoH: player.cinezo.live/movie/{tmdb_id} redireciona para portal do provedor/ISP e proxy.yenime.net falha no handshake TLS; template de teste corrigido de / para movie/{tmdb_id}. Desativado.",
+      "note": "Sub-provedor Kairou / Cinezo (Zephyr), 1080p HEVC DASH/MP4 via player.cinezo.live + proxy.yenime.net. Documentação/features verificadas em https://cinezo.live/#features; endpoint do player mantido como /movie/{tmdb_id}. Teste com DoH: player.cinezo.live/movie/{tmdb_id} redireciona para portal do provedor/ISP e proxy.yenime.net falha no handshake TLS; desativado.",
       "media_types": [
         "movie",
         "series"
@@ -350,48 +263,12 @@
       }
     },
     {
-      "id": "jade",
-      "name": "jade",
-      "enabled": false,
-      "mode": "embed",
-      "validation_status": "failed",
-      "last_error": "DNS/Conexão recusada",
-      "note": "Sub-provedor interno do Kairou (Jade), PT-BR Dub via HLS em embedplayer2.xyz/cdn/hls/{hash}/master.m3u8?... . Teste com DoH: embedplayer2.xyz/movie/{tmdb_id} redireciona para portal do provedor/ISP; template de teste corrigido de / para movie/{tmdb_id} (rota real bloqueada). Desativado.",
-      "media_types": [
-        "movie",
-        "series"
-      ],
-      "url_template": "https://embedplayer2.xyz/movie/{tmdb_id}",
-      "stream_url_template": "https://embedplayer2.xyz/movie/{tmdb_id}",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://embedplayer2.xyz/movie/{tmdb_id}",
-              "method": "GET",
-              "min_timeout_ms": 9000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      }
-    },
-    {
       "id": "kairou",
       "name": "kairou",
       "enabled": true,
       "mode": "auto",
       "validation_status": "validated",
-      "note": "Agregador SPA React/Vite (kairou.space) com suporte nativo ao PoW SHA-256 no mythra-core: GET /api/playback/challenge (X-Kairou-Playback: 1) -> nonce de 12 bits -> POST /api/playback/session (X-Kairou-Challenge/X-Kairou-Nonce) -> cookie kairou_playback em cache, renovado em 403. /api/extract devolve HLS/MP4/DASH reais via /api/proxy (testado Matrix 603 e Breaking Bad 1396 S01E01; Fight Club 550 também retornou 3 fontes). Sub-provedores internos documentados: coruja (ativo/embed), gavião/zephyr/tucano/jade (bloqueados/502), Obsidian/Aether/Vortex (http_403), Koi/Velvet (cached_miss), Solstice (sources_rejected), Lyra/Polaris/Orion (skipped), Aurora/Zeus (http_0), Sabiá (http_404/http_0), Arara (unavailable).",
+      "note": "Agregador SPA React/Vite (kairou.space) com suporte nativo ao PoW SHA-256 no mythra-core: GET /api/playback/challenge (X-Kairou-Playback: 1) -> nonce de 12 bits -> POST /api/playback/session (X-Kairou-Challenge/X-Kairou-Nonce) -> cookie kairou_playback em cache, renovado em 403. /api/extract devolve HLS/MP4/DASH reais via /api/proxy (testado Matrix 603 e Breaking Bad 1396 S01E01; Fight Club 550 também retornou 3 fontes). Sub-provedores internos documentados: coruja (ativo/embed), sub-provedores alternativos bloqueados/502, Obsidian/Aether/Vortex (http_403), Koi/Velvet (cached_miss), Solstice (sources_rejected), Lyra/Polaris/Orion (skipped), Aurora/Zeus (http_0), Sabiá (http_404/http_0), Arara (unavailable).",
       "media_types": [
         "movie",
         "series"
