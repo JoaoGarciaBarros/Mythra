@@ -115,13 +115,13 @@ cargo tauri android build --apk --target aarch64 --target armv7 --ci
 Saída do APK:
 
 ```text
-src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+src-tauri/gen/android/app/build/outputs/apk/universal/release/Mythra_1.0.0.apk
 ```
 
 Para instalar via `adb`:
 
 ```bash
-adb install -r "src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
+adb install -r "src-tauri/gen/android/app/build/outputs/apk/universal/release/Mythra_1.0.0.apk"
 ```
 
 ### Detalhes do suporte Android / TV
