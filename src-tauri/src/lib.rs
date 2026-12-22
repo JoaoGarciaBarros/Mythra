@@ -32,67 +32,204 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::io::Write as IoWrite;
 use std::path::Path;
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+#[cfg(desktop)]
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+#[cfg(desktop)]
+use tauri::WebviewUrl;
+use tauri::WebviewWindowBuilder;
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use mythra_core::webview::{WebViewFallbackRequest, WebViewFallbackResult};
 
+#[cfg(desktop)]
 static WEBVIEW_FALLBACK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+#[cfg(desktop)]
 static EMBED_WINDOW_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Abre a pasta que contém um arquivo baixado (ou a própria pasta) no
 /// gerenciador de arquivos do sistema. Usado pelo botão "Abrir pasta" da aba
 /// Downloads.
 #[tauri::command]
-fn open_download_folder(path: String) -> Result<(), String> {
+async fn open_download_folder(app: AppHandle, path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Err("caminho do download não informado".to_owned());
+        return Err("caminho do download nao informado".to_owned());
     }
-    let candidate = std::path::PathBuf::from(trimmed);
-    let metadata = std::fs::metadata(&candidate)
-        .map_err(|error| format!("arquivo/pasta não encontrado: {error}"))?;
-    let folder = if metadata.is_dir() {
-        candidate
-    } else {
-        candidate
-            .parent()
-            .ok_or_else(|| "não foi possível determinar a pasta do arquivo".to_owned())?
-            .to_path_buf()
-    };
-    if !folder.exists() {
-        return Err(format!("pasta '{}' não existe", folder.display()));
-    }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(&folder)
-            .spawn()
-            .map_err(|error| format!("não foi possível abrir o Explorer: {error}"))?;
+        let _ = (app, trimmed);
+        return Err("abrir pasta nao e suportado neste dispositivo movel".to_owned());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        std::process::Command::new("open")
-            .arg(&folder)
-            .spawn()
-            .map_err(|error| format!("não foi possível abrir o Finder: {error}"))?;
+        let candidate = std::path::PathBuf::from(trimmed);
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|error| format!("arquivo/pasta nao encontrado: {error}"))?;
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(data_dir) = app.path().app_data_dir() {
+            if let Ok(root) = std::fs::canonicalize(data_dir.join("downloads")) {
+                roots.push(root);
+            }
+            if let Ok(root) = std::fs::canonicalize(&data_dir) {
+                roots.push(root);
+            }
+        }
+        if let Ok(download_dir) = app.path().download_dir() {
+            for root in [download_dir.join("Mythra"), download_dir] {
+                if let Ok(root) = std::fs::canonicalize(root) {
+                    roots.push(root);
+                }
+            }
+        }
+        if let Some(env_dir) = std::env::var_os("MYTHRA_DOWNLOADS_DIR") {
+            if let Ok(root) = std::fs::canonicalize(env_dir) {
+                roots.push(root);
+            }
+        }
+        if let Some(root) = configured_downloads_root(&app).await {
+            roots.push(root);
+        }
+        if !roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err("caminho fora dos diretorios de downloads permitidos".to_owned());
+        }
+        let folder = if canonical.is_dir() {
+            canonical
+        } else {
+            canonical
+                .parent()
+                .ok_or_else(|| "nao foi possivel determinar a pasta do arquivo".to_owned())?
+                .to_path_buf()
+        };
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&folder)
+                .spawn()
+                .map_err(|error| format!("nao foi possivel abrir o Explorer: {error}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&folder)
+                .spawn()
+                .map_err(|error| format!("nao foi possivel abrir o Finder: {error}"))?;
+        }
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+        ))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&folder)
+                .spawn()
+                .map_err(|error| {
+                    format!("nao foi possivel abrir o gerenciador de arquivos: {error}")
+                })?;
+        }
+        Ok(())
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+}
+
+/// Lê o `downloads_dir` personalizado persistido no SQLite para autorizar o
+/// botão "Abrir pasta" também em pastas escolhidas pelo usuário.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn configured_downloads_root(app: &AppHandle) -> Option<std::path::PathBuf> {
+    let data_dir = app.path().app_data_dir().ok()?;
+    let database_path = data_dir.join("mythra.db");
+    if !database_path.exists() {
+        return None;
+    }
+    let storage = mythra_core::SqliteStorage::open(&database_path).await.ok()?;
+    let raw = mythra_core::StorageRepository::get_setting(&storage, "downloads_dir")
+        .await
+        .ok()
+        .flatten()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(trimmed).ok()
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_blocking() -> Result<Option<String>, String> {
+    let script = r#"Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; $dialog.Description = 'Escolha a pasta de downloads do Mythra'; $dialog.ShowNewFolderButton = $true; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }"#;
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|error| format!("nao foi possivel abrir o seletor de pasta: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "falha ao abrir o seletor de pasta".to_owned()
+        } else {
+            stderr
+        });
+    }
+    let selected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!selected.is_empty()).then_some(selected))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_blocking() -> Result<Option<String>, String> {
+    let output = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "POSIX path of (choose folder with prompt \"Escolha a pasta de downloads do Mythra\")",
+        ])
+        .output()
+        .map_err(|error| format!("nao foi possivel abrir o seletor de pasta: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if stderr.contains("User canceled") || stderr.is_empty() {
+            return Ok(None);
+        }
+        return Err(stderr);
+    }
+    let selected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!selected.is_empty()).then_some(selected))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_folder_blocking() -> Result<Option<String>, String> {
+    let output = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--title=Escolha a pasta de downloads do Mythra",
+        ])
+        .output()
+        .map_err(|error| format!("nao foi possivel abrir o seletor de pasta: {error}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let selected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!selected.is_empty()).then_some(selected))
+}
+
+/// Abre o seletor nativo de pasta no Desktop para escolher o destino dos
+/// downloads. No Android retorna `None` (Scoped Storage usa pasta interna +
+/// exportação via MediaStore).
+#[tauri::command]
+async fn pick_download_folder() -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&folder)
-            .spawn()
-            .map_err(|error| {
-                format!("não foi possível abrir o gerenciador de arquivos: {error}")
-            })?;
+        Ok(None)
     }
-    Ok(())
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tauri::async_runtime::spawn_blocking(pick_folder_blocking)
+            .await
+            .map_err(|error| format!("falha ao abrir o seletor de pasta: {error}"))?
+    }
 }
 
 /// Abre um player/embed em uma `WebviewWindow` nativa controlada.
@@ -101,52 +238,82 @@ fn open_download_folder(path: String) -> Result<(), String> {
 /// bloqueia pop-ups (`on_new_window`) e restringe a navegação ao domínio do
 /// player (`on_navigation`), evitando redirecionamentos de anúncios.
 #[tauri::command]
-fn open_embed_window(app: AppHandle, url: String, title: Option<String>) -> Result<(), String> {
-    let target =
-        tauri::Url::parse(url.trim()).map_err(|error| format!("URL de embed inválida: {error}"))?;
-    if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
-        return Err("a janela de embed aceita apenas URLs http/https".to_owned());
+async fn open_embed_window(
+    app: AppHandle,
+    url: String,
+    title: Option<String>,
+) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, url, title);
+        return Err(
+            "A janela nativa do player nao e suportada no Android/iOS. Use o player embed na propria tela."
+                .to_owned(),
+        );
     }
-    let allowed_host = target
-        .host_str()
-        .unwrap_or_default()
-        .trim_start_matches("www.")
-        .to_ascii_lowercase();
-    let sequence = EMBED_WINDOW_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let label = format!("mythra-embed-{sequence}");
-    let window_title = title
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "Mythra — Player".to_owned());
-    let handle = app.clone();
-    let allowed = allowed_host.clone();
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-    app.run_on_main_thread(move || {
-        let result = WebviewWindowBuilder::new(&handle, label, WebviewUrl::External(target))
-            .title(window_title)
-            .inner_size(960.0, 640.0)
-            .on_navigation(move |url| {
-                if matches!(url.scheme(), "about" | "blob" | "data") {
-                    return true;
-                }
-                let Some(host) = url.host_str() else {
-                    return false;
-                };
-                let normalized = host.trim_start_matches("www.").to_ascii_lowercase();
-                normalized == allowed || normalized.ends_with(&format!(".{allowed}"))
-            })
-            .on_new_window(|_url, _features| NewWindowResponse::Deny)
-            .build()
-            .map(|_| ())
-            .map_err(|error| format!("não foi possível abrir a janela do player: {error}"));
-        let _ = sender.send(result);
-    })
-    .map_err(|error| format!("não foi possível agendar a janela do player: {error}"))?;
-    receiver
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "tempo esgotado ao abrir a janela do player".to_owned())?
-}
+    #[cfg(desktop)]
+    {
+        let target = tauri::Url::parse(url.trim())
+            .map_err(|error| format!("URL de embed inválida: {error}"))?;
+        if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
+            return Err("a janela de embed aceita apenas URLs http/https".to_owned());
+        }
+        let allowed_host = target
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches("www.")
+            .to_ascii_lowercase();
+        let sequence = EMBED_WINDOW_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let label = format!("mythra-embed-{sequence}");
+        let window_title = title
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "Mythra — Player".to_owned());
+        let handle = app.clone();
+        let allowed = allowed_host.clone();
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        app.run_on_main_thread(move || {
+            let result = WebviewWindowBuilder::new(&handle, label, WebviewUrl::External(target))
+                .title(window_title)
+                .inner_size(960.0, 640.0)
+                .on_navigation(move |url| {
+                    if url.as_str() == "about:blank" {
+                        return true;
+                    }
+                    if !matches!(url.scheme(), "http" | "https") {
+                        return false;
+                    }
+                    let Some(host) = url.host_str() else {
+                        return false;
+                    };
+                    let normalized = host.trim_start_matches("www.").to_ascii_lowercase();
+                    normalized == allowed || normalized.ends_with(&format!(".{allowed}"))
+                })
+                .on_new_window(|_url, _features| NewWindowResponse::Deny)
+                .on_download(|_webview, _event| false)
+                .build()
+                .map(|_| ())
+                .map_err(|error| format!("não foi possível abrir a janela do player: {error}"));
+            let _ = sender.send(result);
+        })
+        .map_err(|error| format!("não foi possível agendar a janela do player: {error}"))?;
 
+        // IMPORTANTE: este comando é `async` (roda fora da thread principal).
+        // Bloquear a thread principal com `run_on_main_thread` + `recv_timeout`
+        // causava deadlock/timeout no Windows/WebView2; aguardamos o resultado em
+        // uma blocking task do runtime sem travar a main thread.
+        let join_result = tauri::async_runtime::spawn_blocking(move || {
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "tempo esgotado ao abrir a janela do player".to_owned())?
+        })
+        .await;
+        match join_result {
+            Ok(result) => result,
+            Err(error) => Err(format!("falha ao aguardar a janela do player: {error}")),
+        }
+    }
+}
 const BACKEND_LOG_FILE: &str = "backend.log";
 const BACKEND_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -162,6 +329,8 @@ struct BackendStatus {
     api_base_url: Option<String>,
     error: Option<String>,
     data_dir: Option<String>,
+    #[serde(skip_serializing)]
+    session_token: Option<String>,
 }
 
 impl BackendStatus {
@@ -172,6 +341,7 @@ impl BackendStatus {
             api_base_url: None,
             error: None,
             data_dir: None,
+            session_token: None,
         }
     }
 
@@ -182,6 +352,7 @@ impl BackendStatus {
             api_base_url: None,
             error: Some(error.into()),
             data_dir,
+            session_token: None,
         }
     }
 }
@@ -239,8 +410,11 @@ impl BackendState {
 /// capturada caso o `start_embedded_server` tenha falhado. Aguarda até 10 s se
 /// a inicialização ainda estiver em andamento.
 #[tauri::command]
-fn get_backend_status(state: State<'_, BackendState>) -> BackendStatus {
-    state.snapshot_after_wait()
+async fn get_backend_status(state: State<'_, Arc<BackendState>>) -> Result<BackendStatus, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || state.snapshot_after_wait())
+        .await
+        .map_err(|error| format!("falha ao aguardar o backend: {error}"))
 }
 
 /// Retorna a URL base HTTP do backend embutido (`http://127.0.0.1:{porta}`).
@@ -249,28 +423,46 @@ fn get_backend_status(state: State<'_, BackendState>) -> BackendStatus {
 /// inicialização, rejeita com a mensagem capturada no `setup`, permitindo que
 /// a UI faça retry no boot frio e depois exiba o erro.
 #[tauri::command]
-fn get_api_base_url(state: State<'_, BackendState>) -> Result<String, String> {
-    let status = state.snapshot_after_wait();
+async fn get_api_base_url(state: State<'_, Arc<BackendState>>) -> Result<String, String> {
+    let state = Arc::clone(state.inner());
+    let status = tauri::async_runtime::spawn_blocking(move || state.snapshot_after_wait())
+        .await
+        .map_err(|error| format!("falha ao aguardar o backend: {error}"))?;
     if let Some(error) = status.error {
         return Err(error);
     }
     status
         .api_base_url
-        .ok_or_else(|| "o servidor embutido do Mythra ainda não está pronto".to_owned())
+        .ok_or_else(|| "servidor embutido ainda nao esta pronto".to_owned())
 }
-
 /// Mantido por compatibilidade com versões anteriores da UI.
 #[tauri::command]
-fn get_backend_port(state: State<'_, BackendState>) -> Result<u16, String> {
-    let status = state.snapshot_after_wait();
+async fn get_backend_port(state: State<'_, Arc<BackendState>>) -> Result<u16, String> {
+    let state = Arc::clone(state.inner());
+    let status = tauri::async_runtime::spawn_blocking(move || state.snapshot_after_wait())
+        .await
+        .map_err(|error| format!("falha ao aguardar o backend: {error}"))?;
     if let Some(error) = status.error {
         return Err(error);
     }
     status
         .port
-        .ok_or_else(|| "o servidor embutido do Mythra ainda não está pronto".to_owned())
+        .ok_or_else(|| "servidor embutido ainda nao esta pronto".to_owned())
 }
-
+/// Retorna o token de sessão da execução atual do servidor embutido.
+#[tauri::command]
+async fn get_session_token(state: State<'_, Arc<BackendState>>) -> Result<String, String> {
+    let state = Arc::clone(state.inner());
+    let status = tauri::async_runtime::spawn_blocking(move || state.snapshot_after_wait())
+        .await
+        .map_err(|error| format!("falha ao aguardar o backend: {error}"))?;
+    if let Some(error) = status.error {
+        return Err(error);
+    }
+    status
+        .session_token
+        .ok_or_else(|| "token de sessao ainda nao esta disponivel".to_owned())
+}
 /// Registra no `mythra-core` o handler de fallback via WebView oculta.
 ///
 /// Quando um espelho responde desafio Cloudflare/HTTP 403, o runtime pede ao
@@ -279,125 +471,175 @@ fn get_backend_port(state: State<'_, BackendState>) -> Result<u16, String> {
 /// `User-Agent` real. O `mythra-core` reutiliza essa sessão por domínio nas
 /// requisições `reqwest` seguintes. No Android/desktop o builder é o mesmo.
 fn install_webview_fallback(app: &tauri::App) {
-    let handle = app.handle().clone();
-    mythra_core::webview::register_webview_fallback(std::sync::Arc::new(move |request| {
-        let handle = handle.clone();
-        Box::pin(async move {
-            tauri::async_runtime::spawn_blocking(move || {
-                resolve_challenge_in_hidden_webview(handle, request)
+    #[cfg(desktop)]
+    {
+        let handle = app.handle().clone();
+        mythra_core::webview::register_webview_fallback(std::sync::Arc::new(move |request| {
+            let handle = handle.clone();
+            Box::pin(async move {
+                tauri::async_runtime::spawn_blocking(move || {
+                    resolve_challenge_in_hidden_webview(handle, request)
+                })
+                .await
+                .ok()
+                .flatten()
             })
-            .await
-            .ok()
-            .flatten()
-        })
-    }));
+        }));
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+    }
 }
 
+#[cfg_attr(mobile, allow(dead_code))]
 fn create_hidden_challenge_window(
     handle: &AppHandle,
     label: &str,
     url: tauri::Url,
 ) -> Option<WebviewWindow> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<WebviewWindow, String>>(1);
-    let main_handle = handle.clone();
-    let label_owned = label.to_owned();
-    handle
-        .run_on_main_thread(move || {
-            let result =
-                WebviewWindowBuilder::new(&main_handle, label_owned, WebviewUrl::External(url))
-                    .title("Mythra")
-                    .visible(false)
-                    .decorations(false)
-                    .skip_taskbar(true)
-                    .inner_size(960.0, 720.0)
-                    .user_agent(mythra_core::BROWSER_USER_AGENT)
-                    .build()
-                    .map_err(|error| error.to_string());
-            let _ = sender.send(result);
-        })
-        .ok()?;
-    receiver.recv_timeout(Duration::from_secs(3)).ok()?.ok()
+    #[cfg(mobile)]
+    {
+        let _ = (handle, label, url);
+        return None;
+    }
+    #[cfg(desktop)]
+    {
+        let allowed_host = url
+            .host_str()?
+            .trim_start_matches("www.")
+            .to_ascii_lowercase();
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<WebviewWindow, String>>(1);
+        let main_handle = handle.clone();
+        let label_owned = label.to_owned();
+        handle
+            .run_on_main_thread(move || {
+                let nav_host = allowed_host.clone();
+                let result =
+                    WebviewWindowBuilder::new(&main_handle, label_owned, WebviewUrl::External(url))
+                        .title("Mythra")
+                        .visible(false)
+                        .decorations(false)
+                        .skip_taskbar(true)
+                        .inner_size(960.0, 720.0)
+                        .incognito(true)
+                        .user_agent(mythra_core::BROWSER_USER_AGENT)
+                        .on_navigation(move |candidate| {
+                            if candidate.as_str() == "about:blank" {
+                                return true;
+                            }
+                            if !matches!(candidate.scheme(), "http" | "https") {
+                                return false;
+                            }
+                            let Some(host) = candidate.host_str() else {
+                                return false;
+                            };
+                            let normalized = host.trim_start_matches("www.").to_ascii_lowercase();
+                            normalized == nav_host || normalized.ends_with(&format!(".{nav_host}"))
+                        })
+                        .on_new_window(|_url, _features| NewWindowResponse::Deny)
+                        .on_download(|_webview, _event| false)
+                        .build()
+                        .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            })
+            .ok()?;
+        receiver.recv_timeout(Duration::from_secs(3)).ok()?.ok()
+    }
 }
-
 /// Resolve o desafio de navegador em uma janela oculta e captura cookies/UA.
 ///
 /// A janela nunca é exibida ao usuário e é sempre fechada ao final (inclusive
 /// em timeout). Se o site não emitir cookies nem redirecionar para um embed,
 /// retorna `None` para que o runtime preserve o erro/fallback original.
+#[cfg_attr(mobile, allow(dead_code))]
 fn resolve_challenge_in_hidden_webview(
     handle: AppHandle,
     request: WebViewFallbackRequest,
 ) -> Option<WebViewFallbackResult> {
-    let target_url = tauri::Url::parse(request.url.trim()).ok()?;
-    if !matches!(target_url.scheme(), "http" | "https") || target_url.host_str().is_none() {
+    #[cfg(mobile)]
+    {
+        let _ = (handle, request);
         return None;
     }
-    let sequence = WEBVIEW_FALLBACK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let label = format!("mythra-challenge-{sequence}");
-    if let Some(existing) = handle.get_webview_window(&label) {
-        let _ = existing.close();
-    }
-    let window = create_hidden_challenge_window(&handle, &label, target_url.clone())?;
-    let timeout = Duration::from_millis(request.timeout_ms.clamp(1_500, 6_000));
-    let started = Instant::now();
-    let mut cookies: Vec<String> = Vec::new();
-    let mut has_clearance = false;
-    let mut clearance_seen_at: Option<Instant> = None;
-
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
-        let current_url = window.url().unwrap_or_else(|_| target_url.clone());
-        if let Ok(list) = window.cookies_for_url(current_url) {
-            cookies.clear();
-            has_clearance = false;
-            for cookie in list {
-                if cookie.name() == "cf_clearance" {
-                    has_clearance = true;
-                }
-                cookies.push(format!("{}={}", cookie.name(), cookie.value()));
-            }
+    #[cfg(desktop)]
+    {
+        let target_url = tauri::Url::parse(request.url.trim()).ok()?;
+        if !matches!(target_url.scheme(), "http" | "https") || target_url.host_str().is_none() {
+            return None;
         }
-        if has_clearance {
-            let seen = *clearance_seen_at.get_or_insert_with(Instant::now);
-            // Aguarda um instante para coletar cookies auxiliares (ex.: __cf_bm).
-            if seen.elapsed() >= Duration::from_millis(400) {
+        let sequence = WEBVIEW_FALLBACK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let label = format!("mythra-challenge-{sequence}");
+        if let Some(existing) = handle.get_webview_window(&label) {
+            let _ = existing.close();
+        }
+        let window = create_hidden_challenge_window(&handle, &label, target_url.clone())?;
+        let timeout = Duration::from_millis(request.timeout_ms.clamp(1_500, 6_000));
+        let started = Instant::now();
+        let mut cookies: Vec<String> = Vec::new();
+        let mut has_clearance = false;
+        let mut clearance_seen_at: Option<Instant> = None;
+
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let current_url = window.url().unwrap_or_else(|_| target_url.clone());
+            if let Ok(list) = window.cookies_for_url(current_url) {
+                cookies.clear();
+                has_clearance = false;
+                for cookie in list {
+                    let name = cookie.name();
+                    if name == "cf_clearance" {
+                        has_clearance = true;
+                    }
+                    if matches!(name, "cf_clearance" | "__cf_bm") {
+                        cookies.push(format!("{name}={}", cookie.value()));
+                    }
+                }
+            }
+            if has_clearance {
+                let seen = *clearance_seen_at.get_or_insert_with(Instant::now);
+                // Aguarda um instante para coletar cookies auxiliares (ex.: __cf_bm).
+                if seen.elapsed() >= Duration::from_millis(400) {
+                    break;
+                }
+            }
+            if started.elapsed() >= timeout {
                 break;
             }
         }
-        if started.elapsed() >= timeout {
-            break;
-        }
-    }
 
-    if has_clearance {
-        let current_url = window.url().unwrap_or_else(|_| target_url.clone());
-        if let Ok(list) = window.cookies_for_url(current_url) {
-            cookies.clear();
-            for cookie in list {
-                cookies.push(format!("{}={}", cookie.name(), cookie.value()));
+        if has_clearance {
+            let current_url = window.url().unwrap_or_else(|_| target_url.clone());
+            if let Ok(list) = window.cookies_for_url(current_url) {
+                cookies.clear();
+                for cookie in list {
+                    let name = cookie.name();
+                    if matches!(name, "cf_clearance" | "__cf_bm") {
+                        cookies.push(format!("{name}={}", cookie.value()));
+                    }
+                }
             }
         }
-    }
-    let final_url = window.url().ok().map(|url| url.to_string());
-    let _ = window.close();
+        let final_url = window.url().ok().map(|url| url.to_string());
+        let _ = window.close();
 
-    if cookies.is_empty() && final_url.as_deref() == Some(request.url.trim()) {
-        return None;
+        if cookies.is_empty() && final_url.as_deref() == Some(request.url.trim()) {
+            return None;
+        }
+        let embed_url = final_url.as_deref().and_then(|url| {
+            let lower = url.to_ascii_lowercase();
+            let looks_media = lower.contains(".m3u8") || lower.contains(".mp4");
+            (looks_media && url != request.url.trim()).then(|| url.to_owned())
+        });
+        Some(WebViewFallbackResult {
+            cookies,
+            user_agent: Some(mythra_core::BROWSER_USER_AGENT.to_owned()),
+            final_url,
+            embed_url,
+            html: None,
+        })
     }
-    let embed_url = final_url.as_deref().and_then(|url| {
-        let lower = url.to_ascii_lowercase();
-        let looks_media = lower.contains(".m3u8") || lower.contains(".mp4");
-        (looks_media && url != request.url.trim()).then(|| url.to_owned())
-    });
-    Some(WebViewFallbackResult {
-        cookies,
-        user_agent: Some(mythra_core::BROWSER_USER_AGENT.to_owned()),
-        final_url,
-        embed_url,
-        html: None,
-    })
 }
-
 fn append_backend_log(data_dir: &Path, message: &str) {
     let log_path = data_dir.join(BACKEND_LOG_FILE);
     match OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -414,35 +656,86 @@ fn append_backend_log(data_dir: &Path, message: &str) {
     }
 }
 
-fn initialize_backend<R: tauri::Runtime>(app: &tauri::App<R>) -> BackendStatus {
-    let app_data_dir = match app.path().app_data_dir() {
-        Ok(directory) => directory,
-        Err(error) => {
-            let message = format!("não foi possível resolver o diretório de dados do app: {error}");
-            eprintln!("[mythra] {message}");
-            return BackendStatus::failed(None, message);
-        }
-    };
+static LOG_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+struct BackendLogFile {
+    file: Option<std::fs::File>,
+}
+
+impl IoWrite for BackendLogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(file) = self.file.as_mut() {
+            file.write(buf)
+        } else {
+            Ok(buf.len())
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct BackendLogWriter;
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BackendLogWriter {
+    type Writer = BackendLogFile;
+    fn make_writer(&'a self) -> Self::Writer {
+        let Some(dir) = LOG_DIR.get() else {
+            return BackendLogFile { file: None };
+        };
+        let log_path = dir.join(BACKEND_LOG_FILE);
+        if let Ok(metadata) = std::fs::metadata(&log_path) {
+            if metadata.len() > 2 * 1024 * 1024 {
+                let rotated = dir.join("backend.log.1");
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(&log_path, rotated);
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
+        BackendLogFile { file }
+    }
+}
+
+async fn initialize_backend(
+    handle: AppHandle,
+    app_data_dir: std::path::PathBuf,
+) -> (BackendStatus, Option<mythra_core::EmbeddedServer>) {
     let data_dir_text = app_data_dir.display().to_string();
     println!("[mythra] app_data_dir={data_dir_text}");
+    let _ = LOG_DIR.set(app_data_dir.clone());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(BackendLogWriter)
+        .with_target(false)
+        .try_init();
 
-    if !app_data_dir.is_absolute() {
-        let message = format!(
-            "o diretório de dados do app não é absoluto (evitando caminho relativo/raiz somente leitura): '{data_dir_text}'"
-        );
+    if !app_data_dir.is_absolute() || app_data_dir.parent().is_none() {
+        let message =
+            format!("o diretorio de dados do app nao e absoluto/seguro: '{data_dir_text}'");
         eprintln!("[mythra] {message}");
-        return BackendStatus::failed(Some(data_dir_text), message);
+        return (BackendStatus::failed(Some(data_dir_text), message), None);
     }
 
     if let Err(error) = std::fs::create_dir_all(&app_data_dir) {
         let message = format!(
-            "não foi possível criar o diretório de dados '{}': {error}",
+            "nao foi possivel criar o diretorio de dados '{}': {error}",
             app_data_dir.display()
         );
         eprintln!("[mythra] {message}");
-        return BackendStatus::failed(Some(data_dir_text), message);
+        return (BackendStatus::failed(Some(data_dir_text), message), None);
     }
+    let app_data_dir = std::fs::canonicalize(&app_data_dir).unwrap_or(app_data_dir);
+    let data_dir_text = app_data_dir.display().to_string();
 
     let database_path = app_data_dir.join("mythra.db");
     let plugins_directory = app_data_dir.join("plugins");
@@ -452,13 +745,10 @@ fn initialize_backend<R: tauri::Runtime>(app: &tauri::App<R>) -> BackendStatus {
         plugins_directory.display()
     );
 
-    // O runtime assíncrono do Tauri é Tokio; `block_on` mantém o contexto
-    // necessário para `start_embedded_server` abrir o SQLite, carregar plugins,
-    // dar bind na porta dinâmica, aguardar o socket aceitar conexões e retornar
-    // a porta. Falhas são capturadas no estado (em vez de derrubar o setup)
-    // para diagnóstico na UI.
-    match tauri::async_runtime::block_on(mythra_core::start_embedded_server(app_data_dir.clone())) {
-        Ok(port) => {
+    match mythra_core::start_embedded_server(app_data_dir.clone()).await {
+        Ok(server) => {
+            let port = server.port;
+            let session_token = server.session_token.clone();
             let api_base_url = format!("http://127.0.0.1:{port}");
             let message = format!(
                 "servidor embutido ouvindo em {api_base_url} | db={} | plugins={} | data_dir={data_dir_text}",
@@ -467,13 +757,18 @@ fn initialize_backend<R: tauri::Runtime>(app: &tauri::App<R>) -> BackendStatus {
             );
             println!("[mythra] {message}");
             append_backend_log(&app_data_dir, &format!("OK {message}"));
-            BackendStatus {
-                ready: true,
-                port: Some(port),
-                api_base_url: Some(api_base_url),
-                error: None,
-                data_dir: Some(data_dir_text),
-            }
+            let _ = handle;
+            (
+                BackendStatus {
+                    ready: true,
+                    port: Some(port),
+                    api_base_url: Some(api_base_url),
+                    error: None,
+                    data_dir: Some(data_dir_text),
+                    session_token: Some(session_token),
+                },
+                Some(server),
+            )
         }
         Err(error) => {
             let message = format!(
@@ -482,7 +777,7 @@ fn initialize_backend<R: tauri::Runtime>(app: &tauri::App<R>) -> BackendStatus {
             );
             eprintln!("[mythra] {message}");
             append_backend_log(&app_data_dir, &format!("ERRO {message}"));
-            BackendStatus::failed(Some(data_dir_text), message)
+            (BackendStatus::failed(Some(data_dir_text), message), None)
         }
     }
 }
@@ -523,29 +818,29 @@ fn create_main_window<R: tauri::Runtime>(app: &tauri::App<R>) -> Result<(), Stri
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            // Registra o estado antes de qualquer trabalho pesado: comandos IPC
-            // antecipados aguardam no Condvar em vez de falhar com estado ausente.
-            app.manage(BackendState::starting());
-            // Handler de desafios Cloudflare/403 via WebView oculta antes de
-            // qualquer requisição de plugin poder acontecer.
+            app.manage(Arc::new(BackendState::starting()));
             install_webview_fallback(app);
-
-            let status = initialize_backend(app);
-            {
-                let state = app.state::<BackendState>();
-                state.complete(status);
-            }
-
-            // Só cria a WebView depois que o backend está pronto e aceitando
-            // conexões, eliminando a corrida de inicialização no Android.
+            let app_data_dir = app.path().app_data_dir().map_err(std::io::Error::other)?;
             create_main_window(app).map_err(std::io::Error::other)?;
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let (status, embedded_server) =
+                    initialize_backend(handle.clone(), app_data_dir).await;
+                if let Some(server) = embedded_server {
+                    handle.manage(server);
+                }
+                let state = handle.state::<Arc<BackendState>>();
+                state.complete(status);
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_backend_status,
             get_api_base_url,
             get_backend_port,
+            get_session_token,
             open_download_folder,
+            pick_download_folder,
             open_embed_window
         ])
         .run(tauri::generate_context!())

@@ -17,13 +17,43 @@ open class RustPlugin : Plugin<Project> {
     override fun apply(project: Project) = with(project) {
         config = extensions.create("rust", Config::class.java)
 
-        val defaultAbiList = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64");
-        val abiList = (findProperty("abiList") as? String)?.split(',') ?: defaultAbiList
+        // O APK universal deve suportar Android TV / TV Box 64 bits e 32 bits.
+        // O padrão inclui as duas ABIs ARM; se o CLI passar apenas uma delas via
+        // -PabiList/-ParchList/-PtargetList (ex.: --target aarch64), o par ARM
+        // complementar é adicionado automaticamente abaixo.
+        val defaultAbiList = listOf("arm64-v8a", "armeabi-v7a");
+        val defaultArchList = listOf("arm64", "arm");
+        val defaultTargetList = listOf("aarch64", "armv7");
+        val flavorArchList = listOf("arm64", "arm", "x86", "x86_64");
+        val flavorAbiByArch = mapOf(
+            "arm64" to "arm64-v8a",
+            "arm" to "armeabi-v7a",
+            "x86" to "x86",
+            "x86_64" to "x86_64",
+        );
 
-        val defaultArchList = listOf("arm64", "arm", "x86", "x86_64");
-        val archList = (findProperty("archList") as? String)?.split(',') ?: defaultArchList
+        val requestedAbiList = (findProperty("abiList") as? String)?.split(',')?.filter { it.isNotBlank() } ?: defaultAbiList
+        val requestedArchList = (findProperty("archList") as? String)?.split(',')?.filter { it.isNotBlank() } ?: defaultArchList
+        val requestedTargetList = (findProperty("targetList") as? String)?.split(',')?.filter { it.isNotBlank() } ?: defaultTargetList
 
-        val targetsList = (findProperty("targetList") as? String)?.split(',') ?: listOf("aarch64", "armv7", "i686", "x86_64")
+        val pairCount = minOf(requestedAbiList.size, requestedArchList.size, requestedTargetList.size)
+        val targetPairs = mutableListOf<Triple<String, String, String>>()
+        for (index in 0 until pairCount) {
+            // Triple: target Rust (usado pelo BuildTask), arch (nome da task), ABI
+            targetPairs.add(Triple(requestedTargetList[index], requestedArchList[index], requestedAbiList[index]))
+        }
+        val hasArm64 = targetPairs.any { it.third == "arm64-v8a" }
+        val hasArmv7 = targetPairs.any { it.third == "armeabi-v7a" }
+        if (hasArm64 && !hasArmv7) {
+            targetPairs.add(Triple("armv7", "arm", "armeabi-v7a"))
+        }
+        if (hasArmv7 && !hasArm64) {
+            targetPairs.add(Triple("aarch64", "arm64", "arm64-v8a"))
+        }
+
+        val abiList = targetPairs.map { it.third }
+        val archList = targetPairs.map { it.second }
+        val targetsList = targetPairs.map { it.first }
 
         extensions.configure<ApplicationExtension> {
             @Suppress("UnstableApiUsage")
@@ -35,11 +65,11 @@ open class RustPlugin : Plugin<Project> {
                         abiFilters += abiList
                     }
                 }
-                defaultArchList.forEachIndexed { index, arch ->
+                flavorArchList.forEach { arch ->
                     create(arch) {
                         dimension = "abi"
                         ndk {
-                            abiFilters.add(defaultAbiList[index])
+                            abiFilters.add(flavorAbiByArch.getValue(arch))
                         }
                     }
                 }

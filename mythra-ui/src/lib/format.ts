@@ -13,19 +13,13 @@ export const MEDIA_TYPE_LABELS: Record<MediaType, string> = {
   movie: "Filme",
   series: "Série",
   anime: "Anime",
-  manga: "Mangá",
-  manhwa: "Manhwa",
-  book: "Livro",
 };
 
 export const MEDIA_TYPE_OPTIONS: ReadonlyArray<{ value: MediaType | ""; label: string }> = [
   { value: "", label: "Todos os tipos" },
-  { value: "movie", label: "Filme" },
-  { value: "series", label: "Série" },
-  { value: "anime", label: "Anime" },
-  { value: "manga", label: "Mangá" },
-  { value: "manhwa", label: "Manhwa" },
-  { value: "book", label: "Livro" },
+  { value: "movie", label: "Filmes" },
+  { value: "series", label: "Séries" },
+  { value: "anime", label: "Animes" },
 ];
 
 export const STREAM_FORMAT_LABELS: Record<StreamFormat, string> = {
@@ -35,23 +29,11 @@ export const STREAM_FORMAT_LABELS: Record<StreamFormat, string> = {
 };
 
 export function isMediaType(value: string | null | undefined): value is MediaType {
-  return (
-    value === "movie" ||
-    value === "series" ||
-    value === "anime" ||
-    value === "manga" ||
-    value === "manhwa" ||
-    value === "book"
-  );
+  return value === "movie" || value === "series" || value === "anime";
 }
 
 export function parseMediaType(value: string | null | undefined): MediaType | undefined {
   return isMediaType(value) ? value : undefined;
-}
-
-/** Livros, mangás e manhwas são consumidos no leitor (`#/read/...`). */
-export function isReadingMediaType(value: MediaType): boolean {
-  return value === "book" || value === "manga" || value === "manhwa";
 }
 
 export function mediaTypeLabel(value: MediaType): string {
@@ -119,7 +101,7 @@ export function progressRatio(progress: WatchProgress | null | undefined): numbe
   return clamp(progress.progress_seconds_or_page / progress.total, 0, 1);
 }
 
-/** Texto curto para a unidade (ex.: `T1 E2`, `Cap. 12`). */
+/** Texto curto para a unidade (ex.: `T1 E2`). */
 export function episodeCode(unit: EpisodeUnit): string {
   const number = Number.isInteger(unit.number) ? String(unit.number) : unit.number.toFixed(1);
   return `T${unit.season} E${number}`;
@@ -168,7 +150,7 @@ const CANONICAL_EXTERNAL_KEYS = new Set([
   "anilist_id",
 ]);
 
-/** Opções do filtro de idioma compartilhado entre busca e leitor. */
+/** Opções do filtro de idioma compartilhado entre busca e player. */
 export const LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: "", label: "Todos os idiomas" },
   { value: "pt-BR", label: "PT-BR" },
@@ -213,6 +195,23 @@ export function normalizeLanguage(value: string | null | undefined): string {
     default:
       return "";
   }
+}
+
+export function userPreferredLanguage(): string {
+  if (typeof navigator !== "undefined") {
+    const candidates = [
+      ...(Array.isArray(navigator.languages) ? navigator.languages : []),
+      navigator.language,
+    ];
+    for (const candidate of candidates) {
+      const normalized = normalizeLanguage(candidate);
+      if (normalized) {
+        return normalized;
+      }
+    }
+  }
+  // A interface do Mythra é PT-BR por padrão.
+  return "pt-BR";
 }
 
 export function languageLabel(value: string | null | undefined): string {

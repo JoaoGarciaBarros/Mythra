@@ -1,14 +1,13 @@
 //! # Mythra Core Engine
 //!
-//! Biblioteca modular e agnóstica de interface para unificar **vídeo** (filmes,
-//! séries, animes) e **leitura** (mangás, manhwas, livros) em uma única
-//! biblioteca local-first.
+//! Biblioteca modular e agnóstica de interface para **vídeo** (filmes,
+//! séries, animes) em uma única biblioteca local-first.
 //!
 //! Principais blocos:
 //!
-//! * [`models`] — modelos unificados de mídia, unidades, streams, páginas e progresso.
+//! * [`models`] — modelos unificados de mídia, unidades, streams e progresso.
 //! * [`traits`] — contratos extensíveis de provedores (`MetadataProvider`,
-//!   `VideoProvider`, `ReadingProvider`).
+//!   `VideoProvider`).
 //! * [`registry`] — registro central de provedores ativos e orquestração de buscas.
 //! * [`storage`] — persistência local-first em SQLite com gancho de sincronização.
 //! * [`proxy`] — proxy HTTP com streaming, CORS e reescrita de playlists HLS.
@@ -38,37 +37,68 @@ pub mod plugins;
 pub mod providers;
 pub mod proxy;
 pub mod registry;
+pub mod security;
 pub mod server;
 pub mod storage;
+pub mod subtitles;
 pub mod traits;
 pub mod webview;
 
 pub use downloads::{
-    BookProgress, CreateDownloadRequest, DownloadEngine, DownloadManager, DownloadPage,
-    DownloadRecord, DownloadStatus,
+    CreateDownloadRequest, DownloadEngine, DownloadManager, DownloadRecord, DownloadStatus,
 };
 pub use error::{MythraError, Result};
 pub use models::{
-    ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource, StreamFormat, StreamKind,
-    StreamSource, SubtitleTrack, WatchProgress,
+    ContentUnit, MediaItem, MediaType, MirrorDiagnostic, StreamFormat, StreamKind, StreamSource,
+    SubtitleTrack, WatchProgress,
 };
 pub use plugins::{
     InstalledPluginInfo, MirrorConfig, MirrorMode, PluginManager, PluginManifest, ValidationStatus,
 };
 pub use registry::{
-    ProviderCapability, ProviderCatalog, ProviderInfo, ProviderRegistry, SourceCandidate,
-    SourceResolution,
+    DiscoverPage, ProviderCapability, ProviderCatalog, ProviderInfo, ProviderRegistry,
+    SourceCandidate, SourceResolution,
 };
-pub use server::build_router;
+pub use security::generate_session_token;
+pub use server::{build_router, build_router_with_token};
 pub use storage::{
     SqliteStorage, StorageRepository, StoredPluginMirror, SyncChange, SyncOrigin, SyncRecord,
 };
-pub use traits::{MetadataProvider, ReadingProvider, RequestOptions, VideoProvider};
+pub use traits::{MetadataProvider, RequestOptions, VideoProvider};
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// Servidor embutido em execução, com token de sessão e shutdown gracioso.
+pub struct EmbeddedServer {
+    pub port: u16,
+    pub session_token: String,
+    shutdown: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl EmbeddedServer {
+    /// Sinaliza encerramento gracioso do servidor.
+    pub fn shutdown(&self) {
+        if let Some(sender) = self
+            .shutdown
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = sender.send(());
+        }
+    }
+}
+
+impl Drop for EmbeddedServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
 /// Versão do `mythra-core`, derivada do `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -90,7 +120,7 @@ pub fn build_api_client() -> Result<reqwest::Client> {
             .user_agent(APP_USER_AGENT)
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::limited(10)),
+            .redirect(security::safe_redirect_policy(10)),
     )?;
     builder.build().map_err(|error| {
         MythraError::Config(format!(
@@ -111,7 +141,7 @@ pub fn build_proxy_client() -> Result<reqwest::Client> {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(90))
-            .redirect(reqwest::redirect::Policy::limited(10)),
+            .redirect(security::safe_redirect_policy(10)),
     )?;
     builder.build().map_err(|error| {
         MythraError::Config(format!(
@@ -134,7 +164,15 @@ pub fn build_proxy_client() -> Result<reqwest::Client> {
 ///
 /// Deve ser chamado de dentro de um runtime Tokio ativo (no Tauri,
 /// `tauri::async_runtime::block_on` ou um `tokio::spawn`).
-pub async fn start_embedded_server(data_dir: PathBuf) -> Result<u16, MythraError> {
+pub async fn start_embedded_server(data_dir: PathBuf) -> Result<EmbeddedServer, MythraError> {
+    start_embedded_server_with_token(data_dir, crate::security::generate_session_token()).await
+}
+
+/// Inicia o servidor embutido com um token de sessão explícito.
+pub async fn start_embedded_server_with_token(
+    data_dir: PathBuf,
+    session_token: String,
+) -> Result<EmbeddedServer, MythraError> {
     tokio::fs::create_dir_all(&data_dir)
         .await
         .map_err(|error| {
@@ -147,7 +185,9 @@ pub async fn start_embedded_server(data_dir: PathBuf) -> Result<u16, MythraError
     let database_path = data_dir.join("mythra.db");
     let plugins_directory = data_dir.join("plugins");
 
-    let app = server::build_router(&database_path, &plugins_directory).await?;
+    let app =
+        server::build_router_with_token(&database_path, &plugins_directory, session_token.clone())
+            .await?;
 
     let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
         Ok(listener) => listener,
@@ -173,8 +213,14 @@ pub async fn start_embedded_server(data_dir: PathBuf) -> Result<u16, MythraError
     })?;
     let port = address.port();
 
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
+        if let Err(error) = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        {
             tracing::error!(%error, "servidor embutido do Mythra encerrado com erro");
         }
     });
@@ -208,7 +254,11 @@ pub async fn start_embedded_server(data_dir: PathBuf) -> Result<u16, MythraError
         "Servidor embutido do Mythra iniciado"
     );
 
-    Ok(port)
+    Ok(EmbeddedServer {
+        port,
+        session_token,
+        shutdown: Mutex::new(Some(shutdown_tx)),
+    })
 }
 
 #[cfg(test)]
@@ -218,14 +268,16 @@ mod embedded_server_tests {
     #[tokio::test]
     async fn embedded_server_starts_ready_and_serves_health() {
         let data_dir = tempfile::tempdir().unwrap();
-        let port = start_embedded_server(data_dir.path().to_path_buf())
+        let server = start_embedded_server(data_dir.path().to_path_buf())
             .await
             .expect("servidor embutido deveria iniciar");
+        let port = server.port;
         assert!(port > 0);
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client
             .get(format!("http://127.0.0.1:{port}/api/health"))
+            .header("x-mythra-token", &server.session_token)
             .send()
             .await
             .unwrap();

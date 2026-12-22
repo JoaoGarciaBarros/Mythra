@@ -24,7 +24,7 @@ pub use sqlite::SqliteStorage;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::downloads::{BookProgress, DownloadRecord};
+use crate::downloads::DownloadRecord;
 use crate::error::Result;
 use crate::models::{MediaItem, WatchProgress};
 
@@ -157,22 +157,21 @@ pub trait StorageRepository: Send + Sync {
     /// Salva ou remove (`None`/vazio) uma configuração persistida.
     async fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()>;
 
-    /// Lê uma resposta de busca em cache local (ex.: Google Books).
-    async fn get_search_cache(&self, cache_key: &str) -> Result<Option<String>>;
-
-    /// Grava uma resposta de busca no cache local (SQLite).
-    async fn set_search_cache(&self, cache_key: &str, payload: &str) -> Result<()>;
-
     /// Guarda um item de catálogo no cache local com colunas estruturadas para
     /// `tmdb_id`, `imdb_id` e `anilist_id`.
     async fn cache_media_item(&self, item: &MediaItem) -> Result<()>;
 
-    /// Recupera um item de catálogo do cache local, se existir.
+    /// Recupera um item de catálogo do cache local, se existir e estiver dentro do TTL.
     async fn get_cached_media_item(
         &self,
         provider_id: &str,
         media_id: &str,
     ) -> Result<Option<MediaItem>>;
+
+    /// Invalida itens de cache de um provedor (ex.: após validar/editar espelhos).
+    async fn invalidate_cached_media_provider(&self, _provider_id: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Salva/atualiza o estado completo de um espelho/sub-provedor de plugin.
     async fn upsert_plugin_mirror(&self, mirror: &StoredPluginMirror) -> Result<()>;
@@ -197,10 +196,4 @@ pub trait StorageRepository: Send + Sync {
 
     /// Remove um download; retorna o registro removido se existia.
     async fn delete_download(&self, id: &str) -> Result<Option<DownloadRecord>>;
-
-    /// Salva/atualiza o progresso de leitura de um livro.
-    async fn save_book_progress(&self, progress: &BookProgress) -> Result<BookProgress>;
-
-    /// Lê o progresso de leitura salvo de um livro.
-    async fn get_book_progress(&self, item_id: &str) -> Result<Option<BookProgress>>;
 }

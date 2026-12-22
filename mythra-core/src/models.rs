@@ -1,4 +1,4 @@
-//! Modelos unificados consumidos por vídeo, leitura, armazenamento e API.
+//! Modelos unificados consumidos por vídeo, armazenamento e API.
 //!
 //! A ideia central é que a interface do Mythra nunca dependa do formato de
 //! resposta de um provedor específico: tudo é normalizado para estes tipos.
@@ -25,21 +25,11 @@ pub enum MediaType {
     Movie,
     Series,
     Anime,
-    Manga,
-    Manhwa,
-    Book,
 }
 
 impl MediaType {
     /// Todos os tipos na ordem canônica.
-    pub const ALL: [Self; 6] = [
-        Self::Movie,
-        Self::Series,
-        Self::Anime,
-        Self::Manga,
-        Self::Manhwa,
-        Self::Book,
-    ];
+    pub const ALL: [Self; 3] = [Self::Movie, Self::Series, Self::Anime];
 
     /// Representação em `snake_case`, igual à usada em JSON e query strings.
     pub const fn as_str(self) -> &'static str {
@@ -47,20 +37,12 @@ impl MediaType {
             Self::Movie => "movie",
             Self::Series => "series",
             Self::Anime => "anime",
-            Self::Manga => "manga",
-            Self::Manhwa => "manhwa",
-            Self::Book => "book",
         }
     }
 
     /// `true` para mídias consumidas em vídeo.
     pub const fn is_video(self) -> bool {
         matches!(self, Self::Movie | Self::Series | Self::Anime)
-    }
-
-    /// `true` para mídias consumidas em leitura.
-    pub const fn is_reading(self) -> bool {
-        matches!(self, Self::Manga | Self::Manhwa | Self::Book)
     }
 }
 
@@ -78,11 +60,8 @@ impl FromStr for MediaType {
             "movie" => Ok(Self::Movie),
             "series" => Ok(Self::Series),
             "anime" => Ok(Self::Anime),
-            "manga" => Ok(Self::Manga),
-            "manhwa" => Ok(Self::Manhwa),
-            "book" => Ok(Self::Book),
             other => Err(MythraError::InvalidInput(format!(
-                "tipo de mídia desconhecido '{other}'; use um de: movie, series, anime, manga, manhwa, book"
+                "tipo de mídia desconhecido '{other}'; use um de: movie, series, anime"
             ))),
         }
     }
@@ -115,29 +94,6 @@ pub fn language_short_code(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Código bibliográfico ISO 639-2/B (`por`, `eng`, `spa`, `jpn`), aceito por
-/// catálogos como Open Library.
-pub fn language_iso639_2(raw: &str) -> String {
-    match normalize_language_code(raw).as_deref() {
-        Some("pt-BR") => "por".to_owned(),
-        Some("en") => "eng".to_owned(),
-        Some("es") => "spa".to_owned(),
-        Some("ja") => "jpn".to_owned(),
-        _ => String::new(),
-    }
-}
-
-/// Nome do idioma em inglês (usado em filtros como o do Internet Archive).
-pub fn language_english_name(raw: &str) -> String {
-    match normalize_language_code(raw).as_deref() {
-        Some("pt-BR") => "Portuguese".to_owned(),
-        Some("en") => "English".to_owned(),
-        Some("es") => "Spanish".to_owned(),
-        Some("ja") => "Japanese".to_owned(),
-        _ => String::new(),
-    }
-}
-
 /// `true` quando o idioma real do item/capítulo corresponde ao idioma pedido.
 pub fn language_matches(preferred: Option<&str>, actual: Option<&str>) -> bool {
     let Some(preferred) = preferred.and_then(normalize_language_code) else {
@@ -149,13 +105,94 @@ pub fn language_matches(preferred: Option<&str>, actual: Option<&str>) -> bool {
     preferred == actual
 }
 
-/// Item de mídia normalizado, independente de ser filme, série, mangá ou livro.
+/// Normaliza um rótulo de gênero para uma chave canônica (sem acentos,
+/// minúscula) usada para comparar gêneros entre provedores e filtros locais.
+pub fn normalize_genre_key(raw: &str) -> String {
+    let mut cleaned = String::new();
+    for character in raw.trim().chars() {
+        let mapped = match character {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => Some('a'),
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => Some('e'),
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => Some('i'),
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => Some('o'),
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => Some('u'),
+            'ç' | 'Ç' => Some('c'),
+            _ => None,
+        };
+        if let Some(mapped) = mapped {
+            cleaned.push(mapped);
+        } else if character.is_alphanumeric() {
+            for lower in character.to_lowercase() {
+                cleaned.push(lower);
+            }
+        } else {
+            cleaned.push(' ');
+        }
+    }
+    let key = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    match key.as_str() {
+        "terror" | "horror" => "terror".to_owned(),
+        "familia" | "family" | "kids" | "para a familia" => "familia".to_owned(),
+        "acao" | "action" | "action adventure" | "acao e aventura" => "acao".to_owned(),
+        "ficcao cientifica"
+        | "sci fi"
+        | "science fiction"
+        | "sci fi fantasy"
+        | "ficcao e fantasia"
+        | "ficcao fantasia" => "ficcao cientifica".to_owned(),
+        "comedia" | "comedy" => "comedia".to_owned(),
+        "drama" => "drama".to_owned(),
+        "suspense" | "thriller" => "suspense".to_owned(),
+        "animacao" | "animation" => "animacao".to_owned(),
+        "aventura" | "adventure" => "aventura".to_owned(),
+        "ficcao" | "fantasy" | "fantasia" => "fantasia".to_owned(),
+        "misterio" | "mystery" => "misterio".to_owned(),
+        "romance" => "romance".to_owned(),
+        "crime" => "crime".to_owned(),
+        "documentario" | "documentary" => "documentario".to_owned(),
+        "guerra" | "war" | "war politics" => "guerra".to_owned(),
+        "faroeste" | "western" => "faroeste".to_owned(),
+        "musica" | "music" => "musica".to_owned(),
+        "historia" | "history" => "historia".to_owned(),
+        "slice of life" => "slice of life".to_owned(),
+        "sports" | "esportes" => "esportes".to_owned(),
+        "supernatural" | "sobrenatural" => "sobrenatural".to_owned(),
+        _ => key,
+    }
+}
+
+/// `true` quando algum gênero do item corresponde ao gênero solicitado.
+pub fn genre_matches(item_genres: &[String], requested: &str) -> bool {
+    let target = normalize_genre_key(requested);
+    if target.is_empty() {
+        return true;
+    }
+    item_genres
+        .iter()
+        .any(|genre| normalize_genre_key(genre) == target)
+}
+
+/// `true` quando o texto identifica o provedor/espelho Torrentio (case-insensitive).
+pub fn is_torrentio_label(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("torrentio")
+}
+
+/// `true` para streams de torrent/magnet que não devem ser oferecidos no Modo TV.
+pub fn is_torrent_or_magnet_stream(stream: &StreamSource) -> bool {
+    let url = stream.url.trim().to_ascii_lowercase();
+    stream.kind == StreamKind::Magnet
+        || url.starts_with("magnet:")
+        || url.ends_with(".torrent")
+        || url.contains(".torrent?")
+        || stream.quality.to_ascii_lowercase().contains("torrent")
+}
+
+/// Item de mídia normalizado (filme, série ou anime).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaItem {
     /// Identificador opaco dentro do provedor (ex.: `movie:tt0133093`).
     pub id: String,
-    /// IDs em sistemas externos (chaves sugeridas: `imdb`, `tmdb`, `anilist`,
-    /// `mal`, `isbn`, `mangadex`, `gutenberg`, `openlibrary`).
+    /// IDs em sistemas externos (chaves sugeridas: `imdb`, `tmdb`, `anilist`).
     /// Mantém também os aliases `imdb_id`/`tmdb_id`/`anilist_id` para plugins.
     #[serde(default)]
     pub external_ids: HashMap<String, String>,
@@ -165,7 +202,7 @@ pub struct MediaItem {
     /// ID canônico do IMDb (ex.: `tt0133093`), quando conhecido.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imdb_id: Option<String>,
-    /// ID canônico do AniList (anime/mangá/novel), quando conhecido.
+    /// ID canônico do AniList (anime), quando conhecido.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anilist_id: Option<String>,
     pub title: String,
@@ -176,7 +213,7 @@ pub struct MediaItem {
     #[serde(default)]
     pub banner_url: Option<String>,
     /// Títulos alternativos do catálogo (romaji, inglês, nativo etc.) usados
-    /// para encontrar o mesmo conteúdo em provedores de reprodução/leitura.
+    /// para encontrar o mesmo conteúdo em provedores de reprodução.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternative_titles: Vec<String>,
     /// Ano de lançamento (quando o provedor de catálogo informa).
@@ -192,6 +229,21 @@ pub struct MediaItem {
     /// temporária do provedor (ex.: espelho fora do ar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warning: Option<String>,
+    /// Título em romaji informado pelo catálogo (quando disponível).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub romaji_title: Option<String>,
+    /// Título nativo informado pelo catálogo (quando disponível).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_title: Option<String>,
+    /// Quantidade de episódios informada pelo catálogo (quando disponível).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episodes_count: Option<u32>,
+    /// Formato original do catálogo (ex.: `TV`, `MOVIE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Gêneros/tags reais retornados pelo catálogo (TMDB, AniList, Cinemeta...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
     pub media_type: MediaType,
     /// ID do provedor que produziu este item (ex.: `tmdb`, `cinemeta`, `anilist`).
     pub provider_id: String,
@@ -320,10 +372,100 @@ impl MediaItem {
     }
 }
 
+/// Normaliza texto para comparação de títulos (minúsculas, sem pontuação,
+/// espaços colapsados).
+pub(crate) fn normalize_match_text(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|character| match character {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        })
+        .map(|character| {
+            if character.is_alphanumeric() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_leading_article(value: &str) -> &str {
+    for article in ["the ", "a ", "an ", "o ", "os ", "as ", "um ", "uma "] {
+        if let Some(rest) = value.strip_prefix(article) {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    value
+}
+
+/// Ranque de relevância de um título candidato para a consulta:
+/// `0` exato, `1` prefixo, `2` contém/todos os termos, `3` sem relação.
+pub(crate) fn title_match_rank(query: &str, candidate: &str) -> u8 {
+    let query = normalize_match_text(query);
+    let candidate = normalize_match_text(candidate);
+    if query.is_empty() || candidate.is_empty() {
+        return 3;
+    }
+    let query_core = strip_leading_article(&query);
+    let candidate_core = strip_leading_article(&candidate);
+    if candidate == query || candidate_core == query_core {
+        return 0;
+    }
+    let starts_with_words = |text: &str, prefix: &str| {
+        text == prefix
+            || text
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(' '))
+    };
+    if starts_with_words(candidate_core, query_core) || starts_with_words(&candidate, &query) {
+        return 1;
+    }
+    let candidate_tokens: Vec<&str> = candidate_core.split_whitespace().collect();
+    let query_tokens: Vec<&str> = query_core.split_whitespace().collect();
+    if !query_tokens.is_empty()
+        && query_tokens
+            .iter()
+            .all(|token| candidate_tokens.contains(token))
+    {
+        return 2;
+    }
+    if candidate.contains(&query) || candidate_core.contains(query_core) {
+        return 2;
+    }
+    3
+}
+
+/// Ranque mínimo considerando o título principal e os alternativos do item.
+pub(crate) fn item_title_match_rank(item: &MediaItem, query: &str) -> u8 {
+    item.alternative_titles
+        .iter()
+        .map(String::as_str)
+        .chain(item.romaji_title.iter().map(String::as_str))
+        .chain(item.native_title.iter().map(String::as_str))
+        .chain(std::iter::once(item.title.as_str()))
+        .map(|candidate| title_match_rank(query, candidate))
+        .min()
+        .unwrap_or(3)
+}
+
 /// Unidade consumível de uma mídia.
 ///
-/// Um episódio de série/anime ou um capítulo de mangá/manhwa/livro trafegam
-/// pelo mesmo tipo, com `kind` como discriminante em JSON.
+/// Unidade de episódio de série/anime.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContentUnit {
@@ -342,41 +484,19 @@ pub enum ContentUnit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thumbnail_url: Option<String>,
     },
-    Chapter {
-        id: String,
-        #[serde(default)]
-        volume: Option<u32>,
-        number: f32,
-        #[serde(default)]
-        title: String,
-        #[serde(default)]
-        scanlator: Option<String>,
-        /// Idioma do capítulo/scanlation (código normalizado, quando extraído).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        language: Option<String>,
-        /// Quando presente, a unidade é um formato para download direto (ex.:
-        /// EPUB do Project Gutenberg) e não um capítulo paginável.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        download_url: Option<String>,
-    },
 }
 
 impl ContentUnit {
     /// ID opaco da unidade, usado para pedir streams ou páginas.
     pub fn id(&self) -> &str {
         match self {
-            Self::Episode { id, .. } | Self::Chapter { id, .. } => id,
+            Self::Episode { id, .. } => id,
         }
     }
 
     /// `true` se for um episódio.
     pub const fn is_episode(&self) -> bool {
         matches!(self, Self::Episode { .. })
-    }
-
-    /// `true` se for um capítulo.
-    pub const fn is_chapter(&self) -> bool {
-        matches!(self, Self::Chapter { .. })
     }
 }
 
@@ -450,15 +570,15 @@ pub struct SubtitleTrack {
 }
 
 /// Diagnóstico de uma tentativa/consulta de espelho (sub-provedor) de uma
-/// extensão. Exposto nas respostas de `/api/sources`, `/api/streams`,
-/// `/api/pages` e similares para diagnóstico diretamente na tela do usuário.
+/// extensão. Exposto nas respostas de `/api/sources` e `/api/streams` para
+/// diagnóstico diretamente na tela do usuário.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorDiagnostic {
     pub plugin_id: String,
     pub plugin_name: String,
     pub mirror_id: String,
     pub mirror_name: String,
-    /// Ação consultada: `search`, `streams`, `pages`, `chapters`, etc.
+    /// Ação consultada: `search`, `details`, `episodes` ou `streams`.
     pub action: String,
     #[serde(default)]
     pub enabled: bool,
@@ -583,29 +703,10 @@ impl<'de> Deserialize<'de> for StreamSource {
     }
 }
 
-/// Página de um capítulo de leitura.
+/// Progresso local de consumo de vídeo em segundos.
 ///
-/// Provedores baseados em imagem preenchem `image_url` (http/https/data URI) e
-/// `headers`. Provedores textuais devolvem o HTML já sanitizado em `content`,
-/// mantendo `image_url` como string vazia para retrocompatibilidade do contrato
-/// JSON.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageSource {
-    /// Índice baseado em um, na ordem de leitura.
-    pub index: u32,
-    pub image_url: String,
-    #[serde(default)]
-    pub headers: HashMap<String, String>,
-    /// Conteúdo HTML/texto sanitizado da página (opcional).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-}
-
-/// Progresso local de consumo de uma unidade.
-///
-/// Para vídeo, `progress_seconds_or_page` e `total` estão em segundos. Para
-/// leitura, representam a página atual (base zero ou um, conforme o leitor) e
-/// o total de páginas. O núcleo só compara a razão entre os dois.
+/// `progress_seconds_or_page` mantém o nome por compatibilidade de contrato,
+/// mas representa segundos assistidos de `total`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatchProgress {
     pub media_id: String,
@@ -729,44 +830,6 @@ mod tests {
         let json = serde_json::to_value(&episode).unwrap();
         assert_eq!(json["kind"], "episode");
         assert_eq!(json["id"], "ep-1");
-
-        let chapter = ContentUnit::Chapter {
-            id: "ch-1".into(),
-            volume: Some(1),
-            number: 1.5,
-            title: "Capítulo 1".into(),
-            scanlator: None,
-            language: None,
-            download_url: None,
-        };
-        let json = serde_json::to_value(&chapter).unwrap();
-        assert_eq!(json["kind"], "chapter");
-        assert_eq!(json["volume"], 1);
-        assert!(json.get("download_url").is_none());
-    }
-
-    #[test]
-    fn page_source_keeps_image_compatibility_and_optional_content() {
-        let image_page: PageSource = serde_json::from_str(
-            r#"{"index":1,"image_url":"https://cdn.example/p1.jpg","headers":{"Referer":"https://example"}}"#,
-        )
-        .unwrap();
-        assert_eq!(image_page.index, 1);
-        assert!(image_page.content.is_none());
-        let serialized = serde_json::to_value(&image_page).unwrap();
-        assert!(serialized.get("content").is_none());
-        assert_eq!(serialized["image_url"], "https://cdn.example/p1.jpg");
-
-        let text_page = PageSource {
-            index: 2,
-            image_url: String::new(),
-            headers: HashMap::new(),
-            content: Some("<p>Olá</p>".into()),
-        };
-        let json = serde_json::to_value(&text_page).unwrap();
-        assert_eq!(json["index"], 2);
-        assert_eq!(json["content"], "<p>Olá</p>");
-        assert_eq!(json["image_url"], "");
     }
 
     #[test]
@@ -818,8 +881,6 @@ mod tests {
         assert_eq!(normalize_language_code("JP").as_deref(), Some("ja"));
         assert_eq!(normalize_language_code("  ").as_deref(), None);
         assert_eq!(language_short_code("pt-BR"), "pt");
-        assert_eq!(language_iso639_2("pt-BR"), "por");
-        assert_eq!(language_english_name("en"), "English");
         assert!(language_matches(Some("pt-BR"), Some("por")));
         assert!(language_matches(Some("pt-BR"), Some("Portuguese")));
         assert!(!language_matches(Some("pt-BR"), Some("eng")));

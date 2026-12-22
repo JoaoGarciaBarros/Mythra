@@ -39,9 +39,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::header::{
-    ACCEPT, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_TYPE,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE, USER_AGENT,
+    ACCEPT, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, IF_RANGE, RANGE, USER_AGENT,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
@@ -53,6 +52,7 @@ use serde::Deserialize;
 use url::{form_urlencoded, Url};
 
 use crate::error::{MythraError, Result};
+use crate::security;
 use crate::BROWSER_USER_AGENT;
 
 /// Limite de uma playlist HLS mantida em memória (4 MiB).
@@ -76,22 +76,25 @@ const PASSTHROUGH_RESPONSE_HEADERS: &[&str] = &[
     "last-modified",
 ];
 
-/// Headers de requisição que nunca são repassados ao upstream.
-const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
-    "accept-encoding",
-    "connection",
-    "content-length",
-    "host",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
+/// Allowlist de headers de requisição aceitos do chamador do proxy.
+///
+/// Qualquer outro nome (incluindo Host, Cookie, Authorization, headers
+/// hop-by-hop e cabeçalhos arbitrários) é descartado.
+const ALLOWED_REQUEST_HEADERS: &[&str] = &[
+    "accept",
+    "accept-language",
+    "cache-control",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "origin",
+    "range",
+    "referer",
+    "user-agent",
+    "x-requested-with",
 ];
 
-const EXPOSE_HEADERS_VALUE: &str = "Content-Length, Content-Range, Accept-Ranges, Content-Type";
+const MAX_HEADERS_JSON_BYTES: usize = 16 * 1024;
 
 /// Estado compartilhado do proxy.
 #[derive(Clone)]
@@ -100,6 +103,8 @@ pub struct ProxyState {
     /// Caminho público usado ao reescrever URIs HLS (padrão: `/proxy`).
     proxy_path: Arc<str>,
     user_agent: Arc<str>,
+    session_token: Arc<str>,
+    allow_private_targets: bool,
 }
 
 impl ProxyState {
@@ -110,7 +115,22 @@ impl ProxyState {
             client,
             proxy_path: Arc::from("/proxy"),
             user_agent: Arc::from(BROWSER_USER_AGENT),
+            session_token: Arc::from(""),
+            allow_private_targets: false,
         }
+    }
+
+    /// Token de sessão inserido nas URLs reescritas de playlists HLS.
+    pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
+        self.session_token = Arc::from(token.into());
+        self
+    }
+
+    /// Permite destinos locais/privados (apenas testes/desenvolvimento
+    /// explicitamente opt-in; produção mantém o bloqueio anti-SSRF).
+    pub fn with_private_targets_allowed(mut self, allow: bool) -> Self {
+        self.allow_private_targets = allow;
+        self
     }
 
     /// Define o caminho público do proxy usado nas playlists reescritas.
@@ -160,6 +180,7 @@ pub async fn proxy_handler(
     // 1. Valida entrada e normaliza headers customizados.
     let headers = parse_proxy_headers(query.headers.as_deref())?;
     let target = parse_upstream_url(&query.url)?;
+    security::validate_outbound_parsed_url(&target, state.allow_private_targets)?;
     let target_host = target.host_str().unwrap_or("desconhecido").to_owned();
 
     // 2. Monta a requisição upstream com headers customizados + User-Agent padrão.
@@ -202,8 +223,9 @@ pub async fn proxy_handler(
     let final_url = upstream.url().clone();
     let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
 
-    // 3. Erros do upstream são repassados com o status original + CORS.
+    // 3. Erros do upstream são repassados com o status original.
     if !status.is_success() {
+        let headers_before = upstream.headers().clone();
         let body = read_limited(upstream, MAX_ERROR_BODY_BYTES)
             .await
             .unwrap_or_default();
@@ -215,8 +237,12 @@ pub async fn proxy_handler(
         } else {
             response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         }
+        for name in [ACCEPT_RANGES, CONTENT_RANGE] {
+            if let Some(value) = headers_before.get(&name) {
+                response_headers.insert(name, value.clone());
+            }
+        }
         response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        apply_cors_headers(response_headers);
         return Ok(response);
     }
 
@@ -224,7 +250,9 @@ pub async fn proxy_handler(
     if is_hls_playlist(&final_url, &target, content_type.as_ref()) {
         let bytes = read_limited(upstream, MAX_PLAYLIST_BYTES).await?;
         let playlist = String::from_utf8_lossy(&bytes);
-        let rewritten = rewrite_playlist(&playlist, &final_url, &headers, &state.proxy_path)?;
+        let token = (!state.session_token.is_empty()).then_some(state.session_token.as_ref());
+        let rewritten =
+            rewrite_playlist(&playlist, &final_url, &headers, &state.proxy_path, token)?;
 
         let mut response = response_with_body(Body::from(rewritten.into_bytes()));
         *response.status_mut() = status;
@@ -234,7 +262,6 @@ pub async fn proxy_handler(
             HeaderValue::from_static("application/vnd.apple.mpegurl"),
         );
         response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        apply_cors_headers(response_headers);
         return Ok(response);
     }
 
@@ -251,7 +278,6 @@ pub async fn proxy_handler(
             response_headers.append(name.clone(), value.clone());
         }
     }
-    apply_cors_headers(response_headers);
 
     Ok(response)
 }
@@ -275,6 +301,7 @@ pub fn rewrite_playlist(
     base_url: &Url,
     headers: &BTreeMap<String, String>,
     proxy_path: &str,
+    session_token: Option<&str>,
 ) -> Result<String> {
     if !matches!(base_url.scheme(), "http" | "https") {
         return Err(MythraError::InvalidResponse(format!(
@@ -309,6 +336,7 @@ pub fn rewrite_playlist(
                     base_url,
                     headers_json.as_deref(),
                     proxy_path,
+                    session_token,
                 )?);
             } else {
                 rewritten_lines.push(line.to_owned());
@@ -319,6 +347,7 @@ pub fn rewrite_playlist(
                     target.as_str(),
                     headers_json.as_deref(),
                     proxy_path,
+                    session_token,
                 )),
                 None => rewritten_lines.push(trimmed.to_owned()),
             }
@@ -331,27 +360,6 @@ pub fn rewrite_playlist(
 /// Cria uma resposta vazia com status padrão `200 OK`.
 fn response_with_body(body: Body) -> Response {
     Response::new(body)
-}
-
-/// Adiciona os headers de CORS permissivos usados pelo proxy.
-///
-/// Inclui `Access-Control-Allow-Private-Network: true` para que o WebView do
-/// Android possa buscar mídia/playlists no proxy local `127.0.0.1`.
-fn apply_cors_headers(headers: &mut HeaderMap) {
-    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    headers.insert(
-        ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PUT, DELETE, PATCH, OPTIONS"),
-    );
-    headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
-    headers.insert(
-        HeaderName::from_static("access-control-allow-private-network"),
-        HeaderValue::from_static("true"),
-    );
-    headers.insert(
-        ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(EXPOSE_HEADERS_VALUE),
-    );
 }
 
 /// Valida e normaliza a URL de destino do proxy.
@@ -386,6 +394,11 @@ fn parse_proxy_headers(raw: Option<&str>) -> Result<BTreeMap<String, String>> {
     if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
+    if raw.len() > MAX_HEADERS_JSON_BYTES {
+        return Err(MythraError::InvalidInput(format!(
+            "o parâmetro 'headers' excedeu o limite de {MAX_HEADERS_JSON_BYTES} bytes"
+        )));
+    }
 
     let parsed: HashMap<String, String> = serde_json::from_str(raw).map_err(|error| {
         MythraError::InvalidInput(format!(
@@ -400,10 +413,10 @@ fn parse_proxy_headers(raw: Option<&str>) -> Result<BTreeMap<String, String>> {
         })?;
         let canonical_name = header_name.as_str();
 
-        if FORBIDDEN_REQUEST_HEADERS.contains(&canonical_name) {
+        if !ALLOWED_REQUEST_HEADERS.contains(&canonical_name) {
             tracing::debug!(
                 header = canonical_name,
-                "header proibido foi ignorado no proxy"
+                "header fora da allowlist foi ignorado no proxy"
             );
             continue;
         }
@@ -442,7 +455,25 @@ fn is_hls_playlist(
     looks_textual
         && [final_url, requested_url]
             .iter()
-            .any(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"))
+            .any(|url| url_looks_like_hls_playlist(url))
+}
+
+/// `true` quando o caminho termina em `.m3u8` ou quando a URL é um proxy
+/// (ex.: `/api/proxy?url=...%2Findex.m3u8...`) cujo parâmetro `url` aponta
+/// para um manifesto HLS.
+fn url_looks_like_hls_playlist(url: &Url) -> bool {
+    if url.path().to_ascii_lowercase().ends_with(".m3u8") {
+        return true;
+    }
+    url.query_pairs().any(|(key, value)| {
+        key == "url"
+            && value
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with(".m3u8")
+    })
 }
 
 /// Lê o corpo de uma resposta em chunks, respeitando um limite máximo.
@@ -450,10 +481,28 @@ fn is_hls_playlist(
 /// Usado apenas para playlists e mensagens de erro; mídia binária nunca passa
 /// por aqui.
 async fn read_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(MythraError::Upstream(
+                "tempo total excedido ao ler resposta upstream (slow-drip)".to_owned(),
+            ));
+        }
+        let next = match tokio::time::timeout(remaining, stream.next()).await {
+            Ok(next) => next,
+            Err(_) => {
+                return Err(MythraError::Upstream(
+                    "tempo total excedido ao ler resposta upstream (slow-drip)".to_owned(),
+                ))
+            }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|error| {
             MythraError::Upstream(format!("erro ao ler corpo da resposta upstream: {error}"))
         })?;
@@ -511,6 +560,7 @@ fn rewrite_uri_attributes(
     base_url: &Url,
     headers_json: Option<&str>,
     proxy_path: &str,
+    session_token: Option<&str>,
 ) -> Result<String> {
     const NEEDLE: &str = "URI=\"";
 
@@ -532,7 +582,12 @@ fn rewrite_uri_attributes(
         rewritten.push_str(&line[cursor..value_start]);
         match resolve_proxy_target(base_url, uri)? {
             Some(target) => {
-                rewritten.push_str(&build_proxy_url(target.as_str(), headers_json, proxy_path));
+                rewritten.push_str(&build_proxy_url(
+                    target.as_str(),
+                    headers_json,
+                    proxy_path,
+                    session_token,
+                ));
             }
             None => rewritten.push_str(uri),
         }
@@ -549,11 +604,19 @@ fn rewrite_uri_attributes(
 ///
 /// O caminho é root-relative para que o player o resolva contra a origem do
 /// próprio servidor Mythra, independentemente da origem do manifesto original.
-fn build_proxy_url(target: &str, headers_json: Option<&str>, proxy_path: &str) -> String {
+fn build_proxy_url(
+    target: &str,
+    headers_json: Option<&str>,
+    proxy_path: &str,
+    session_token: Option<&str>,
+) -> String {
     let mut serializer = form_urlencoded::Serializer::new(String::new());
     serializer.append_pair("url", target);
     if let Some(headers_json) = headers_json {
         serializer.append_pair("headers", headers_json);
+    }
+    if let Some(token) = session_token.filter(|value| !value.is_empty()) {
+        serializer.append_pair("token", token);
     }
     format!("{proxy_path}?{}", serializer.finish())
 }
@@ -607,7 +670,7 @@ sub/720p.m3u8\r\n";
         let base = Url::parse("https://origin.example/hls/master/index.m3u8").unwrap();
         let headers = fixture_headers();
 
-        let rewritten = rewrite_playlist(playlist, &base, &headers, "/proxy").unwrap();
+        let rewritten = rewrite_playlist(playlist, &base, &headers, "/proxy", None).unwrap();
 
         assert!(!rewritten.starts_with('\u{feff}'));
         assert!(!rewritten.contains('\r'));
@@ -662,6 +725,22 @@ sub/720p.m3u8\r\n";
     }
 
     #[test]
+    fn detects_hls_for_proxy_url_with_m3u8_inner_target() {
+        let proxy_url = Url::parse(
+            "https://www.kairou.space/api/proxy?url=https%3A%2F%2Fcdn-sv01.maximaimg.online%2Fstream%2Fc%2Fchainsaw-man-dublado%2F01.mp4%2Findex.m3u8&referer=https%3A%2F%2Fapi.anivideo.net%2F&mediaToken=TOKEN",
+        )
+        .unwrap();
+        assert!(is_hls_playlist(&proxy_url, &proxy_url, None));
+        let generic = HeaderValue::from_static("application/octet-stream");
+        assert!(is_hls_playlist(&proxy_url, &proxy_url, Some(&generic)));
+        let mp4_url = Url::parse(
+            "https://www.kairou.space/api/proxy?url=https%3A%2F%2Frr3---sn-hvaquxaxjvh-3p8ez.googlevideo.com%2Fvideoplayback%3Fid%3Dabc&referer=https%3A%2F%2Fwww.blogger.com%2F&mediaToken=TOKEN",
+        )
+        .unwrap();
+        assert!(!is_hls_playlist(&mp4_url, &mp4_url, Some(&generic)));
+    }
+
+    #[test]
     fn omits_headers_param_when_no_custom_headers_exist() {
         let base = Url::parse("https://origin.example/live/index.m3u8").unwrap();
         let headers = BTreeMap::new();
@@ -670,6 +749,7 @@ sub/720p.m3u8\r\n";
             &base,
             &headers,
             "/proxy",
+            None,
         )
         .unwrap();
         let lines: Vec<&str> = rewritten.lines().collect();
@@ -695,6 +775,7 @@ sub/720p.m3u8\r\n";
             &base,
             &headers,
             "/proxy",
+            None,
         )
         .unwrap();
         assert!(rewritten.contains("URI=\"data:text/plain;base64,AAAA\""));
@@ -704,6 +785,7 @@ sub/720p.m3u8\r\n";
             &base,
             &headers,
             "/proxy",
+            None,
         );
         assert!(matches!(malformed, Err(MythraError::InvalidResponse(_))));
     }
@@ -819,7 +901,11 @@ seg.ts\n\
         let (upstream_base, upstream_task) = spawn_server(upstream_app).await;
 
         let upstream_client = Client::builder().no_proxy().build().unwrap();
-        let proxy_app = router(ProxyState::new(upstream_client));
+        let proxy_app = router(
+            ProxyState::new(upstream_client)
+                .with_session_token("test-token")
+                .with_private_targets_allowed(true),
+        );
         let (proxy_base, proxy_task) = spawn_server(proxy_app).await;
 
         let client = Client::builder().no_proxy().build().unwrap();
@@ -835,6 +921,7 @@ seg.ts\n\
         let mut query = form_urlencoded::Serializer::new(String::new());
         query.append_pair("url", &format!("{upstream_base}/master.m3u8"));
         query.append_pair("headers", &custom_headers);
+        query.append_pair("token", "test-token");
 
         // 1. Manifesto reescrito.
         let response = client
@@ -843,24 +930,6 @@ seg.ts\n\
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
-            "*"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_HEADERS)
-                .unwrap(),
-            "*"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("access-control-allow-private-network")
-                .unwrap(),
-            "true"
-        );
         assert!(response
             .headers()
             .get(CONTENT_TYPE)
@@ -894,13 +963,6 @@ seg.ts\n\
         let key_response = client.get(key_url).send().await.unwrap();
         assert_eq!(key_response.status(), StatusCode::OK);
         assert_eq!(
-            key_response
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                .unwrap(),
-            "*"
-        );
-        assert_eq!(
             key_response.bytes().await.unwrap().as_ref(),
             &[9u8, 8, 7, 6]
         );
@@ -924,13 +986,6 @@ seg.ts\n\
             "bytes 2-5/10"
         );
         assert_eq!(
-            segment_response
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                .unwrap(),
-            "*"
-        );
-        assert_eq!(
             segment_response.bytes().await.unwrap().as_ref(),
             &[2u8, 3, 4, 5]
         );
@@ -938,25 +993,19 @@ seg.ts\n\
         // 4. Binário sem headers customizados: User-Agent padrão + CORS + stream.
         let mut default_query = form_urlencoded::Serializer::new(String::new());
         default_query.append_pair("url", &format!("{upstream_base}/default.mp4"));
+        default_query.append_pair("token", "test-token");
         let default_response = client
             .get(format!("{proxy_base}/proxy?{}", default_query.finish()))
             .send()
             .await
             .unwrap();
         assert_eq!(default_response.status(), StatusCode::OK);
-        assert_eq!(
-            default_response
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                .unwrap(),
-            "*"
-        );
         assert_eq!(default_response.text().await.unwrap(), "default-ua-ok");
 
         // 5. Erros de entrada são rejeitados com 400.
         let invalid_scheme = client
             .get(format!(
-                "{proxy_base}/proxy?url=file%3A%2F%2F%2Fetc%2Fpasswd"
+                "{proxy_base}/proxy?url=file%3A%2F%2F%2Fetc%2Fpasswd&token=test-token"
             ))
             .send()
             .await

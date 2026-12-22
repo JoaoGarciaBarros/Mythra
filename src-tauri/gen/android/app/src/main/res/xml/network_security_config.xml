@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- O servidor Axum embutido escuta em http://127.0.0.1:{porta}; o WebView
-         precisa de tráfego cleartext liberado para a API local. -->
-    <base-config cleartextTrafficPermitted="true">
+    <!-- Produção: apenas HTTPS com CAs do sistema. O backend embutido em
+         http://127.0.0.1:{porta} é liberado explicitamente por domain-config. -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
-            <certificates src="user" />
         </trust-anchors>
     </base-config>
     <domain-config cleartextTrafficPermitted="true">

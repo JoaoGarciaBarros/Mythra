@@ -3,9 +3,9 @@
 //! Cada download é registrado na tabela `downloads` e executado em uma task
 //! Tokio independente. O progresso (`downloaded_bytes`/`total_bytes`/`status`)
 //! é atualizado no banco durante o streaming para que a UI possa acompanhar
-//! sem bloquear. Arquivos de livros/MP4 usam retomada via `Range`; capítulos
-//! de mangá baixam páginas sequenciais e geram um CBZ; playlists HLS baixam
-//! segmentos `.ts` sequenciais para uma pasta local.
+//! sem bloquear. Arquivos MP4/MKV usam retomada via `Range`; playlists HLS
+//! baixam segmentos `.ts`/`.m4s` sequenciais e concatenam o vídeo final em um
+//! arquivo local.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use reqwest::header::{ACCEPT, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::error::{MythraError, Result};
@@ -31,6 +32,8 @@ const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DOWNLOAD_ATTEMPTS: u32 = 12;
 const MAX_SEGMENT_ATTEMPTS: u32 = 8;
+const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+const DEFAULT_MAX_DOWNLOAD_BYTES: i64 = 8 * 1024 * 1024 * 1024;
 const RETRY_BASE_DELAY_MS: u64 = 250;
 const RETRY_MAX_DELAY_MS: u64 = 5_000;
 
@@ -56,23 +59,32 @@ pub fn default_downloads_dir(fallback: &Path) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let profile = std::env::var_os("USERPROFILE").or_else(|| {
-            let drive = std::env::var_os("HOMEDRIVE")?;
-            let path = std::env::var_os("HOMEPATH")?;
-            let mut joined = drive;
-            joined.push(path);
-            Some(joined)
-        });
-        if let Some(profile) = profile.filter(|value| !value.is_empty()) {
-            return PathBuf::from(profile).join("Downloads").join("Mythra");
+        // Scoped Storage: usa a pasta interna do app (fallback = app_data/downloads),
+        // sempre gravável; a UI oferece exportação para Downloads/Mythra via MediaStore.
+        fallback.to_path_buf()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        #[cfg(target_os = "windows")]
+        {
+            let profile = std::env::var_os("USERPROFILE").or_else(|| {
+                let drive = std::env::var_os("HOMEDRIVE")?;
+                let path = std::env::var_os("HOMEPATH")?;
+                let mut joined = drive;
+                joined.push(path);
+                Some(joined)
+            });
+            if let Some(profile) = profile.filter(|value| !value.is_empty()) {
+                return PathBuf::from(profile).join("Downloads").join("Mythra");
+            }
         }
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(home).join("Downloads").join("Mythra");
+        }
+        fallback.to_path_buf()
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home).join("Downloads").join("Mythra");
-    }
-    fallback.join("downloads")
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -111,7 +123,7 @@ impl DownloadStatus {
     }
 }
 
-/// Motor de download persistido na coluna `engine` (`http` | `hls` | `manga` |
+/// Motor de download persistido na coluna `engine` (`http` | `hls` |
 /// `torrent`). A coluna já prepara a integração futura de BitTorrent/magnet
 /// (ex.: `librqbit`) sem nova migração estrutural.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -120,7 +132,6 @@ pub enum DownloadEngine {
     #[default]
     Http,
     Hls,
-    Manga,
     Torrent,
 }
 
@@ -129,7 +140,6 @@ impl DownloadEngine {
         match self {
             Self::Http => "http",
             Self::Hls => "hls",
-            Self::Manga => "manga",
             Self::Torrent => "torrent",
         }
     }
@@ -138,19 +148,10 @@ impl DownloadEngine {
         match value.trim().to_ascii_lowercase().as_str() {
             "http" | "file" => Some(Self::Http),
             "hls" => Some(Self::Hls),
-            "manga" => Some(Self::Manga),
             "torrent" | "magnet" => Some(Self::Torrent),
             _ => None,
         }
     }
-}
-
-/// Página de mangá enviada junto com o pedido de download.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct DownloadPage {
-    pub url: String,
-    #[serde(default)]
-    pub headers: HashMap<String, String>,
 }
 
 /// Metadados adicionais (também persistidos em `downloads.metadata_json`).
@@ -158,16 +159,12 @@ pub struct DownloadPage {
 pub struct DownloadMetadata {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pages: Vec<DownloadPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chapter_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,11 +199,9 @@ pub struct DownloadRecord {
 impl DownloadMetadata {
     fn is_empty(&self) -> bool {
         self.headers.is_empty()
-            && self.pages.is_empty()
             && self.provider.is_none()
             && self.item_id.is_none()
             && self.unit_id.is_none()
-            && self.chapter_title.is_none()
             && self.source_kind.is_none()
             && self.filename.is_none()
             && self.format.is_none()
@@ -223,15 +218,11 @@ pub struct CreateDownloadRequest {
     #[serde(default)]
     pub headers: HashMap<String, String>,
     #[serde(default)]
-    pub pages: Vec<DownloadPage>,
-    #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
     pub item_id: Option<String>,
     #[serde(default)]
     pub unit_id: Option<String>,
-    #[serde(default)]
-    pub chapter_title: Option<String>,
     #[serde(default)]
     pub source_kind: Option<String>,
     #[serde(default)]
@@ -240,49 +231,6 @@ pub struct CreateDownloadRequest {
     pub filename: Option<String>,
     #[serde(default)]
     pub format: Option<String>,
-}
-
-/// Progresso persistido de leitura de um livro no leitor integrado.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BookProgress {
-    pub item_id: String,
-    pub file_path: String,
-    pub format: String,
-    pub location: String,
-    pub percent: f64,
-    #[serde(default = "now_rfc3339")]
-    pub updated_at: String,
-}
-
-impl BookProgress {
-    pub fn normalized(mut self) -> Result<Self> {
-        self.item_id = self.item_id.trim().to_owned();
-        if self.item_id.is_empty() {
-            return Err(MythraError::InvalidInput(
-                "book_progress.item_id não pode ser vazio".to_owned(),
-            ));
-        }
-        self.file_path = self.file_path.trim().to_owned();
-        self.format = self.format.trim().to_ascii_lowercase();
-        if self.format.is_empty() {
-            return Err(MythraError::InvalidInput(
-                "book_progress.format não pode ser vazio".to_owned(),
-            ));
-        }
-        self.location = self.location.trim().to_owned();
-        if !self.percent.is_finite() {
-            return Err(MythraError::InvalidInput(
-                "book_progress.percent precisa ser um número finito".to_owned(),
-            ));
-        }
-        self.percent = self.percent.clamp(0.0, 100.0);
-        if self.updated_at.trim().is_empty() {
-            self.updated_at = now_rfc3339();
-        } else {
-            self.updated_at = crate::models::normalize_timestamp(&self.updated_at)?;
-        }
-        Ok(self)
-    }
 }
 
 fn next_download_id() -> String {
@@ -298,7 +246,7 @@ fn sanitize_filename(raw: &str, fallback: &str) -> String {
     let mut cleaned = String::new();
     let mut last_separator = false;
     for character in raw.chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+        if character.is_alphanumeric() || matches!(character, '-' | '_' | '.') {
             cleaned.push(character);
             last_separator = false;
         } else if !last_separator && !cleaned.is_empty() {
@@ -306,12 +254,64 @@ fn sanitize_filename(raw: &str, fallback: &str) -> String {
             last_separator = true;
         }
     }
-    let cleaned = cleaned.trim_matches(['_', '.']).to_owned();
+    let cleaned = cleaned.trim_matches(['_', '.', ' ']).to_owned();
     let truncated: String = cleaned.chars().take(72).collect();
-    if truncated.is_empty() {
-        fallback.to_owned()
+    let trimmed = truncated.trim_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if reserved {
+        format!("_{trimmed}")
     } else {
-        truncated
+        trimmed.to_owned()
+    }
+}
+
+fn is_allowed_media_extension(extension: &str) -> bool {
+    matches!(
+        extension.trim().to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mkv" | "webm" | "ts" | "m3u8" | "m4s" | "aac"
+    )
+}
+
+fn max_download_bytes() -> i64 {
+    std::env::var("MYTHRA_MAX_DOWNLOAD_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_DOWNLOAD_BYTES)
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -327,10 +327,7 @@ fn extension_from_url(raw: &str) -> Option<String> {
     let segment = parsed.path_segments()?.next_back()?;
     let (_, extension) = segment.rsplit_once('.')?;
     let extension = extension.trim().to_ascii_lowercase();
-    let allowed = [
-        "pdf", "epub", "mobi", "azw3", "cbz", "cbr", "txt", "html", "mp4", "m4v", "mkv", "webm",
-        "ts", "jpg", "jpeg", "png", "webp", "gif",
-    ];
+    let allowed = ["mp4", "m4v", "mkv", "webm", "ts", "m3u8", "m4s", "aac"];
     allowed.contains(&extension.as_str()).then_some(extension)
 }
 
@@ -339,24 +336,16 @@ fn extension_from_content_type(content_type: Option<&str>, fallback: &str) -> St
         return fallback.to_owned();
     };
     let lower = value.to_ascii_lowercase();
-    if lower.contains("pdf") {
-        "pdf".to_owned()
-    } else if lower.contains("epub") {
-        "epub".to_owned()
-    } else if lower.contains("mpegurl") || lower.contains("m3u8") {
+    if lower.contains("mpegurl") || lower.contains("m3u8") {
         "m3u8".to_owned()
     } else if lower.contains("video/mp4") {
         "mp4".to_owned()
     } else if lower.contains("video/webm") {
         "webm".to_owned()
-    } else if lower.contains("image/jpeg") {
-        "jpg".to_owned()
-    } else if lower.contains("image/png") {
-        "png".to_owned()
-    } else if lower.contains("image/webp") {
-        "webp".to_owned()
-    } else if lower.contains("image/gif") {
-        "gif".to_owned()
+    } else if lower.contains("video/x-matroska") {
+        "mkv".to_owned()
+    } else if lower.contains("video/mp2t") {
+        "ts".to_owned()
     } else {
         fallback.to_owned()
     }
@@ -407,6 +396,7 @@ pub struct DownloadManager {
     client: Client,
     base_dir: Mutex<PathBuf>,
     active: Mutex<HashMap<String, TaskHandle>>,
+    permits: Arc<Semaphore>,
 }
 
 impl DownloadManager {
@@ -417,6 +407,7 @@ impl DownloadManager {
             client,
             base_dir: Mutex::new(base_dir),
             active: Mutex::new(HashMap::new()),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
         }
     }
 
@@ -429,6 +420,17 @@ impl DownloadManager {
 
     /// Atualiza a pasta base em runtime (configurável nas opções).
     pub fn set_base_dir(&self, directory: PathBuf) -> Result<()> {
+        if !directory.is_absolute()
+            || directory.parent().is_none()
+            || directory
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(MythraError::InvalidInput(format!(
+                "diretÃ³rio de downloads invÃ¡lido (use um caminho absoluto e seguro): '{}'",
+                directory.display()
+            )));
+        }
         std::fs::create_dir_all(&directory).map_err(|error| {
             MythraError::Storage(format!(
                 "não foi possível criar a pasta de downloads '{}': {error}",
@@ -460,7 +462,7 @@ impl DownloadManager {
             ));
         }
         let source_url = request.source_url.trim().to_owned();
-        if source_url.is_empty() && request.pages.is_empty() {
+        if source_url.is_empty() {
             return Err(MythraError::InvalidInput(
                 "download.source_url não pode ser vazio".to_owned(),
             ));
@@ -468,11 +470,9 @@ impl DownloadManager {
 
         let metadata = DownloadMetadata {
             headers: request.headers,
-            pages: request.pages,
             provider: request.provider.map(|value| value.trim().to_owned()),
             item_id: request.item_id.map(|value| value.trim().to_owned()),
             unit_id: request.unit_id.map(|value| value.trim().to_owned()),
-            chapter_title: request.chapter_title.map(|value| value.trim().to_owned()),
             source_kind: request
                 .source_kind
                 .map(|value| value.trim().to_ascii_lowercase())
@@ -483,7 +483,7 @@ impl DownloadManager {
                 .map(|value| value.trim().to_ascii_lowercase())
                 .filter(|value| !value.is_empty()),
         };
-        let kind = effective_source_kind(&media_type, &source_url, &metadata)?;
+        let kind = effective_source_kind(&source_url, &metadata)?;
         if matches!(kind.as_str(), "embed" | "magnet") {
             return Err(MythraError::InvalidInput(format!(
                 "download não suportado para fonte '{kind}': use um stream MP4/HLS direto (embeds e magnet exigem player/cliente externo)"
@@ -492,13 +492,19 @@ impl DownloadManager {
 
         let id = next_download_id();
         let engine = match request.engine.as_deref().map(DownloadEngine::parse) {
+            Some(Some(DownloadEngine::Torrent)) => {
+                return Err(MythraError::InvalidInput(
+                    "engine 'torrent' ainda não é suportado; use uma fonte HTTP/MP4 ou HLS"
+                        .to_owned(),
+                ))
+            }
             Some(Some(engine)) => engine,
             Some(None) => {
                 return Err(MythraError::InvalidInput(
-                    "engine inválido; use http, hls, manga ou torrent".to_owned(),
+                    "engine inválido; use http ou hls".to_owned(),
                 ))
             }
-            None => infer_download_engine(&media_type, &source_url, &metadata, &kind),
+            None => infer_download_engine(&source_url, &kind),
         };
         let record = DownloadRecord {
             id: id.clone(),
@@ -518,26 +524,79 @@ impl DownloadManager {
             },
         };
         self.storage.insert_download(&record).await?;
+        self.spawn_task(&id);
+        Ok(record)
+    }
+
+    fn spawn_task(self: &Arc<Self>, id: &str) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
-                id.clone(),
+                id.to_owned(),
                 TaskHandle {
                     cancel: cancel.clone(),
                 },
             );
         let manager = Arc::clone(self);
-        let task_id = id.clone();
+        let task_id = id.to_owned();
+        let permits = Arc::clone(&self.permits);
+        let active_id = id.to_owned();
         tokio::spawn(async move {
+            let _permit = permits.acquire_owned().await.ok();
             manager.clone().run_task(task_id, cancel).await;
             manager
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&id);
+                .remove(&active_id);
         });
+    }
+
+    /// Marca downloads interrompidos por fechamento/crash como falhos com motivo
+    /// explÃ­cito (eles podem ser retomados depois via Self::resume).
+    pub async fn resume_pending(self: &Arc<Self>) -> Result<usize> {
+        let mut count = 0usize;
+        for mut record in self.storage.list_downloads().await? {
+            if matches!(
+                record.status,
+                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Paused
+            ) {
+                record.status = DownloadStatus::Failed;
+                record.error = Some("Interrompido ao fechar o app".to_owned());
+                self.update_record(&record).await?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Retoma um download pausado/falho a partir do arquivo parcial existente.
+    pub async fn resume(self: &Arc<Self>, id: &str) -> Result<DownloadRecord> {
+        let id = id.trim();
+        let Some(mut record) = self.storage.get_download(id).await? else {
+            return Err(MythraError::NotFound(format!(
+                "download '{id}' nÃ£o encontrado"
+            )));
+        };
+        if record.status == DownloadStatus::Completed {
+            return Err(MythraError::InvalidInput(
+                "download ja concluido; nao precisa ser retomado".to_owned(),
+            ));
+        }
+        if self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(id)
+        {
+            return Ok(record);
+        }
+        record.status = DownloadStatus::Queued;
+        record.error = None;
+        self.storage.update_download(&record).await?;
+        self.spawn_task(id);
         Ok(record)
     }
 
@@ -574,7 +633,11 @@ impl DownloadManager {
         let Some(candidate) = candidate else {
             return;
         };
-        if !candidate.starts_with(&base) && !path.starts_with(&base_dir) {
+        let path_is_safe = path.starts_with(&base_dir)
+            && !path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir));
+        if !candidate.starts_with(&base) || !path_is_safe {
             tracing::warn!(path = %path.display(), "download fora do diretório base ignorado ao remover");
             return;
         }
@@ -620,7 +683,6 @@ impl DownloadManager {
             .unwrap_or_else(|| "file".to_owned());
         let mut tracker = ProgressTracker::new(self.storage.as_ref(), record.clone());
         let result = match kind.as_str() {
-            "manga" => self.download_manga(&mut tracker, &cancel).await,
             "hls" => self.download_hls(&mut tracker, &cancel).await,
             "embed" | "magnet" => Err(MythraError::InvalidInput(
                 "download não suportado para embed/magnet".to_owned(),
@@ -629,6 +691,19 @@ impl DownloadManager {
         };
 
         if cancel.load(Ordering::SeqCst) {
+            if let Some(file_path) = tracker.record.file_path.as_deref() {
+                let path = PathBuf::from(file_path);
+                let _ =
+                    tokio::fs::remove_file(PathBuf::from(format!("{}.part", path.display()))).await;
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            let slug = format!(
+                "{}-{}",
+                sanitize_filename(&tracker.record.title, "video"),
+                short_id(&tracker.record.id)
+            );
+            let dir = self.base_dir().join("hls").join(slug);
+            let _ = tokio::fs::remove_dir_all(dir).await;
             return;
         }
         match result {
@@ -687,10 +762,8 @@ impl DownloadManager {
             ));
         }
         let headers = apply_default_headers(&record.metadata.headers, &url);
-        let is_book = record.media_type == "book";
-        let sub_dir = if is_book { "books" } else { "videos" };
         let base_dir = self.base_dir();
-        let dir = base_dir.join(sub_dir);
+        let dir = base_dir.join("videos");
         tokio::fs::create_dir_all(&dir).await.map_err(|error| {
             MythraError::Storage(format!(
                 "não foi possível criar '{}': {error}",
@@ -698,15 +771,13 @@ impl DownloadManager {
             ))
         })?;
         let url_ext = extension_from_url(url.as_str());
-        let default_ext = if is_book {
-            record
-                .metadata
-                .format
-                .clone()
-                .unwrap_or_else(|| url_ext.clone().unwrap_or_else(|| "pdf".to_owned()))
-        } else {
-            url_ext.clone().unwrap_or_else(|| "mp4".to_owned())
-        };
+        let default_ext = record
+            .metadata
+            .format
+            .clone()
+            .filter(|extension| is_allowed_media_extension(extension))
+            .or_else(|| url_ext.clone())
+            .unwrap_or_else(|| "mp4".to_owned());
         let custom_name = record
             .metadata
             .filename
@@ -715,13 +786,29 @@ impl DownloadManager {
             .filter(|name| !name.is_empty())
             .map(|name| sanitize_filename(name, "download"));
         let build_final_path = |extension: &str| -> PathBuf {
+            let safe_extension = if is_allowed_media_extension(extension) {
+                extension.trim().to_ascii_lowercase()
+            } else {
+                default_ext.clone()
+            };
             match custom_name.as_deref() {
-                Some(name) => dir.join(name),
+                Some(name) => {
+                    let stem = name
+                        .rsplit_once('.')
+                        .map(|(value, _)| value)
+                        .unwrap_or(name);
+                    dir.join(format!(
+                        "{}-{}.{}",
+                        sanitize_filename(stem, "download"),
+                        short_id(&record.id),
+                        safe_extension
+                    ))
+                }
                 None => dir.join(format!(
                     "{}-{}.{}",
                     sanitize_filename(&record.title, "download"),
                     short_id(&record.id),
-                    extension
+                    safe_extension
                 )),
             }
         };
@@ -866,6 +953,7 @@ impl DownloadManager {
                 {
                     name.rsplit_once('.')
                         .map(|(_, extension)| extension.to_ascii_lowercase())
+                        .filter(|extension| is_allowed_media_extension(extension))
                 } else if let Some(detected) = content_type
                     .as_deref()
                     .map(|value| extension_from_content_type(Some(value), ""))
@@ -961,6 +1049,12 @@ impl DownloadManager {
                 let written = next.len() as i64;
                 downloaded += written;
                 attempt_bytes += written;
+                let max_bytes = max_download_bytes();
+                if downloaded > max_bytes {
+                    return Err(MythraError::InvalidInput(format!(
+                        "download excedeu o limite de {max_bytes} bytes"
+                    )));
+                }
                 tracker.record.downloaded_bytes = downloaded;
                 if total <= 0 || downloaded > total {
                     total = downloaded;
@@ -1046,126 +1140,6 @@ impl DownloadManager {
         }
     }
 
-    async fn fetch_bytes_with_retry(
-        &self,
-        url: &Url,
-        headers: &HashMap<String, String>,
-        cancel: &AtomicBool,
-        label: &str,
-    ) -> Result<(Vec<u8>, Option<String>)> {
-        let mut attempts: u32 = 0;
-        let mut last_error: Option<MythraError> = None;
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(MythraError::InvalidInput("download cancelado".to_owned()));
-            }
-            if attempts >= MAX_SEGMENT_ATTEMPTS {
-                return Err(last_error.unwrap_or_else(|| {
-                    MythraError::Upstream(format!(
-                        "{label}: falhou após {MAX_SEGMENT_ATTEMPTS} tentativas"
-                    ))
-                }));
-            }
-            attempts += 1;
-            let mut request = self.client.get(url.clone());
-            for (name, value) in headers {
-                request = request.header(name.as_str(), value.as_str());
-            }
-            let response = match tokio::time::timeout(CHUNK_TIMEOUT, request.send()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) => {
-                    last_error = Some(MythraError::Upstream(format!(
-                        "{label} (tentativa {attempts}): {error}"
-                    )));
-                    tokio::time::sleep(retry_delay(attempts - 1)).await;
-                    continue;
-                }
-                Err(_) => {
-                    last_error = Some(MythraError::Upstream(format!(
-                        "{label}: timeout de {}s aguardando resposta (tentativa {attempts})",
-                        CHUNK_TIMEOUT.as_secs()
-                    )));
-                    tokio::time::sleep(retry_delay(attempts - 1)).await;
-                    continue;
-                }
-            };
-            let status = response.status();
-            if !status.is_success() {
-                let retryable = is_retryable_status(status);
-                last_error = Some(if retryable {
-                    MythraError::Upstream(format!(
-                        "{label}: HTTP {} (tentando novamente)",
-                        status.as_u16()
-                    ))
-                } else {
-                    MythraError::UpstreamStatus {
-                        provider: "download".to_owned(),
-                        status: status.as_u16(),
-                        message: format!("{label} recusada"),
-                    }
-                });
-                if retryable {
-                    tokio::time::sleep(retry_delay(attempts - 1)).await;
-                    continue;
-                }
-                return Err(last_error.unwrap());
-            }
-            let content_type = response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let expected = response.content_length().unwrap_or(0) as usize;
-            let mut body = Vec::with_capacity(expected.min(16 * 1024 * 1024));
-            let mut stream = response.bytes_stream();
-            let mut failure: Option<String> = None;
-            loop {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(MythraError::InvalidInput("download cancelado".to_owned()));
-                }
-                match tokio::time::timeout(CHUNK_TIMEOUT, stream.next()).await {
-                    Ok(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
-                    Ok(Some(Err(error))) => {
-                        failure = Some(format!(
-                            "{label} (tentativa {attempts}): falha no stream: {error}"
-                        ));
-                        break;
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        failure = Some(format!(
-                            "{label}: timeout de {}s sem dados",
-                            CHUNK_TIMEOUT.as_secs()
-                        ));
-                        break;
-                    }
-                }
-            }
-            if let Some(message) = failure {
-                last_error = Some(MythraError::Upstream(message));
-                tokio::time::sleep(retry_delay(attempts - 1)).await;
-                continue;
-            }
-            if body.is_empty() {
-                last_error = Some(MythraError::InvalidResponse(format!(
-                    "{label}: resposta vazia"
-                )));
-                tokio::time::sleep(retry_delay(attempts - 1)).await;
-                continue;
-            }
-            if expected > 0 && body.len() < expected {
-                last_error = Some(MythraError::Upstream(format!(
-                    "{label}: conexão encerrada antes do fim ({} de {} bytes)",
-                    body.len(),
-                    expected
-                )));
-                tokio::time::sleep(retry_delay(attempts - 1)).await;
-                continue;
-            }
-            return Ok((body, content_type));
-        }
-    }
-
     async fn download_segment_with_retry(
         &self,
         url: &Url,
@@ -1226,7 +1200,7 @@ impl DownloadManager {
                     .get(CONTENT_RANGE)
                     .and_then(|value| value.to_str().ok())
                     .and_then(parse_content_range_total);
-                if complete_total.is_none() || complete_total == Some(offset) {
+                if complete_total == Some(offset) {
                     if tokio::fs::try_exists(destination).await.unwrap_or(false) {
                         let _ = tokio::fs::remove_file(destination).await;
                     }
@@ -1374,8 +1348,23 @@ impl DownloadManager {
         } else {
             (final_url, playlist)
         };
-        let segments = parse_hls_segments(&media_playlist);
-        if segments.is_empty() {
+        let media = parse_hls_media(&media_playlist)?;
+        if let Some(method) = media.encrypted_method.as_deref() {
+            return Err(MythraError::InvalidInput(format!(
+                "playlist HLS criptografada (EXT-X-KEY METHOD={method}) não é suportada para download offline"
+            )));
+        }
+        if media.fmp4 {
+            return Err(MythraError::InvalidInput(
+                "playlist HLS fMP4/EXT-X-MAP não é suportada para download offline".to_owned(),
+            ));
+        }
+        if let Some(tag) = media.unsupported_tag.as_deref() {
+            return Err(MythraError::InvalidInput(format!(
+                "playlist HLS usa recurso não suportado para download offline: {tag}"
+            )));
+        }
+        if media.segments.is_empty() {
             return Err(MythraError::InvalidResponse(
                 "playlist HLS sem segmentos .ts/.m4s".to_owned(),
             ));
@@ -1387,6 +1376,13 @@ impl DownloadManager {
             short_id(&record.id)
         );
         let dir = base_dir.join("hls").join(&slug);
+        tokio::fs::create_dir_all(&dir).await.map_err(|error| {
+            MythraError::Storage(format!(
+                "não foi possível criar '{}': {error}",
+                dir.display()
+            ))
+        })?;
+        let _temp_guard = TempDirGuard(dir.clone());
         let segments_dir = dir.join("segments");
         tokio::fs::create_dir_all(&segments_dir)
             .await
@@ -1396,16 +1392,24 @@ impl DownloadManager {
                     segments_dir.display()
                 ))
             })?;
+        let target_duration = media
+            .segments
+            .iter()
+            .map(|segment| segment.duration)
+            .fold(0.0f64, f64::max)
+            .ceil()
+            .max(1.0) as u64;
         let mut local_playlist =
-            String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n");
-        let mut segment_files: Vec<PathBuf> = Vec::with_capacity(segments.len());
+            format!("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target_duration}\n");
+        let mut segment_files: Vec<PathBuf> = Vec::with_capacity(media.segments.len());
         let mut downloaded_total = 0i64;
-        let segment_total = segments.len();
-        for (index, segment) in segments.iter().enumerate() {
+        let segment_total = media.segments.len();
+        let max_bytes = max_download_bytes();
+        for (index, segment) in media.segments.iter().enumerate() {
             if cancel.load(Ordering::SeqCst) {
                 return Err(MythraError::InvalidInput("download cancelado".to_owned()));
             }
-            let segment_url = media_url.join(segment).map_err(|error| {
+            let segment_url = media_url.join(&segment.uri).map_err(|error| {
                 MythraError::InvalidResponse(format!("segmento HLS inválido: {error}"))
             })?;
             let extension =
@@ -1423,17 +1427,32 @@ impl DownloadManager {
                 )
                 .await?;
             downloaded_total += written;
+            if downloaded_total > max_bytes {
+                return Err(MythraError::InvalidInput(format!(
+                    "download HLS excedeu o limite de {max_bytes} bytes"
+                )));
+            }
             segment_files.push(path);
             tracker.record.downloaded_bytes = downloaded_total;
             let avg = downloaded_total / (index + 1) as i64;
             let remaining = (segment_total - index - 1) as i64;
             tracker.record.total_bytes = (downloaded_total + avg * remaining).max(downloaded_total);
             tracker.flush(false).await?;
-            local_playlist.push_str(&format!("#EXTINF:10,\nsegments/{file_name}\n"));
+            local_playlist.push_str(&format!(
+                "#EXTINF:{:.3},\nsegments/{file_name}\n",
+                segment.duration.max(0.001)
+            ));
         }
         local_playlist.push_str("#EXT-X-ENDLIST\n");
         let playlist_path = dir.join("index.m3u8");
-        let _ = tokio::fs::write(&playlist_path, local_playlist.as_bytes()).await;
+        tokio::fs::write(&playlist_path, local_playlist.as_bytes())
+            .await
+            .map_err(|error| {
+                MythraError::Storage(format!(
+                    "não foi possível gravar playlist HLS local '{}': {error}",
+                    playlist_path.display()
+                ))
+            })?;
 
         // Concatena os segmentos MPEG-TS em um único arquivo reproduzível.
         let output_dir = base_dir.join("videos");
@@ -1454,6 +1473,8 @@ impl DownloadManager {
                     output_path.display()
                 ))
             })?;
+        tracker.record.file_path = Some(output_path.to_string_lossy().to_string());
+        tracker.flush(true).await?;
         let mut buffer = vec![0u8; 64 * 1024];
         for path in &segment_files {
             let mut input = tokio::fs::File::open(path).await.map_err(|error| {
@@ -1487,126 +1508,32 @@ impl DownloadManager {
                 output_path.display()
             ))
         })?;
-        if metadata.len() == 0 {
+        if metadata.len() < 188 {
             return Err(MythraError::InvalidResponse(
-                "vídeo HLS concatenado resultou vazio".to_owned(),
+                "vídeo HLS concatenado resultou vazio ou truncado".to_owned(),
             ));
+        }
+        {
+            let mut probe = tokio::fs::File::open(&output_path).await.map_err(|error| {
+                MythraError::Storage(format!(
+                    "não foi possível abrir o vídeo HLS concatenado para validação: {error}"
+                ))
+            })?;
+            let mut sync = [0u8; 1];
+            probe.read_exact(&mut sync).await.map_err(|error| {
+                MythraError::Storage(format!("falha ao validar container HLS: {error}"))
+            })?;
+            if sync[0] != 0x47 {
+                return Err(MythraError::InvalidResponse(
+                    "o arquivo HLS concatenado não parece um MPEG-TS válido (sync byte 0x47 ausente)"
+                        .to_owned(),
+                ));
+            }
         }
         let total_bytes = metadata.len() as i64;
         tracker.record.total_bytes = total_bytes;
         tracker.record.downloaded_bytes = total_bytes;
         Ok((output_path, total_bytes))
-    }
-
-    async fn download_manga(
-        &self,
-        tracker: &mut ProgressTracker<'_>,
-        cancel: &AtomicBool,
-    ) -> Result<(PathBuf, i64)> {
-        let record = tracker.record.clone();
-        let pages = record.metadata.pages.clone();
-        if pages.is_empty() {
-            return Err(MythraError::InvalidInput(
-                "download de mangá requer a lista de páginas do capítulo".to_owned(),
-            ));
-        }
-        let chapter_label = record
-            .metadata
-            .chapter_title
-            .clone()
-            .or_else(|| record.metadata.unit_id.clone())
-            .unwrap_or_else(|| "capitulo".to_owned());
-        let title_slug = sanitize_filename(&record.title, "manga");
-        let chapter_slug = sanitize_filename(&chapter_label, "capitulo");
-        let base_dir = self.base_dir();
-        let parent = base_dir.join("manga").join(&title_slug);
-        let chapter_dir = parent.join(&chapter_slug);
-        tokio::fs::create_dir_all(&chapter_dir)
-            .await
-            .map_err(|error| {
-                MythraError::Storage(format!(
-                    "não foi possível criar '{}': {error}",
-                    chapter_dir.display()
-                ))
-            })?;
-        let mut total_bytes = 0i64;
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(pages.len());
-        for (index, page) in pages.iter().enumerate() {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(MythraError::InvalidInput("download cancelado".to_owned()));
-            }
-            let url = Url::parse(page.url.trim()).map_err(|error| {
-                MythraError::InvalidInput(format!("URL de página {} inválida: {error}", index + 1))
-            })?;
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err(MythraError::InvalidInput(
-                    "páginas de mangá aceitam apenas URLs http/https".to_owned(),
-                ));
-            }
-            let mut merged_headers = record.metadata.headers.clone();
-            for (name, value) in &page.headers {
-                merged_headers.insert(name.clone(), value.clone());
-            }
-            let headers = apply_default_headers(&merged_headers, &url);
-            let (bytes, content_type) = self
-                .fetch_bytes_with_retry(
-                    &url,
-                    &headers,
-                    cancel,
-                    &format!("página {} do mangá", index + 1),
-                )
-                .await?;
-            if bytes.is_empty() {
-                return Err(MythraError::InvalidResponse(format!(
-                    "página {} do mangá retornou vazia",
-                    index + 1
-                )));
-            }
-            let extension = content_type
-                .as_deref()
-                .map(|value| extension_from_content_type(Some(value), ""))
-                .filter(|value| !value.is_empty())
-                .or_else(|| extension_from_url(url.as_str()))
-                .unwrap_or_else(|| "jpg".to_owned());
-            let file_name = format!("{:03}.{}", index + 1, extension);
-            tokio::fs::write(chapter_dir.join(&file_name), &bytes)
-                .await
-                .map_err(|error| {
-                    MythraError::Storage(format!(
-                        "falha ao gravar página {} do mangá: {error}",
-                        index + 1
-                    ))
-                })?;
-            total_bytes += bytes.len() as i64;
-            entries.push((file_name, bytes));
-            tracker.record.total_bytes = pages.len() as i64;
-            tracker.record.downloaded_bytes = (index + 1) as i64;
-            tracker.flush(true).await?;
-        }
-        let cbz_path = parent.join(format!("{chapter_slug}.cbz"));
-        let cbz_bytes = build_store_zip(&entries)?;
-        tokio::fs::write(&cbz_path, &cbz_bytes)
-            .await
-            .map_err(|error| {
-                MythraError::Storage(format!(
-                    "não foi possível escrever CBZ '{}': {error}",
-                    cbz_path.display()
-                ))
-            })?;
-        let metadata = tokio::fs::metadata(&cbz_path).await.map_err(|error| {
-            MythraError::Storage(format!(
-                "CBZ final indisponível '{}': {error}",
-                cbz_path.display()
-            ))
-        })?;
-        if metadata.len() == 0 {
-            return Err(MythraError::InvalidResponse(
-                "CBZ do mangá resultou vazio".to_owned(),
-            ));
-        }
-        tracker.record.total_bytes = total_bytes.max(metadata.len() as i64);
-        tracker.record.downloaded_bytes = tracker.record.total_bytes;
-        Ok((cbz_path, tracker.record.total_bytes))
     }
 
     async fn fetch_text(
@@ -1695,19 +1622,10 @@ impl DownloadManager {
     }
 }
 
-fn infer_download_engine(
-    media_type: &str,
-    source_url: &str,
-    metadata: &DownloadMetadata,
-    source_kind: &str,
-) -> DownloadEngine {
+fn infer_download_engine(source_url: &str, source_kind: &str) -> DownloadEngine {
     match source_kind {
         "hls" => DownloadEngine::Hls,
-        "manga" => DownloadEngine::Manga,
         "magnet" | "torrent" => DownloadEngine::Torrent,
-        _ if media_type == "manga" || media_type == "manhwa" || !metadata.pages.is_empty() => {
-            DownloadEngine::Manga
-        }
         _ if source_url
             .to_ascii_lowercase()
             .split(['?', '#'])
@@ -1720,21 +1638,14 @@ fn infer_download_engine(
     }
 }
 
-fn effective_source_kind(
-    media_type: &str,
-    source_url: &str,
-    metadata: &DownloadMetadata,
-) -> Result<String> {
+fn effective_source_kind(source_url: &str, metadata: &DownloadMetadata) -> Result<String> {
     if let Some(kind) = metadata.source_kind.as_deref() {
         return match kind {
-            "file" | "manga" | "hls" | "embed" | "magnet" => Ok(kind.to_owned()),
+            "file" | "hls" | "embed" | "magnet" => Ok(kind.to_owned()),
             other => Err(MythraError::InvalidInput(format!(
-                "source_kind desconhecido '{other}'; use file, manga, hls, embed ou magnet"
+                "source_kind desconhecido '{other}'; use file, hls, embed ou magnet"
             ))),
         };
-    }
-    if !metadata.pages.is_empty() && (media_type == "manga" || media_type == "manhwa") {
-        return Ok("manga".to_owned());
     }
     let lower = source_url.to_ascii_lowercase();
     if lower.starts_with("magnet:") {
@@ -1813,94 +1724,81 @@ fn select_hls_variant(playlist: &str) -> Option<String> {
     best.map(|(_, line)| line)
 }
 
-/// Extrai as URIs de segmentos de uma playlist de mídia HLS.
-fn parse_hls_segments(playlist: &str) -> Vec<String> {
-    playlist
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
+#[derive(Debug, Clone, PartialEq)]
+struct HlsSegment {
+    uri: String,
+    duration: f64,
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+#[derive(Debug, Clone, Default, PartialEq)]
+struct HlsMedia {
+    segments: Vec<HlsSegment>,
+    encrypted_method: Option<String>,
+    fmp4: bool,
+    unsupported_tag: Option<String>,
+}
+
+fn parse_hls_media(playlist: &str) -> Result<HlsMedia> {
+    let mut media = HlsMedia::default();
+    let mut pending_duration: Option<f64> = None;
+    for raw_line in playlist.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
         }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let value = rest.split(',').next().unwrap_or("").trim();
+            pending_duration = value.parse::<f64>().ok();
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-SESSION-KEY:") {
+            let upper = line.to_ascii_uppercase();
+            if let Some(method) = upper
+                .split("METHOD=")
+                .nth(1)
+                .and_then(|tail| tail.split([',', ':']).next())
+                .map(str::trim)
+            {
+                if method != "NONE" {
+                    media.encrypted_method = Some(method.to_owned());
+                }
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            media.fmp4 = true;
+            continue;
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:") {
+            media
+                .unsupported_tag
+                .get_or_insert_with(|| "EXT-X-BYTERANGE".to_owned());
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        media.segments.push(HlsSegment {
+            uri: line.to_owned(),
+            duration: pending_duration.take().unwrap_or(10.0),
+        });
     }
-    !crc
+    Ok(media)
 }
 
-/// Gera um ZIP sem compressão (método `store`), suficiente para CBZ.
-fn build_store_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
-    let mut output: Vec<u8> = Vec::new();
-    let mut central_directory: Vec<u8> = Vec::new();
-    for (name, data) in entries {
-        let offset = u32::try_from(output.len()).map_err(|_| {
-            MythraError::Storage("CBZ grande demais para ZIP de 32 bits".to_owned())
-        })?;
-        let name_bytes = name.as_bytes();
-        let crc = crc32(data);
-        let size = u32::try_from(data.len())
-            .map_err(|_| MythraError::Storage("imagem grande demais para CBZ".to_owned()))?;
-        let name_len = u16::try_from(name_bytes.len())
-            .map_err(|_| MythraError::Storage("nome de arquivo CBZ inválido".to_owned()))?;
-        // Local file header.
-        output.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        output.extend_from_slice(&20u16.to_le_bytes());
-        output.extend_from_slice(&0u16.to_le_bytes());
-        output.extend_from_slice(&0u16.to_le_bytes()); // store
-        output.extend_from_slice(&0u16.to_le_bytes());
-        output.extend_from_slice(&0u16.to_le_bytes());
-        output.extend_from_slice(&crc.to_le_bytes());
-        output.extend_from_slice(&size.to_le_bytes());
-        output.extend_from_slice(&size.to_le_bytes());
-        output.extend_from_slice(&name_len.to_le_bytes());
-        output.extend_from_slice(&0u16.to_le_bytes());
-        output.extend_from_slice(name_bytes);
-        output.extend_from_slice(data);
-        // Central directory entry.
-        central_directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central_directory.extend_from_slice(&20u16.to_le_bytes());
-        central_directory.extend_from_slice(&20u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&crc.to_le_bytes());
-        central_directory.extend_from_slice(&size.to_le_bytes());
-        central_directory.extend_from_slice(&size.to_le_bytes());
-        central_directory.extend_from_slice(&name_len.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u16.to_le_bytes());
-        central_directory.extend_from_slice(&0u32.to_le_bytes());
-        central_directory.extend_from_slice(&offset.to_le_bytes());
-        central_directory.extend_from_slice(name_bytes);
-    }
-    let central_offset = u32::try_from(output.len())
-        .map_err(|_| MythraError::Storage("CBZ grande demais para ZIP de 32 bits".to_owned()))?;
-    let central_size = u32::try_from(central_directory.len())
-        .map_err(|_| MythraError::Storage("diretório central do CBZ grande demais".to_owned()))?;
-    let entries_count = u16::try_from(entries.len())
-        .map_err(|_| MythraError::Storage("CBZ com páginas demais".to_owned()))?;
-    output.extend_from_slice(&central_directory);
-    output.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    output.extend_from_slice(&0u16.to_le_bytes());
-    output.extend_from_slice(&0u16.to_le_bytes());
-    output.extend_from_slice(&entries_count.to_le_bytes());
-    output.extend_from_slice(&entries_count.to_le_bytes());
-    output.extend_from_slice(&central_size.to_le_bytes());
-    output.extend_from_slice(&central_offset.to_le_bytes());
-    output.extend_from_slice(&0u16.to_le_bytes());
-    Ok(output)
+/// Extrai as URIs de segmentos de uma playlist de mídia HLS.
+#[cfg(test)]
+fn parse_hls_segments(playlist: &str) -> Vec<String> {
+    parse_hls_media(playlist)
+        .map(|media| {
+            media
+                .segments
+                .into_iter()
+                .map(|segment| segment.uri)
+                .collect()
+        })
+        .unwrap_or_default()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2024,43 +1922,33 @@ mod tests {
     #[test]
     fn sanitizes_names_and_infers_kinds() {
         assert_eq!(
-            sanitize_filename("Meu Livro: Vol. 1", "x"),
-            "Meu_Livro_Vol._1"
+            sanitize_filename("Meu Filme: Vol. 1", "x"),
+            "Meu_Filme_Vol._1"
         );
         assert_eq!(sanitize_filename("///", "fallback"), "fallback");
         let metadata = DownloadMetadata::default();
         assert_eq!(
-            effective_source_kind("book", "https://example.com/a.pdf", &metadata).unwrap(),
+            effective_source_kind("https://example.com/video.mp4", &metadata).unwrap(),
             "file"
         );
         assert_eq!(
-            infer_download_engine("book", "https://example.com/a.pdf", &metadata, "file"),
+            infer_download_engine("https://example.com/video.mp4", "file"),
             DownloadEngine::Http
         );
         assert_eq!(
-            infer_download_engine(
-                "movie",
-                "https://example.com/master.m3u8?x=1",
-                &metadata,
-                "hls"
-            ),
+            infer_download_engine("https://example.com/master.m3u8?x=1", "hls"),
             DownloadEngine::Hls
-        );
-        assert_eq!(
-            infer_download_engine("manga", "https://example.com/page.jpg", &metadata, "manga"),
-            DownloadEngine::Manga
         );
         assert_eq!(
             DownloadEngine::parse("torrent"),
             Some(DownloadEngine::Torrent)
         );
         assert_eq!(
-            effective_source_kind("movie", "https://example.com/master.m3u8?x=1", &metadata)
-                .unwrap(),
+            effective_source_kind("https://example.com/master.m3u8?x=1", &metadata).unwrap(),
             "hls"
         );
         assert_eq!(
-            effective_source_kind("movie", "magnet:?xt=urn:btih:abc", &metadata).unwrap(),
+            effective_source_kind("magnet:?xt=urn:btih:abc", &metadata).unwrap(),
             "magnet"
         );
     }
@@ -2071,15 +1959,5 @@ mod tests {
         assert_eq!(select_hls_variant(master).as_deref(), Some("high.m3u8"));
         let media = "#EXTM3U\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n#EXT-X-ENDLIST\n";
         assert_eq!(parse_hls_segments(media), vec!["seg1.ts", "seg2.ts"]);
-    }
-
-    #[test]
-    fn builds_valid_store_zip_with_crc() {
-        let bytes = build_store_zip(&[("001.jpg".to_owned(), vec![1, 2, 3, 4])]).unwrap();
-        assert_eq!(&bytes[..4], &[0x50, 0x4b, 0x03, 0x04]);
-        assert_eq!(crc32(&[1, 2, 3, 4]), 0xB63C_FBCD);
-        assert!(bytes
-            .windows(4)
-            .any(|window| window == [0x50, 0x4b, 0x05, 0x06]));
     }
 }

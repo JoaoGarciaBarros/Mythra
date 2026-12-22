@@ -14,9 +14,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, Row, Transaction};
 
 use super::{StorageRepository, StoredPluginMirror, SyncChange, SyncOrigin, SyncRecord};
-use crate::downloads::{
-    BookProgress, DownloadEngine, DownloadMetadata, DownloadRecord, DownloadStatus,
-};
+use crate::downloads::{DownloadEngine, DownloadMetadata, DownloadRecord, DownloadStatus};
 use crate::error::{MythraError, Result};
 use crate::models::{now_rfc3339, MediaItem, WatchProgress, COMPLETION_THRESHOLD};
 
@@ -32,6 +30,9 @@ CREATE TABLE IF NOT EXISTS favorites (
     payload     TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_favorites_updated_at
+    ON favorites (updated_at DESC, media_id ASC);
 
 CREATE TABLE IF NOT EXISTS progress (
     media_id                  TEXT NOT NULL,
@@ -59,11 +60,6 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS search_cache (
-    cache_key  TEXT PRIMARY KEY NOT NULL,
-    payload    TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS media_cache (
     provider_id TEXT NOT NULL,
@@ -102,21 +98,13 @@ CREATE TABLE IF NOT EXISTS downloads (
     status           TEXT NOT NULL CHECK (status IN ('queued', 'downloading', 'paused', 'completed', 'failed')),
     error            TEXT,
     created_at       TEXT NOT NULL,
-    engine           TEXT NOT NULL DEFAULT 'http' CHECK (engine IN ('http', 'hls', 'manga', 'torrent')),
+    engine           TEXT NOT NULL DEFAULT 'http' CHECK (engine IN ('http', 'hls', 'torrent')),
     metadata_json    TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_downloads_created_at
     ON downloads (created_at DESC);
 
-CREATE TABLE IF NOT EXISTS book_progress (
-    item_id    TEXT PRIMARY KEY NOT NULL,
-    file_path  TEXT NOT NULL,
-    format     TEXT NOT NULL,
-    location   TEXT NOT NULL,
-    percent    REAL NOT NULL,
-    updated_at TEXT NOT NULL
-);
 "#;
 
 const PROGRESS_COLUMNS: &str = "media_id, unit_id, progress_seconds_or_page, total, updated_at";
@@ -232,18 +220,20 @@ impl StorageRepository for SqliteStorage {
             })
             .await?;
 
-        payloads
-            .into_iter()
-            .map(|payload| {
-                let mut item = serde_json::from_str::<MediaItem>(&payload).map_err(|error| {
-                    MythraError::Storage(format!(
-                        "favorito inválido armazenado no banco local: {error}"
-                    ))
-                })?;
-                item.normalize_canonical_ids();
-                Ok(item)
-            })
-            .collect()
+        let mut items = Vec::new();
+        for payload in payloads {
+            match serde_json::from_str::<MediaItem>(&payload) {
+                Ok(mut item) => {
+                    item.normalize_canonical_ids();
+                    items.push(item);
+                }
+                Err(error) => {
+                    // Ignora favoritos legados de tipos removidos (livros/mangás).
+                    tracing::warn!(%error, "favorito legado inválido ignorado");
+                }
+            }
+        }
+        Ok(items)
     }
 
     async fn delete_favorite(&self, media_id: &str) -> Result<bool> {
@@ -453,37 +443,6 @@ impl StorageRepository for SqliteStorage {
         .await
     }
 
-    async fn get_search_cache(&self, cache_key: &str) -> Result<Option<String>> {
-        let cache_key = cache_key.trim().to_owned();
-        ensure_non_empty("search_cache.key", &cache_key)?;
-        self.run(move |connection| {
-            let mut statement =
-                connection.prepare("SELECT payload FROM search_cache WHERE cache_key = ?1")?;
-            let mut rows =
-                statement.query_map(params![cache_key], |row| row.get::<_, String>(0))?;
-            match rows.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
-        })
-        .await
-    }
-
-    async fn set_search_cache(&self, cache_key: &str, payload: &str) -> Result<()> {
-        let cache_key = cache_key.trim().to_owned();
-        ensure_non_empty("search_cache.key", &cache_key)?;
-        let payload = payload.to_owned();
-        self.run(move |connection| {
-            connection.execute(
-                "INSERT INTO search_cache (cache_key, payload, updated_at) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
-                params![cache_key, payload, now_rfc3339()],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
     async fn cache_media_item(&self, item: &MediaItem) -> Result<()> {
         let mut normalized = item.clone();
         normalized.id = normalized.id.trim().to_owned();
@@ -537,29 +496,55 @@ impl StorageRepository for SqliteStorage {
         let payload = self
             .run(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT payload FROM media_cache WHERE provider_id = ?1 AND media_id = ?2",
+                    "SELECT payload, updated_at FROM media_cache WHERE provider_id = ?1 AND media_id = ?2",
                 )?;
                 let mut rows = statement.query_map(params![provider_id, media_id], |row| {
-                    row.get::<_, String>(0)
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
                 match rows.next() {
-                    Some(row) => Ok(Some(row?)),
+                    Some(row) => {
+                        let (payload, updated_at) = row?;
+                        // TTL de 24h para provedores externos; dados mais antigos
+                        // são revalidados no upstream e o cache é atualizado.
+                        let fresh = chrono::DateTime::parse_from_rfc3339(&updated_at)
+                            .map(|parsed| {
+                                chrono::Utc::now().signed_duration_since(parsed.with_timezone(&chrono::Utc))
+                                    <= chrono::Duration::hours(24)
+                            })
+                            .unwrap_or(false);
+                        Ok(fresh.then_some(payload))
+                    }
                     None => Ok(None),
                 }
             })
             .await?;
         match payload {
-            Some(payload) => {
-                let mut item = serde_json::from_str::<MediaItem>(&payload).map_err(|error| {
-                    MythraError::Storage(format!(
-                        "item de cache inválido armazenado no banco local: {error}"
-                    ))
-                })?;
-                item.normalize_canonical_ids();
-                Ok(Some(item))
-            }
+            Some(payload) => match serde_json::from_str::<MediaItem>(&payload) {
+                Ok(mut item) => {
+                    item.normalize_canonical_ids();
+                    Ok(Some(item))
+                }
+                Err(error) => {
+                    // Cache legado de tipos removidos (livros/mangás).
+                    tracing::warn!(%error, "item de cache legado inválido ignorado");
+                    Ok(None)
+                }
+            },
             None => Ok(None),
         }
+    }
+
+    async fn invalidate_cached_media_provider(&self, provider_id: &str) -> Result<()> {
+        let provider_id = provider_id.trim().to_owned();
+        ensure_non_empty("provider_id", &provider_id)?;
+        self.run(move |connection| {
+            connection.execute(
+                "DELETE FROM media_cache WHERE provider_id = ?1",
+                params![provider_id],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn upsert_plugin_mirror(&self, mirror: &StoredPluginMirror) -> Result<()> {
@@ -763,60 +748,6 @@ impl StorageRepository for SqliteStorage {
         })
         .await
     }
-
-    async fn save_book_progress(&self, progress: &BookProgress) -> Result<BookProgress> {
-        let normalized = progress.clone().normalized()?;
-        let saved = normalized.clone();
-        self.run(move |connection| {
-            connection.execute(
-                "INSERT INTO book_progress (item_id, file_path, format, location, percent, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT(item_id) DO UPDATE SET \
-                    file_path = excluded.file_path, \
-                    format = excluded.format, \
-                    location = excluded.location, \
-                    percent = excluded.percent, \
-                    updated_at = excluded.updated_at",
-                params![
-                    normalized.item_id,
-                    normalized.file_path,
-                    normalized.format,
-                    normalized.location,
-                    normalized.percent,
-                    normalized.updated_at,
-                ],
-            )?;
-            Ok(())
-        })
-        .await?;
-        Ok(saved)
-    }
-
-    async fn get_book_progress(&self, item_id: &str) -> Result<Option<BookProgress>> {
-        let item_id = item_id.trim().to_owned();
-        ensure_non_empty("book_progress.item_id", &item_id)?;
-        self.run(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT item_id, file_path, format, location, percent, updated_at \
-                 FROM book_progress WHERE item_id = ?1",
-            )?;
-            let mut rows = statement.query_map(params![item_id], |row| {
-                Ok(BookProgress {
-                    item_id: row.get(0)?,
-                    file_path: row.get(1)?,
-                    format: row.get(2)?,
-                    location: row.get(3)?,
-                    percent: row.get(4)?,
-                    updated_at: row.get(5)?,
-                })
-            })?;
-            match rows.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
-        })
-        .await
-    }
 }
 
 fn configure(connection: &Connection) -> Result<()> {
@@ -969,6 +900,18 @@ fn apply_change(
     let transaction = connection.transaction()?;
     let state_changed = apply_state(&transaction, change, &log_created_at)?;
 
+    if !state_changed {
+        transaction.commit()?;
+        return Ok((
+            SyncRecord {
+                sequence: 0,
+                origin,
+                change: change.clone(),
+                created_at: log_created_at,
+            },
+            false,
+        ));
+    }
     let payload = serde_json::to_string(change).map_err(|error| {
         MythraError::Storage(format!(
             "não foi possível serializar a mudança de sincronização: {error}"
@@ -980,6 +923,12 @@ fn apply_change(
         params![change.kind(), payload, origin.as_str(), log_created_at],
     )?;
     let sequence = transaction.last_insert_rowid();
+    if sequence > 5000 {
+        transaction.execute(
+            "DELETE FROM sync_log WHERE sequence <= ?1",
+            params![sequence - 5000],
+        )?;
+    }
     transaction.commit()?;
 
     Ok((
@@ -1087,6 +1036,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type: MediaType::Movie,
             provider_id: "test".to_owned(),
         }
@@ -1222,7 +1176,7 @@ mod tests {
                         metadata_json TEXT NOT NULL DEFAULT '{}' \
                     ); \
                     INSERT INTO downloads (id, title, media_type, source_url, status, created_at) \
-                    VALUES ('old-1', 'Antigo', 'book', 'https://example.com/a.pdf', 'completed', '2026-01-01T00:00:00Z');",
+                    VALUES ('old-1', 'Antigo', 'movie', 'https://example.com/video.mp4', 'completed', '2026-01-01T00:00:00Z');",
                 )
                 .unwrap();
         }
@@ -1242,13 +1196,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downloads_and_book_progress_roundtrip() {
+    async fn downloads_roundtrip() {
         let storage = SqliteStorage::open_in_memory().await.unwrap();
         let download = DownloadRecord {
             id: "dl-1".to_owned(),
-            title: "Livro Teste".to_owned(),
-            media_type: "book".to_owned(),
-            source_url: "https://example.com/livro.pdf".to_owned(),
+            title: "Filme Teste".to_owned(),
+            media_type: "movie".to_owned(),
+            source_url: "https://example.com/filme.mp4".to_owned(),
             file_path: None,
             total_bytes: 100,
             downloaded_bytes: 25,
@@ -1257,19 +1211,19 @@ mod tests {
             created_at: "2026-12-17T12:00:00.000Z".to_owned(),
             engine: DownloadEngine::Http,
             metadata: DownloadMetadata {
-                format: Some("pdf".to_owned()),
+                format: Some("mp4".to_owned()),
                 ..DownloadMetadata::default()
             },
         };
         storage.insert_download(&download).await.unwrap();
         let loaded = storage.get_download("dl-1").await.unwrap().unwrap();
         assert_eq!(loaded.status, DownloadStatus::Downloading);
-        assert_eq!(loaded.metadata.format.as_deref(), Some("pdf"));
+        assert_eq!(loaded.metadata.format.as_deref(), Some("mp4"));
 
         let mut completed = loaded.clone();
         completed.status = DownloadStatus::Completed;
         completed.downloaded_bytes = 100;
-        completed.file_path = Some("C:/tmp/livro.pdf".to_owned());
+        completed.file_path = Some("C:/tmp/filme.mp4".to_owned());
         storage.update_download(&completed).await.unwrap();
         assert_eq!(storage.list_downloads().await.unwrap().len(), 1);
         assert_eq!(
@@ -1277,28 +1231,8 @@ mod tests {
             DownloadStatus::Completed
         );
         let removed = storage.delete_download("dl-1").await.unwrap().unwrap();
-        assert_eq!(removed.title, "Livro Teste");
+        assert_eq!(removed.title, "Filme Teste");
         assert!(storage.list_downloads().await.unwrap().is_empty());
-
-        let progress = BookProgress {
-            item_id: "book-1".to_owned(),
-            file_path: "C:/tmp/livro.pdf".to_owned(),
-            format: "PDF".to_owned(),
-            location: "page:12".to_owned(),
-            percent: 42.5,
-            updated_at: String::new(),
-        };
-        let saved = storage.save_book_progress(&progress).await.unwrap();
-        assert_eq!(saved.format, "pdf");
-        assert_eq!(saved.percent, 42.5);
-        assert!(!saved.updated_at.is_empty());
-        let stored = storage.get_book_progress("book-1").await.unwrap().unwrap();
-        assert_eq!(stored.location, "page:12");
-        assert!(storage
-            .get_book_progress("missing")
-            .await
-            .unwrap()
-            .is_none());
     }
 
     #[tokio::test]

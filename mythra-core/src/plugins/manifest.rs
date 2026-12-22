@@ -1,8 +1,8 @@
 //! Manifesto declarativo de plugins externos do Mythra.
 //!
 //! Um plugin é um arquivo JSON salvo em `./plugins/{id}.json`. Ele declara
-//! capacidades (`metadata`, `video`, `reading`), headers padrão e um mapa de
-//! endpoints (`search`, `details`, `episodes`, `streams`, `chapters`, `pages`)
+//! capacidades (`metadata`, `video`), headers padrão e um mapa de
+//! endpoints (`search`, `details`, `episodes`, `streams`)
 //! com template de URL, método HTTP e regra de extração (`json_path` ou
 //! `html_css`). O runtime em [`super::runtime`] interpreta este manifesto sem
 //! recompilar o núcleo.
@@ -37,10 +37,8 @@
 //! * `search` / `details`: `id`, `title` (obrigatórios), `synopsis`,
 //!   `poster_url`, `banner_url`, `media_type` e `external_ids.<nome>`.
 //! * `episodes`: `id` (obrigatório), `title`, `season`, `number`, `air_date`.
-//! * `chapters`: `id` (obrigatório), `title`, `volume`, `number`, `scanlator`,
 //!   `download_url`.
 //! * `streams`: `url` (obrigatório), `quality`, `format` e `headers.<Nome>`.
-//! * `pages`: `image_url` ou `content` (ao menos um), `index` e `headers.<Nome>`.
 //!
 //! Em `json_path`, os valores de `fields` são caminhos relativos a cada item:
 //! chaves simples (`"title"`), caminhos com ponto (`"show.name"`,
@@ -68,7 +66,7 @@ use crate::models::MediaType;
 /// Além dos placeholders básicos (`query`, `id`, `unit_id`, `page`), o runtime
 /// preenche IDs externos encadeados (`imdb_id`, `tmdb_id`, `ia_id`) e dados do
 /// episódio (`season`, `episode`, `media_type`).
-pub const ALLOWED_PLACEHOLDERS: [&str; 20] = [
+pub const ALLOWED_PLACEHOLDERS: [&str; 17] = [
     "query",
     "id",
     "media_id",
@@ -77,7 +75,6 @@ pub const ALLOWED_PLACEHOLDERS: [&str; 20] = [
     "imdb_id",
     "tmdb_id",
     "anilist_id",
-    "ia_id",
     "season",
     "episode",
     "media_type",
@@ -87,8 +84,6 @@ pub const ALLOWED_PLACEHOLDERS: [&str; 20] = [
     "year",
     "language",
     "lang",
-    "language_iso",
-    "language_name",
 ];
 
 /// IDs canônicos aceitos em `requires_ids` de um manifesto.
@@ -125,9 +120,6 @@ pub enum PluginCapability {
     /// Vídeo/stream. Aceita também o alias `stream`.
     #[serde(alias = "stream")]
     Video,
-    /// Leitura. Aceita também o alias `reader`.
-    #[serde(alias = "reader")]
-    Reading,
 }
 
 impl PluginCapability {
@@ -136,7 +128,6 @@ impl PluginCapability {
         match self {
             Self::Metadata => "metadata",
             Self::Video => "video",
-            Self::Reading => "reading",
         }
     }
 }
@@ -149,8 +140,6 @@ pub enum PluginAction {
     Details,
     Episodes,
     Streams,
-    Chapters,
-    Pages,
 }
 
 impl PluginAction {
@@ -161,8 +150,6 @@ impl PluginAction {
             Self::Details => "details",
             Self::Episodes => "episodes",
             Self::Streams => "streams",
-            Self::Chapters => "chapters",
-            Self::Pages => "pages",
         }
     }
 }
@@ -348,11 +335,6 @@ impl ValidationStatus {
 pub fn default_extractor_for_action(action: PluginAction) -> ExtractorRule {
     let pairs: &[(&str, &str)] = match action {
         PluginAction::Streams => &[("url", "url"), ("quality", "quality"), ("format", "format")],
-        PluginAction::Pages => &[
-            ("image_url", "image_url"),
-            ("content", "content"),
-            ("index", "index"),
-        ],
         PluginAction::Search | PluginAction::Details => &[
             ("id", "id"),
             ("title", "title"),
@@ -365,7 +347,6 @@ pub fn default_extractor_for_action(action: PluginAction) -> ExtractorRule {
             ("season", "season"),
             ("number", "number"),
         ],
-        PluginAction::Chapters => &[("id", "id"), ("title", "title"), ("number", "number")],
     };
     let fields = pairs
         .iter()
@@ -419,7 +400,7 @@ pub struct MirrorConfig {
     /// Ação alvo de `url_template` genérico (padrão: `streams`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<PluginAction>,
-    /// Template principal/editável (ex.: stream para vídeo ou páginas para leitura).
+    /// Template principal/editável (ex.: stream para vídeo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_template: Option<String>,
     /// Atalho explícito para o template de streams de vídeo.
@@ -449,8 +430,6 @@ impl MirrorConfig {
     pub fn primary_action(&self) -> Option<PluginAction> {
         [
             PluginAction::Streams,
-            PluginAction::Pages,
-            PluginAction::Chapters,
             PluginAction::Search,
             PluginAction::Details,
             PluginAction::Episodes,
@@ -517,12 +496,10 @@ pub struct PluginManifest {
     pub author: String,
     #[serde(default)]
     pub description: String,
-    /// Capacidades habilitadas: `metadata`/`catalog`, `video`/`stream`,
-    /// `reading`/`reader`.
+    /// Capacidades habilitadas: `metadata`/`catalog` e `video`/`stream`.
     pub capabilities: Vec<PluginCapability>,
     /// Tipo padrão quando o campo `media_type` não é extraído (opcional).
-    /// Sem ele, o runtime usa `book` para plugins só de leitura e `movie` para
-    /// os demais.
+    /// Sem ele, o runtime usa `movie`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_media_type: Option<MediaType>,
     /// Tipos de mídia suportados pelo plugin (restringe `supports()` e a
@@ -583,13 +560,7 @@ impl PluginManifest {
         if self.media_types.len() == 1 {
             return self.media_types[0];
         }
-        if self.has_capability(PluginCapability::Reading)
-            && !self.has_capability(PluginCapability::Video)
-        {
-            MediaType::Book
-        } else {
-            MediaType::Movie
-        }
+        MediaType::Movie
     }
 
     /// `true` se o plugin declara suporte ao tipo de mídia (vazio = todos).
@@ -600,8 +571,8 @@ impl PluginManifest {
         }
     }
 
-    /// Placeholders canônicos usados pelos templates de `streams` (vídeo) ou
-    /// `pages`/`chapters` (leitura), considerando também `requires_ids`.
+    /// Placeholders canônicos usados pelos templates de `streams`, considerando
+    /// também `requires_ids`.
     pub fn direct_id_placeholders(&self, action: PluginAction) -> Vec<&'static str> {
         let mut templates: Vec<String> = Vec::new();
         if self
@@ -650,8 +621,6 @@ impl PluginManifest {
             PluginAction::Details,
             PluginAction::Episodes,
             PluginAction::Streams,
-            PluginAction::Chapters,
-            PluginAction::Pages,
         ];
         let mut order: Vec<String> = Vec::new();
         let mut grouped: HashMap<String, MirrorConfig> = HashMap::new();
@@ -741,8 +710,7 @@ impl PluginManifest {
         }
         if self.capabilities.is_empty() {
             return Err(MythraError::InvalidInput(
-                "o plugin deve declarar ao menos uma capacidade (metadata, video ou reading)"
-                    .to_owned(),
+                "o plugin deve declarar ao menos uma capacidade (metadata ou video)".to_owned(),
             ));
         }
 
@@ -774,10 +742,6 @@ impl PluginManifest {
             if self.requires_ids.is_empty() {
                 required_actions.push(PluginAction::Episodes);
             }
-        }
-        if self.has_capability(PluginCapability::Reading) {
-            required_actions.push(PluginAction::Chapters);
-            required_actions.push(PluginAction::Pages);
         }
         for action in required_actions {
             let declared = self.endpoints.contains_key(&action)
@@ -1027,8 +991,6 @@ impl PluginManifest {
                     PluginAction::Details,
                     PluginAction::Episodes,
                     PluginAction::Streams,
-                    PluginAction::Chapters,
-                    PluginAction::Pages,
                 ] {
                     if let Some(existing) = self.endpoints.get(&fallback_action) {
                         probe.endpoints.insert(fallback_action, existing.clone());
@@ -1192,6 +1154,12 @@ fn validate_timeout_ms(
     action: PluginAction,
     mirror_index: Option<usize>,
 ) -> Result<()> {
+    if timeout_ms > 120_000 {
+        return Err(MythraError::InvalidInput(format!(
+            "endpoint '{}': 'min_timeout_ms' excede o teto suportado de 120000 ms",
+            action.as_str()
+        )));
+    }
     if timeout_ms == 0 {
         let mirror = mirror_index
             .map(|index| format!(" (fallbacks[{index}])"))
@@ -1394,7 +1362,7 @@ fn validate_fields<'a>(
     action: PluginAction,
     keys: impl Iterator<Item = &'a str>,
     extractor: &str,
-    has_image_url_template: bool,
+    _has_image_url_template: bool,
 ) -> Result<()> {
     let mut present = HashSet::new();
 
@@ -1414,7 +1382,7 @@ fn validate_fields<'a>(
                 )));
             }
         }
-        PluginAction::Episodes | PluginAction::Chapters => {
+        PluginAction::Episodes => {
             if !has("id") {
                 return Err(MythraError::InvalidInput(format!(
                     "endpoint '{}' ({extractor}): o campo 'id' é obrigatório",
@@ -1426,13 +1394,6 @@ fn validate_fields<'a>(
             if !has("url") {
                 return Err(MythraError::InvalidInput(format!(
                     "endpoint 'streams' ({extractor}): o campo 'url' é obrigatório"
-                )));
-            }
-        }
-        PluginAction::Pages => {
-            if !has("image_url") && !has("content") && !has_image_url_template {
-                return Err(MythraError::InvalidInput(format!(
-                    "endpoint 'pages' ({extractor}): informe ao menos 'image_url', 'content' ou 'image_url_template'"
                 )));
             }
         }
@@ -1459,9 +1420,9 @@ fn validate_semantic_field(action: PluginAction, key: &str) -> Result<()> {
     }
 
     if let Some(header_name) = key.strip_prefix("headers.") {
-        if !matches!(action, PluginAction::Streams | PluginAction::Pages) {
+        if action != PluginAction::Streams {
             return Err(MythraError::InvalidInput(format!(
-                "endpoint '{action_name}': campo '{key}' inválido; 'headers.<Nome>' só é aceito em streams/pages"
+                "endpoint '{action_name}': campo '{key}' inválido; 'headers.<Nome>' só é aceito em streams"
             )));
         }
         validate_header_name(header_name).map_err(|message| {
@@ -1485,17 +1446,7 @@ fn validate_semantic_field(action: PluginAction, key: &str) -> Result<()> {
             "language",
         ],
         PluginAction::Episodes => &["id", "title", "season", "number", "air_date"],
-        PluginAction::Chapters => &[
-            "id",
-            "title",
-            "volume",
-            "number",
-            "scanlator",
-            "download_url",
-            "language",
-        ],
         PluginAction::Streams => &["url", "quality", "format"],
-        PluginAction::Pages => &["image_url", "content", "index"],
     };
 
     if allowed.contains(&key) {
@@ -1630,9 +1581,8 @@ mod tests {
         assert!(PluginManifest::from_json(&value.to_string()).is_err());
 
         let mut value: serde_json::Value = serde_json::from_str(&valid_json()).unwrap();
-        value["capabilities"] = serde_json::json!(["metadata", "video", "reading"]);
-        let err = PluginManifest::from_json(&value.to_string()).unwrap_err();
-        assert!(err.to_string().contains("chapters") || err.to_string().contains("pages"));
+        value["capabilities"] = serde_json::json!(["metadata", "reading"]);
+        assert!(PluginManifest::from_json(&value.to_string()).is_err());
 
         let mut value: serde_json::Value = serde_json::from_str(&valid_json()).unwrap();
         value["endpoints"]["search"]["extractor"]["fields"] = serde_json::json!({ "id": "id" });
@@ -1651,55 +1601,55 @@ mod tests {
     #[test]
     fn validates_html_css_selectors_and_attributes() {
         let html_manifest = serde_json::json!({
-            "id": "custom-opds",
-            "name": "Custom OPDS",
+            "id": "custom-html-video",
+            "name": "Custom HTML Video",
             "version": "0.1.0",
-            "capabilities": ["metadata", "reading"],
-            "default_media_type": "book",
+            "capabilities": ["metadata", "video"],
+            "default_media_type": "anime",
             "endpoints": {
                 "search": {
                     "url_template": "https://example.com/search?q={query}",
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "article.book",
+                        "item_selector": "article.anime",
                         "fields": {
-                            "id": { "selector": "article.book", "attribute": "data-id" },
+                            "id": { "selector": "article.anime", "attribute": "data-id" },
                             "title": { "selector": "h3" },
                             "poster_url": { "selector": "img.cover", "attribute": "src" }
                         }
                     }
                 },
                 "details": {
-                    "url_template": "https://example.com/book/{id}",
+                    "url_template": "https://example.com/anime/{id}",
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "main.book",
+                        "item_selector": "main.anime",
                         "fields": {
-                            "id": { "selector": "main.book", "attribute": "data-id" },
+                            "id": { "selector": "main.anime", "attribute": "data-id" },
                             "title": { "selector": "h1" }
                         }
                     }
                 },
-                "chapters": {
-                    "url_template": "https://example.com/book/{id}/chapters",
+                "episodes": {
+                    "url_template": "https://example.com/anime/{id}/episodes",
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "li.chapter",
+                        "item_selector": "li.episode",
                         "fields": { "id": { "selector": "a", "attribute": "href" }, "title": { "selector": "a" } }
                     }
                 },
-                "pages": {
-                    "url_template": "https://example.com/chapter/{id}/pages",
+                "streams": {
+                    "url_template": "https://example.com/episode/{id}",
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "img.page",
-                        "fields": { "image_url": { "selector": "img.page", "attribute": "src" } }
+                        "item_selector": "video source",
+                        "fields": { "url": { "selector": "video source", "attribute": "src" } }
                     }
                 }
             }
         });
         let manifest = PluginManifest::from_json(&html_manifest.to_string()).unwrap();
-        assert_eq!(manifest.fallback_media_type(), MediaType::Book);
+        assert_eq!(manifest.fallback_media_type(), MediaType::Anime);
         assert!(matches!(
             manifest.endpoints[&PluginAction::Search].specs()[0].extractor,
             ExtractorRule::HtmlCss { .. }
@@ -1976,268 +1926,6 @@ mod tests {
             );
         }
 
-        let manga = PluginManifest::from_json(include_str!(
-            "../../plugins-catalog/niche-manga-manhwa.json"
-        ))
-        .expect("manifesto de mangá deve ser válido");
-        assert_eq!(manga.id, "niche-manga-manhwa");
-        assert_eq!(
-            manga.capabilities,
-            vec![PluginCapability::Metadata, PluginCapability::Reading]
-        );
-        let manga_ids: Vec<&str> = manga
-            .mirrors
-            .iter()
-            .map(|mirror| mirror.id.as_str())
-            .collect();
-        assert_eq!(
-            manga_ids,
-            vec![
-                "comick",
-                "mangapill",
-                "weebcentral",
-                "mangadex",
-                "mangafire",
-                "sakuramangas"
-            ]
-        );
-        for id in ["mangafire", "sakuramangas"] {
-            let mirror = manga.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
-            assert!(!mirror.enabled, "{id} deve ficar desativado");
-            assert_eq!(mirror.validation_status, ValidationStatus::Failed, "{id}");
-            assert!(mirror.note.as_deref().is_some_and(|note| !note.is_empty()));
-        }
-        let mangafire = manga
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "mangafire")
-            .unwrap();
-        assert!(mangafire
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("VRF") && note.contains("mfcdn3")));
-        let sakuramangas = manga
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "sakuramangas")
-            .unwrap();
-        assert!(sakuramangas
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("Cloudflare") && note.contains("sextant")));
-        let comick = manga
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "comick")
-            .unwrap();
-        assert!(!comick.enabled);
-        assert_eq!(comick.validation_status, ValidationStatus::Failed);
-        assert!(comick
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("DoH")));
-        assert!(comick
-            .specs_for(PluginAction::Search)
-            .iter()
-            .all(|spec| spec.url_template.contains("api.comick.io")));
-        assert!(comick.declares_action(PluginAction::Chapters));
-        assert!(comick.declares_action(PluginAction::Pages));
-        let comick_pages = &comick.specs_for(PluginAction::Pages)[0];
-        match &comick_pages.extractor {
-            ExtractorRule::JsonPath { fields, .. } => {
-                assert_eq!(
-                    fields.get("image_url").map(String::as_str),
-                    Some("https://meo.comick.pictures/{b2key}")
-                );
-            }
-            other => panic!("extrator inesperado do Comick: {other:?}"),
-        }
-        for id in ["mangapill", "weebcentral"] {
-            let mirror = manga.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
-            assert!(mirror.enabled);
-            assert!(mirror
-                .specs_for(PluginAction::Search)
-                .iter()
-                .all(|spec| matches!(spec.extractor, ExtractorRule::HtmlCss { .. })));
-        }
-        let mangadex = manga
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "mangadex")
-            .unwrap();
-        assert!(!mangadex.enabled);
-        assert_eq!(mangadex.validation_status, ValidationStatus::Failed);
-        assert!(mangadex
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("PoW") || note.contains("Anubis")));
-        let mangadex_pages = &mangadex.specs_for(PluginAction::Pages)[0];
-        match &mangadex_pages.extractor {
-            ExtractorRule::JsonPath {
-                root_path,
-                image_url_template,
-                ..
-            } => {
-                assert_eq!(root_path, "/chapter/data");
-                assert_eq!(
-                    image_url_template.as_deref(),
-                    Some("{baseUrl}/data/{chapter.hash}/{item}")
-                );
-            }
-            other => panic!("extrator inesperado: {other:?}"),
-        }
-        let manga_serialized = serde_json::to_string(&manga).unwrap();
-        assert!(!manga_serialized.contains("api.comick.fun"));
-        assert!(!manga_serialized.contains("127.0.0.1:4567"));
-        assert!(!manga_serialized.contains("suwayomi"));
-
-        let books = PluginManifest::from_json(include_str!(
-            "../../plugins-catalog/niche-books-comics.json"
-        ))
-        .expect("manifesto de livros deve ser válido");
-        assert_eq!(books.id, "niche-books-comics");
-        assert_eq!(
-            books.capabilities,
-            vec![PluginCapability::Metadata, PluginCapability::Reading]
-        );
-        let book_ids: Vec<&str> = books
-            .mirrors
-            .iter()
-            .map(|mirror| mirror.id.as_str())
-            .collect();
-        assert_eq!(
-            book_ids,
-            vec![
-                "gutendex",
-                "openlibrary",
-                "archive",
-                "google-books",
-                "libgen",
-                "libgen-is",
-                "z-library"
-            ]
-        );
-        assert!(!book_ids.contains(&"standardebooks"));
-        let gutendex = books
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "gutendex")
-            .unwrap();
-        assert!(gutendex.enabled);
-        assert_eq!(gutendex.validation_status, ValidationStatus::Validated);
-        assert_eq!(
-            gutendex.specs_for(PluginAction::Search)[0].url_template,
-            "https://gutendex.com/books?search={query}"
-        );
-        let libgen = books
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "libgen")
-            .unwrap();
-        assert!(!libgen.enabled, "libgen deve ficar OFF por padrão");
-        assert_eq!(libgen.validation_status, ValidationStatus::Failed);
-        assert!(libgen
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("Desativado (OFF)")));
-        let libgen_search = &libgen.specs_for(PluginAction::Search)[0];
-        assert!(libgen_search
-            .url_template
-            .contains("libgen.la/index.php?req={query}"));
-        assert!(matches!(
-            libgen_search.extractor,
-            ExtractorRule::Regex { .. }
-        ));
-        let libgen_details = &libgen.specs_for(PluginAction::Details)[0];
-        assert!(matches!(
-            libgen_details.extractor,
-            ExtractorRule::Regex { .. }
-        ));
-        let libgen_chapters = &libgen.specs_for(PluginAction::Chapters)[0];
-        assert!(matches!(
-            libgen_chapters.extractor,
-            ExtractorRule::Regex { .. }
-        ));
-        assert!(libgen
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("booksdl.lc") && note.contains("language:")));
-        for id in ["libgen-is", "z-library"] {
-            let mirror = books.mirrors.iter().find(|mirror| mirror.id == id).unwrap();
-            assert!(!mirror.enabled, "{id} deve ficar desativado");
-            assert_eq!(mirror.validation_status, ValidationStatus::Failed, "{id}");
-            assert!(mirror.note.as_deref().is_some_and(|note| !note.is_empty()));
-        }
-        let zlibrary = books
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "z-library")
-            .unwrap();
-        assert!(zlibrary
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("DiamWall") && note.contains("login")));
-        let openlibrary = books
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "openlibrary")
-            .unwrap();
-        assert!(openlibrary.enabled);
-        let openlibrary_search = &openlibrary.specs_for(PluginAction::Search)[0];
-        assert!(openlibrary_search
-            .url_template
-            .contains("openlibrary.org/search.json?q={query}&limit=20"));
-        match &openlibrary_search.extractor {
-            ExtractorRule::JsonPath { fields, .. } => {
-                assert_eq!(
-                    fields.get("poster_url").map(String::as_str),
-                    Some("https://covers.openlibrary.org/b/id/{cover_i}-L.jpg")
-                );
-            }
-            other => panic!("extrator inesperado: {other:?}"),
-        }
-        let archive = books
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "archive")
-            .unwrap();
-        assert!(archive.enabled);
-        assert!(archive
-            .specs_for(PluginAction::Search)
-            .iter()
-            .any(|spec| spec
-                .url_template
-                .contains("https://archive.org/advancedsearch.php?q={query}&output=json")
-                || spec.url_template.contains(
-                    "https://archive.org/advancedsearch.php?q={query}%20AND%20language%3A%28{language_name}%29&output=json",
-                )));
-        assert!(archive
-            .specs_for(PluginAction::Search)
-            .iter()
-            .any(|spec| match &spec.extractor {
-                ExtractorRule::JsonPath { fields, .. } => fields
-                    .get("external_ids.ia")
-                    .is_some_and(|value| value == "identifier"),
-                _ => false,
-            }));
-        assert!(archive
-            .specs_for(PluginAction::Pages)
-            .iter()
-            .any(|spec| spec.url_template == "https://archive.org/download/{ia_id}/{ia_id}.pdf"));
-        let google = books
-            .mirrors
-            .iter()
-            .find(|mirror| mirror.id == "google-books")
-            .unwrap();
-        assert!(google.enabled);
-        assert_eq!(google.validation_status, ValidationStatus::Pending);
-        assert!(google.note.as_deref().is_some_and(|note| {
-            note.contains("API key") && note.contains("429") && note.contains("SQLite")
-        }));
-        let books_serialized = serde_json::to_string(&books).unwrap();
-        assert!(!books_serialized.contains("getcomics"));
-        assert!(!books_serialized.contains("standardebooks.org"));
-
         let anime =
             PluginManifest::from_json(include_str!("../../plugins-catalog/niche-anime.json"))
                 .expect("manifesto de anime deve ser válido");
@@ -2256,11 +1944,11 @@ mod tests {
         assert_eq!(
             anime_ids,
             vec![
+                "kairou",
+                "megaplay",
                 "aniflow",
                 "aniflow-embed",
-                "megaplay",
                 "megaplay-su",
-                "kairou",
                 "goyabu"
             ]
         );
@@ -2275,13 +1963,15 @@ mod tests {
             .iter()
             .find(|mirror| mirror.id == "goyabu")
             .unwrap();
-        assert!(goyabu.enabled, "goyabu deve estar ON com bypass Cloudflare");
+        assert!(
+            !goyabu.enabled,
+            "goyabu deve ficar OFF até ter template real por episódio"
+        );
         assert_eq!(goyabu.validation_status, ValidationStatus::Pending);
-        assert!(goyabu.note.as_deref().is_some_and(|note| {
-            note.contains("Cloudflare")
-                && note.contains("cf_clearance")
-                && note.contains("WebviewWindow")
-        }));
+        assert!(goyabu
+            .note
+            .as_deref()
+            .is_some_and(|note| { note.contains("template") || note.contains("home page") }));
         let kairou_anime = anime
             .mirrors
             .iter()
@@ -2413,7 +2103,7 @@ mod tests {
             "id": "alias-plugin",
             "name": "Alias Plugin",
             "version": "1.0.0",
-            "capabilities": ["catalog", "stream", "reader"],
+            "capabilities": ["catalog", "stream"],
             "media_types": ["series", "movie"],
             "base_url": "https://site.example",
             "headers": { "User-Agent": "Alias/1.0" },
@@ -2455,34 +2145,12 @@ mod tests {
                         "fields": { "url": "media" }
                     }
                 },
-                "chapters": {
-                    "url_template": "/item/{media_id}/capitulos",
-                    "extractor": {
-                        "type": "json_path",
-                        "root_path": "/chapters",
-                        "fields": { "id": "id", "title": "title" }
-                    }
-                },
-                "pages": {
-                    "url_template": "/read/{unit_id}",
-                    "extractor": {
-                        "type": "html_css",
-                        "item_selector": "img.page",
-                        "fields": {
-                            "image_url": { "selector": "img.page", "attribute": "src" }
-                        }
-                    }
-                }
             }
         });
         let manifest = PluginManifest::from_json(&value.to_string()).unwrap();
         assert_eq!(
             manifest.capabilities,
-            vec![
-                PluginCapability::Metadata,
-                PluginCapability::Video,
-                PluginCapability::Reading
-            ]
+            vec![PluginCapability::Metadata, PluginCapability::Video]
         );
         assert_eq!(
             manifest.media_types,
@@ -2532,7 +2200,7 @@ mod tests {
 
     #[test]
     fn catalog_manifests_default_mirrors_match_health_policy() {
-        let expectations: [(&str, &str, &[&str], &[&str]); 4] = [
+        let expectations: [(&str, &str, &[&str], &[&str]); 2] = [
             (
                 "niche-movies-series-br",
                 include_str!("../../plugins-catalog/niche-movies-series-br.json"),
@@ -2542,20 +2210,8 @@ mod tests {
             (
                 "niche-anime",
                 include_str!("../../plugins-catalog/niche-anime.json"),
-                &["megaplay", "aniflow-embed", "aniflow", "kairou", "goyabu"],
-                &["megaplay-su"],
-            ),
-            (
-                "niche-manga-manhwa",
-                include_str!("../../plugins-catalog/niche-manga-manhwa.json"),
-                &["mangapill", "weebcentral"],
-                &["comick", "mangadex", "mangafire", "sakuramangas"],
-            ),
-            (
-                "niche-books-comics",
-                include_str!("../../plugins-catalog/niche-books-comics.json"),
-                &["gutendex", "openlibrary", "archive", "google-books"],
-                &["libgen", "libgen-is", "z-library"],
+                &["megaplay", "aniflow-embed", "aniflow", "kairou"],
+                &["megaplay-su", "goyabu"],
             ),
         ];
 

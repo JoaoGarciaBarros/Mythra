@@ -2,10 +2,10 @@
  * Tipos TypeScript espelhando os modelos JSON do `mythra-core`.
  *
  * Mantenha estes contratos alinhados com `mythra-core/src/models.rs` e com as
- * respostas HTTP de `mythra-core/src/bin/mythra_server.rs`.
+ * respostas HTTP do servidor Axum.
  */
 
-export type MediaType = "movie" | "series" | "anime" | "manga" | "manhwa" | "book";
+export type MediaType = "movie" | "series" | "anime";
 
 export interface MediaItem {
   id: string;
@@ -18,7 +18,7 @@ export interface MediaItem {
   synopsis: string | null;
   poster_url: string | null;
   banner_url: string | null;
-  /** Títulos alternativos (romaji, inglês, nativo) para a ponte catálogo → stream/reader. */
+  /** Títulos alternativos (romaji, inglês, nativo) para a ponte catálogo → stream. */
   alternative_titles?: string[];
   /** Ano de lançamento (quando disponível). */
   year?: number | null;
@@ -28,11 +28,21 @@ export interface MediaItem {
   language?: string | null;
   /** Aviso discreto quando o item veio do cache local por falha temporária do provedor. */
   cache_warning?: string | null;
+  /** Título em romaji informado pelo catálogo (quando disponível). */
+  romaji_title?: string | null;
+  /** Título nativo informado pelo catálogo (quando disponível). */
+  native_title?: string | null;
+  /** Quantidade de episódios informada pelo catálogo (quando disponível). */
+  episodes_count?: number | null;
+  /** Formato original do catálogo (ex.: `TV`, `MOVIE`). */
+  format?: string | null;
+  /** Gêneros/tags reais retornados pelo catálogo (TMDB, AniList, Cinemeta...). */
+  genres?: string[];
   media_type: MediaType;
   provider_id: string;
 }
 
-export type ProviderCapability = "catalog" | "stream" | "reader";
+export type ProviderCapability = "catalog" | "stream";
 
 export interface ProviderInfo {
   id: string;
@@ -45,7 +55,6 @@ export interface ProviderInfo {
 export interface ProviderCatalog {
   metadata: ProviderInfo[];
   video: ProviderInfo[];
-  reading: ProviderInfo[];
   providers?: ProviderInfo[];
 }
 
@@ -101,20 +110,7 @@ export interface EpisodeUnit {
   thumbnail_url?: string | null;
 }
 
-export interface ChapterUnit {
-  kind: "chapter";
-  id: string;
-  volume?: number | null;
-  number: number;
-  title: string;
-  scanlator?: string | null;
-  /** Idioma do capítulo (quando o provedor informa). */
-  language?: string | null;
-  /** Quando presente, a unidade é um download direto (ex.: EPUB) e não um capítulo paginável. */
-  download_url?: string | null;
-}
-
-export type ContentUnit = EpisodeUnit | ChapterUnit;
+export type ContentUnit = EpisodeUnit;
 
 export type StreamFormat = "hls" | "mp4" | "mkv";
 export type StreamKind = "hls" | "mp4" | "embed" | "magnet";
@@ -124,6 +120,12 @@ export interface SubtitleTrack {
   /** Código de idioma (ex.: `pt-BR`, `en`). */
   lang: string;
   label: string;
+  /** `true` quando a URL local já devolve WebVTT convertido pelo backend. */
+  direct?: boolean;
+}
+
+export interface SubtitlesResponse {
+  subtitles: SubtitleTrack[];
 }
 
 export interface StreamSource {
@@ -137,16 +139,6 @@ export interface StreamSource {
   allow_unsandboxed?: boolean;
   headers?: Record<string, string>;
   subtitles?: SubtitleTrack[];
-}
-
-export interface PageSource {
-  /** Índice baseado em um, na ordem de leitura. */
-  index: number;
-  /** URL de imagem (http/https/data URI). Pode ser vazia quando `content` é usado. */
-  image_url: string;
-  headers?: Record<string, string>;
-  /** HTML/texto sanitizado de páginas de livros (opcional; provedores de imagem não enviam). */
-  content?: string | null;
 }
 
 export interface WatchProgress {
@@ -176,6 +168,22 @@ export interface HealthResponse {
 export interface SearchResponse {
   query: string;
   type: MediaType | null;
+  page?: number;
+  items: MediaItem[];
+}
+
+/** Resposta de `GET /api/discover?type=...&page=...&limit=...&genre=...`. */
+export interface DiscoverResponse {
+  type: MediaType;
+  page: number;
+  items: MediaItem[];
+  /** `true` quando ainda há mais páginas para este tipo/gênero. */
+  has_more?: boolean;
+}
+
+/** Resultado paginado de busca usado pela UI. */
+export interface SearchPage {
+  page: number;
   items: MediaItem[];
 }
 
@@ -197,25 +205,11 @@ export interface StreamsResponse {
   diagnostics?: MirrorDiagnostic[];
 }
 
-export interface ChaptersResponse {
-  provider: string;
-  media_id: string;
-  units: ContentUnit[];
-  diagnostics?: MirrorDiagnostic[];
-}
-
-export interface PagesResponse {
-  provider: string;
-  chapter_id: string;
-  pages: PageSource[];
-  diagnostics?: MirrorDiagnostic[];
-}
-
 /* ------------------------------------------------------------------------- */
 /* Plugins externos                                                          */
 /* ------------------------------------------------------------------------- */
 
-export type PluginCapability = "metadata" | "video" | "reading";
+export type PluginCapability = "metadata" | "video";
 
 export type ValidationStatus = "validated" | "pending" | "failed";
 
@@ -261,7 +255,6 @@ export interface MirrorValidationReport {
   message: string;
   http_status?: number | null;
   streams_found?: number | null;
-  pages_found?: number | null;
 }
 
 /** Resposta de `GET /api/plugins`. */
@@ -270,7 +263,7 @@ export interface PluginListResponse {
 }
 
 export interface PluginDiagnosticStep {
-  /** `search`, `details`, `episodes`, `streams`, `chapters`, `pages` ou `proxy`. */
+  /** `search`, `details`, `episodes`, `streams` ou `proxy`. */
   stage: string;
   ok: boolean;
   message: string;
@@ -292,30 +285,13 @@ export interface PluginDiagnosis {
   steps: PluginDiagnosticStep[];
 }
 
-/** Progresso persistido de um livro no leitor integrado (SQLite `book_progress`). */
-export interface BookProgress {
-  item_id: string;
-  file_path: string;
-  format: string;
-  location: string;
-  percent: number;
-  updated_at?: string;
-}
-
 export type DownloadStatus = "queued" | "downloading" | "paused" | "completed" | "failed";
-
-export interface DownloadPage {
-  url: string;
-  headers?: Record<string, string>;
-}
 
 export interface DownloadMetadata {
   headers?: Record<string, string>;
-  pages?: DownloadPage[];
   provider?: string | null;
   item_id?: string | null;
   unit_id?: string | null;
-  chapter_title?: string | null;
   source_kind?: string | null;
   filename?: string | null;
   format?: string | null;
@@ -332,13 +308,15 @@ export interface DownloadRecord {
   status: DownloadStatus;
   error?: string | null;
   created_at: string;
-  /** Motor de download persistido (`http` | `hls` | `manga` | `torrent`). */
-  engine?: "http" | "hls" | "manga" | "torrent" | string;
+  /** Motor de download persistido (`http` | `hls` | `torrent`). */
+  engine?: "http" | "hls" | "torrent" | string;
   metadata?: DownloadMetadata;
 }
 
 export interface DownloadsResponse {
   downloads: DownloadRecord[];
+  /** Pasta real onde os downloads são salvos no dispositivo. */
+  downloads_dir?: string | null;
 }
 
 export interface CreateDownloadPayload {
@@ -346,13 +324,11 @@ export interface CreateDownloadPayload {
   media_type: MediaType | string;
   source_url: string;
   headers?: Record<string, string>;
-  pages?: DownloadPage[];
   provider?: string | null;
   item_id?: string | null;
   unit_id?: string | null;
-  chapter_title?: string | null;
-  source_kind?: "file" | "manga" | "hls" | "embed" | "magnet";
-  engine?: "http" | "hls" | "manga" | "torrent";
+  source_kind?: "file" | "hls" | "embed" | "magnet";
+  engine?: "http" | "hls" | "torrent";
   filename?: string | null;
   format?: string | null;
 }
@@ -365,7 +341,7 @@ export interface ApiErrorBody {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Configurações (TMDB API Key / Bearer Token)                               */
+/* Configurações (TMDB API Key / Bearer Token / pasta de downloads)          */
 /* ------------------------------------------------------------------------- */
 
 export interface SettingsResponse {
@@ -374,10 +350,9 @@ export interface SettingsResponse {
   tmdb_api_key_hint?: string | null;
   tmdb_active: boolean;
   catalog_provider: "tmdb" | "cinemeta" | string;
+  /** Provedor preferido para catálogo/busca (`""` = todos). */
+  default_provider?: string | null;
   downloads_dir?: string | null;
-  google_books_api_key_configured?: boolean;
-  google_books_api_key_source?: "settings" | "env" | "none" | string;
-  google_books_api_key_hint?: string | null;
 }
 
 export interface TmdbTestResponse {
@@ -388,8 +363,4 @@ export interface TmdbTestResponse {
 
 export function isEpisodeUnit(unit: ContentUnit): unit is EpisodeUnit {
   return unit.kind === "episode";
-}
-
-export function isChapterUnit(unit: ContentUnit): unit is ChapterUnit {
-  return unit.kind === "chapter";
 }

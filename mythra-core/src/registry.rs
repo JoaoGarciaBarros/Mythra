@@ -15,13 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{MythraError, Result};
 use crate::models::{
-    language_matches, normalize_language_code, ContentUnit, MediaItem, MediaType, MirrorDiagnostic,
-    PageSource, StreamSource,
+    genre_matches, is_torrent_or_magnet_stream, is_torrentio_label, item_title_match_rank,
+    language_matches, normalize_genre_key, normalize_language_code, normalize_match_text,
+    ContentUnit, MediaItem, MediaType, MirrorDiagnostic, StreamSource,
 };
 use crate::plugins::runtime::{action_mirror_state_for, diagnostics_for, normalize_search_query};
-use crate::traits::{
-    DirectUnitContext, MetadataProvider, ReadingProvider, RequestOptions, VideoProvider,
-};
+use crate::traits::{DirectUnitContext, MetadataProvider, RequestOptions, VideoProvider};
 
 /// Timeout individual padrão de cada provedor de catálogo em uma busca global.
 pub const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_millis(3_500);
@@ -51,8 +50,6 @@ pub enum ProviderCapability {
     Catalog,
     /// Reprodução de vídeo (streams HLS/MP4).
     Stream,
-    /// Leitura (capítulos/páginas).
-    Reader,
 }
 
 impl ProviderCapability {
@@ -60,7 +57,6 @@ impl ProviderCapability {
         match self {
             Self::Catalog => "catalog",
             Self::Stream => "stream",
-            Self::Reader => "reader",
         }
     }
 }
@@ -85,8 +81,6 @@ pub struct ProviderCatalog {
     pub metadata: Vec<ProviderInfo>,
     /// Provedores que implementam `VideoProvider`.
     pub video: Vec<ProviderInfo>,
-    /// Provedores que implementam `ReadingProvider`.
-    pub reading: Vec<ProviderInfo>,
     /// Lista única (sem duplicatas) com id, nome, tipos e capacidades.
     #[serde(default)]
     pub providers: Vec<ProviderInfo>,
@@ -106,17 +100,17 @@ pub struct SourceCandidate {
     /// `validated` | `pending` | `failed` (quando o provedor é um plugin com espelhos).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_status: Option<String>,
-    /// Item já normalizado no provedor de stream/leitura (id a usar em
-    /// `/api/episodes`, `/api/streams`, `/api/chapters` e `/api/pages`).
+    /// Item já normalizado no provedor de stream (id a usar em
+    /// `/api/episodes` e `/api/streams`).
     pub media: MediaItem,
 }
 
-/// Resultado da ponte Catálogo → Stream/Reader.
+/// Resultado da ponte Catálogo -> Stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceResolution {
     /// Detalhes do item original (provedor de catálogo ou de reprodução).
     pub item: MediaItem,
-    /// `true` quando o provedor original não oferece stream/reader para o item.
+    /// `true` quando o provedor original não oferece stream para o item.
     pub catalog_only: bool,
     /// Fontes reproduzíveis/legíveis encontradas, já ordenadas (preferida
     /// primeiro, confiabilidade e relevância de título/ano).
@@ -157,6 +151,10 @@ struct SearchCacheKey {
     provider_id: String,
     mirror: Option<String>,
     language: Option<String>,
+    page: usize,
+    per_page: Option<usize>,
+    genre: Option<String>,
+    include_all_mirrors: bool,
 }
 
 struct SearchCacheEntry {
@@ -240,7 +238,6 @@ impl SearchCache {
 pub struct ProviderRegistry {
     metadata: BTreeMap<String, Arc<dyn MetadataProvider>>,
     video: BTreeMap<String, Arc<dyn VideoProvider>>,
-    reading: BTreeMap<String, Arc<dyn ReadingProvider>>,
     /// Provedores externos/plugins: não entram na busca global automática,
     /// apenas em resolução direta ou quando filtrados explicitamente.
     external: HashSet<String>,
@@ -254,7 +251,6 @@ impl Default for ProviderRegistry {
         Self {
             metadata: BTreeMap::new(),
             video: BTreeMap::new(),
-            reading: BTreeMap::new(),
             external: HashSet::new(),
             search_timeout: DEFAULT_SEARCH_TIMEOUT,
             resolve_timeout: DEFAULT_RESOLVE_TIMEOUT,
@@ -264,6 +260,31 @@ impl Default for ProviderRegistry {
             ))),
         }
     }
+}
+
+/// Provedor/espelho Torrentio bloqueado no Modo TV (por id ou nome).
+fn provider_is_tv_blocked(id: &str, name: &str) -> bool {
+    is_torrentio_label(id) || is_torrentio_label(name)
+}
+
+/// Remove streams torrent/magnet quando o Modo TV está ativo.
+fn filter_tv_streams(streams: Vec<StreamSource>, tv_mode: bool) -> Vec<StreamSource> {
+    if !tv_mode {
+        return streams;
+    }
+    streams
+        .into_iter()
+        .filter(|stream| !is_torrent_or_magnet_stream(stream))
+        .collect()
+}
+
+/// Resultado de uma página de catálogo/destaques com indicador de continuação.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiscoverPage {
+    pub items: Vec<MediaItem>,
+    /// `true` quando algum provedor ainda retornou dados brutos nesta página
+    /// (mesmo que o filtro local de gênero não tenha mantido nenhum item).
+    pub has_more: bool,
 }
 
 impl ProviderRegistry {
@@ -338,22 +359,6 @@ impl ProviderRegistry {
         self.clear_cache();
     }
 
-    /// Registra (ou substitui) um provedor de leitura.
-    pub fn register_reading(&mut self, provider: Arc<dyn ReadingProvider>) {
-        let id = provider.id().to_owned();
-        tracing::debug!(provider = %id, "provedor de leitura registrado");
-        self.reading.insert(id, provider);
-        self.clear_cache();
-    }
-
-    /// Registra um provedor de leitura de plugin externo.
-    pub fn register_reading_external(&mut self, provider: Arc<dyn ReadingProvider>) {
-        let id = provider.id().to_owned();
-        self.external.insert(id.clone());
-        self.reading.insert(id, provider);
-        self.clear_cache();
-    }
-
     /// Remove um provedor de todas as capacidades em que estiver registrado.
     ///
     /// Retorna `true` se ao menos um registro foi removido. Usado pelo
@@ -362,19 +367,17 @@ impl ProviderRegistry {
     pub fn unregister(&mut self, id: &str) -> bool {
         let removed_metadata = self.metadata.remove(id).is_some();
         let removed_video = self.video.remove(id).is_some();
-        let removed_reading = self.reading.remove(id).is_some();
         self.external.remove(id);
-        if removed_metadata || removed_video || removed_reading {
+        if removed_metadata || removed_video {
             self.clear_cache();
         }
-        removed_metadata || removed_video || removed_reading
+        removed_metadata || removed_video
     }
 
     fn provider_ids(&self) -> BTreeSet<String> {
         self.metadata
             .keys()
             .chain(self.video.keys())
-            .chain(self.reading.keys())
             .cloned()
             .collect()
     }
@@ -383,23 +386,20 @@ impl ProviderRegistry {
     pub fn provider_info(&self, id: &str) -> Option<ProviderInfo> {
         let metadata = self.metadata.get(id);
         let video = self.video.get(id);
-        let reading = self.reading.get(id);
-        if metadata.is_none() && video.is_none() && reading.is_none() {
+        if metadata.is_none() && video.is_none() {
             return None;
         }
 
         let name = metadata
             .map(|provider| provider.name())
             .or_else(|| video.map(|provider| provider.name()))
-            .or_else(|| reading.map(|provider| provider.name()))
             .unwrap_or(id)
             .to_owned();
 
         let mut media_types = Vec::new();
         for media_type in MediaType::ALL {
             let supported = metadata.is_some_and(|provider| provider.supports(Some(media_type)))
-                || video.is_some_and(|provider| provider.supports(Some(media_type)))
-                || reading.is_some_and(|provider| provider.supports(Some(media_type)));
+                || video.is_some_and(|provider| provider.supports(Some(media_type)));
             if supported {
                 media_types.push(media_type);
             }
@@ -414,9 +414,6 @@ impl ProviderRegistry {
         }
         if video.is_some() {
             capabilities.push(ProviderCapability::Stream);
-        }
-        if reading.is_some() {
-            capabilities.push(ProviderCapability::Reader);
         }
 
         Some(ProviderInfo {
@@ -442,11 +439,6 @@ impl ProviderRegistry {
                 .collect(),
             video: self
                 .video
-                .keys()
-                .filter_map(|id| self.provider_info(id))
-                .collect(),
-            reading: self
-                .reading
                 .keys()
                 .filter_map(|id| self.provider_info(id))
                 .collect(),
@@ -555,24 +547,21 @@ impl ProviderRegistry {
 
         let query_owned = query.to_owned();
         let query_key = query.to_lowercase();
+        let tv_mode = options.tv_mode();
         let mut tasks: Vec<SearchTask<'static>> = Vec::new();
 
         for provider in self.metadata.values() {
             let provider_id = provider.id().to_owned();
+            if tv_mode && provider_is_tv_blocked(&provider_id, provider.name()) {
+                continue;
+            }
             if let Some(filter) = &filter {
                 if !filter.contains(&provider_id) {
                     continue;
                 }
             } else if self.external.contains(&provider_id) {
-                // Busca global Catalog-First: extensões externas ficam fora,
-                // exceto o catálogo de livros (`type=book`), que precisa
-                // consultar Open Library/Gutendex/Google Books/Archive sem depender
-                // para que os espelhos de livros ativos funcionem.
-                let book_catalog =
-                    media_type == Some(MediaType::Book) && provider.supports(Some(MediaType::Book));
-                if !book_catalog {
-                    continue;
-                }
+                // Busca global Catalog-First: extensões externas ficam fora.
+                continue;
             }
             if !provider.supports(media_type) {
                 continue;
@@ -598,12 +587,15 @@ impl ProviderRegistry {
             tasks.push(("metadata", provider_id, future));
         }
 
-        // Vídeo/leitura só são consultados quando o cliente pede explicitamente
+        // Vídeo só é consultado quando o cliente pede explicitamente
         // (filtro de provedor / resolução tardia por nicho). A busca global é
         // Catalog-First e não dispara extensões de stream/reader.
         if filter.is_some() {
             for provider in self.video.values() {
                 let provider_id = provider.id().to_owned();
+                if tv_mode && provider_is_tv_blocked(&provider_id, provider.name()) {
+                    continue;
+                }
                 if let Some(filter) = &filter {
                     if !filter.contains(&provider_id) {
                         continue;
@@ -638,48 +630,13 @@ impl ProviderRegistry {
                 );
                 tasks.push(("video", provider_id, future));
             }
-
-            for provider in self.reading.values() {
-                let provider_id = provider.id().to_owned();
-                if let Some(filter) = &filter {
-                    if !filter.contains(&provider_id) {
-                        continue;
-                    }
-                }
-                if !provider.supports(media_type) {
-                    continue;
-                }
-                let provider = Arc::clone(provider);
-                let query_for_provider = query_owned.clone();
-                let options_for_provider = options.clone();
-                let future = async move {
-                    let mut items = provider
-                        .search_with_options(&query_for_provider, &options_for_provider)
-                        .await?;
-                    if let Some(requested) = media_type {
-                        items.retain(|item| item.media_type == requested);
-                    }
-                    Ok(items)
-                }
-                .boxed();
-                let future = with_cache_and_timeout(
-                    provider_id.clone(),
-                    query_key.clone(),
-                    media_type,
-                    options.clone(),
-                    Arc::clone(&self.cache),
-                    timeout_duration,
-                    future,
-                );
-                tasks.push(("reading", provider_id, future));
-            }
         }
 
         let mut attempted = 0usize;
         let mut succeeded = 0usize;
         let mut first_error: Option<MythraError> = None;
         let mut items = Vec::new();
-        let mut seen = HashSet::new();
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
         let results = join_all(
             tasks
@@ -694,10 +651,7 @@ impl ProviderRegistry {
                 Ok(provider_items) => {
                     succeeded += 1;
                     for item in provider_items {
-                        let item = item.with_canonical_ids();
-                        if seen.insert((item.provider_id.clone(), item.id.clone())) {
-                            items.push(item);
-                        }
+                        add_media_item(&mut items, &mut index_by_key, item);
                     }
                 }
                 Err(error) => {
@@ -720,21 +674,366 @@ impl ProviderRegistry {
             }
         }
 
-        if let Some(language) = options.language_code() {
-            items.sort_by_key(|item| {
-                if language_matches(Some(language), item.language.as_deref()) {
-                    0
-                } else {
-                    1
+        // Busca multilíngue: se a consulta direta não encontrou correspondência
+        // exata (ou voltou vazia em um tipo específico), resolve títulos
+        // alternativos (ex.: PT-BR -> EN/original) e reconsulta os provedores
+        // respeitando o filtro selecionado.
+        let query_for_rank = normalized_query.as_str();
+        let has_alternative_title = items.iter().any(|item| {
+            !item.alternative_titles.is_empty()
+                || item.romaji_title.is_some()
+                || item.native_title.is_some()
+        });
+        let needs_fallback = (items.is_empty()
+            && media_type.is_some()
+            && (filter.is_none() || attempted > 0))
+            || (has_alternative_title
+                && items
+                    .iter()
+                    .all(|item| item_title_match_rank(item, query_for_rank) > 0));
+        if needs_fallback {
+            let mut alternative_queries =
+                collect_alternative_queries(&items, query_for_rank);
+            if alternative_queries.is_empty() && media_type.is_some() {
+                // Consulta os provedores de metadados sem filtro de tipo para
+                // descobrir o título em inglês/original (ex.: TMDB pt-BR -> en-US).
+                let mut resolve_futures: Vec<ProviderFuture<'static>> = Vec::new();
+                for provider in self.metadata.values() {
+                    if self.external.contains(provider.id()) {
+                        continue;
+                    }
+                    if tv_mode && provider_is_tv_blocked(provider.id(), provider.name()) {
+                        continue;
+                    }
+                    let provider = Arc::clone(provider);
+                    let query_text = query_owned.clone();
+                    let provider_options = options.clone();
+                    let future = async move {
+                        let search = provider.search_with_options(&query_text, None, &provider_options);
+                        match tokio::time::timeout(timeout_duration, search).await {
+                            Ok(result) => result,
+                            Err(_) => Err(MythraError::Upstream(format!(
+                                "timeout ao resolver título alternativo em '{}'",
+                                provider.id()
+                            ))),
+                        }
+                    }
+                    .boxed();
+                    resolve_futures.push(future);
                 }
-            });
+                let resolver_results = join_all(resolve_futures).await;
+                let mut resolver_items = Vec::new();
+                for result in resolver_results {
+                    if let Ok(found) = result {
+                        resolver_items.extend(found);
+                    }
+                }
+                alternative_queries =
+                    collect_alternative_queries(&resolver_items, query_for_rank);
+            }
+
+            if !alternative_queries.is_empty() {
+                let mut fallback_tasks: Vec<SearchTask<'static>> = Vec::new();
+                for alternative in alternative_queries {
+                    let alternative_owned = alternative.clone();
+                    let alternative_key = alternative.to_lowercase();
+                    for provider in self.metadata.values() {
+                        let provider_id = provider.id().to_owned();
+                        if tv_mode && provider_is_tv_blocked(&provider_id, provider.name()) {
+                            continue;
+                        }
+                        if let Some(filter) = &filter {
+                            if !filter.contains(&provider_id) {
+                                continue;
+                            }
+                        } else if self.external.contains(&provider_id) {
+                            continue;
+                        }
+                        if !provider.supports(media_type) {
+                            continue;
+                        }
+                        let provider = Arc::clone(provider);
+                        let query_for_provider = alternative_owned.clone();
+                        let options_for_provider = options.clone();
+                        let future = async move {
+                            provider
+                                .search_with_options(
+                                    &query_for_provider,
+                                    media_type,
+                                    &options_for_provider,
+                                )
+                                .await
+                        }
+                        .boxed();
+                        let future = with_cache_and_timeout(
+                            provider_id.clone(),
+                            alternative_key.clone(),
+                            media_type,
+                            options.clone(),
+                            Arc::clone(&self.cache),
+                            timeout_duration,
+                            future,
+                        );
+                        fallback_tasks.push(("metadata", provider_id, future));
+                    }
+                    if filter.is_some() {
+                        for provider in self.video.values() {
+                            let provider_id = provider.id().to_owned();
+                            if tv_mode && provider_is_tv_blocked(&provider_id, provider.name()) {
+                                continue;
+                            }
+                            if let Some(filter) = &filter {
+                                if !filter.contains(&provider_id) {
+                                    continue;
+                                }
+                            }
+                            if !provider.supports(media_type) {
+                                continue;
+                            }
+                            let provider = Arc::clone(provider);
+                            let query_for_provider = alternative_owned.clone();
+                            let options_for_provider = options.clone();
+                            let future = async move {
+                                let mut found = provider
+                                    .search_with_options(&query_for_provider, &options_for_provider)
+                                    .await?;
+                                if let Some(requested) = media_type {
+                                    found.retain(|item| item.media_type == requested);
+                                }
+                                Ok(found)
+                            }
+                            .boxed();
+                            let future = with_cache_and_timeout(
+                                provider_id.clone(),
+                                alternative_key.clone(),
+                                media_type,
+                                options.clone(),
+                                Arc::clone(&self.cache),
+                                timeout_duration,
+                                future,
+                            );
+                            fallback_tasks.push(("video", provider_id, future));
+                        }
+                    }
+                }
+                let fallback_results = join_all(
+                    fallback_tasks
+                        .into_iter()
+                        .map(|(kind, id, future)| async move { (kind, id, future.await) }),
+                )
+                .await;
+                for (kind, provider_id, result) in fallback_results {
+                    match result {
+                        Ok(provider_items) => {
+                            for item in provider_items {
+                                add_media_item(&mut items, &mut index_by_key, item);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                provider_kind = kind,
+                                provider = %provider_id,
+                                %error,
+                                "consulta com título alternativo falhou; continuando"
+                            );
+                        }
+                    }
+                }
+            }
         }
+
+        // Relevância: título exato/prefixo/contém primeiro. A ordenação é
+        // estável para preservar popularidade/idioma dentro de cada faixa.
+        // Animes entram com leve penalidade para que, numa busca sem filtro de
+        // tipo (ex.: "Matrix"), filmes/séries exatos e sequências populares
+        // fiquem no topo antes de resultados homônimos de anime.
+        let query_for_rank = normalized_query.as_str();
+        let preferred_language = options.language_code();
+        items.sort_by_key(|item| {
+            let language_rank = match preferred_language {
+                Some(language) if language_matches(Some(language), item.language.as_deref()) => 0,
+                Some(_) => 1,
+                None => 0,
+            };
+            let type_rank = match item.media_type {
+                MediaType::Movie => 0,
+                MediaType::Series => 1,
+                MediaType::Anime => 2,
+            };
+            let anime_penalty = u8::from(item.media_type == MediaType::Anime);
+            (
+                item_title_match_rank(item, query_for_rank) + anime_penalty,
+                type_rank,
+                language_rank,
+            )
+        });
 
         Ok(items)
     }
 
+    /// Lista itens populares/em alta para um tipo de mídia, agregando os
+    /// provedores de catálogo ativos que suportam destaques.
+    pub async fn discover_filtered(
+        &self,
+        media_type: MediaType,
+        page: usize,
+        provider_ids: Option<&[String]>,
+        options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        Ok(self
+            .discover_page_filtered(media_type, page, provider_ids, options)
+            .await?
+            .items)
+    }
+
+    /// Igual a [`Self::discover_filtered`], incluindo o indicador `has_more`
+    /// usado pelo scroll infinito por gênero no frontend.
+    pub async fn discover_page_filtered(
+        &self,
+        media_type: MediaType,
+        page: usize,
+        provider_ids: Option<&[String]>,
+        options: &RequestOptions,
+    ) -> Result<DiscoverPage> {
+        self.discover_filtered_with_options_timeout(
+            media_type,
+            page,
+            provider_ids,
+            options,
+            self.search_timeout,
+        )
+        .await
+    }
+
+    async fn discover_filtered_with_options_timeout(
+        &self,
+        media_type: MediaType,
+        page: usize,
+        provider_ids: Option<&[String]>,
+        options: &RequestOptions,
+        timeout_duration: Duration,
+    ) -> Result<DiscoverPage> {
+        let page = page.max(1);
+        let filter: Option<HashSet<String>> = provider_ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .collect::<HashSet<_>>()
+            })
+            .filter(|set| !set.is_empty());
+        let genre_filter = options
+            .genre()
+            .map(normalize_genre_key)
+            .filter(|genre| !genre.is_empty());
+
+        let mut options_for_provider = options.clone();
+        options_for_provider.page = page;
+        let tv_mode = options.tv_mode();
+
+        // (filtro_local, categoria, id do provedor, future)
+        let mut tasks: Vec<(bool, &'static str, String, ProviderFuture<'static>)> = Vec::new();
+        for provider in self.metadata.values() {
+            let provider_id = provider.id().to_owned();
+            if tv_mode && provider_is_tv_blocked(&provider_id, provider.name()) {
+                continue;
+            }
+            if let Some(filter) = &filter {
+                if !filter.contains(&provider_id) {
+                    continue;
+                }
+            } else if self.external.contains(&provider_id) {
+                continue;
+            }
+            if !provider.supports(Some(media_type)) {
+                continue;
+            }
+            let filter_locally = genre_filter.is_some() && !provider.supports_genre_discover();
+            let provider = Arc::clone(provider);
+            let provider_options = options_for_provider.clone();
+            let call_options = provider_options.clone();
+            let genre_label = provider_options.genre().unwrap_or("").to_owned();
+            let future = async move {
+                provider
+                    .discover_with_options(media_type, page, &call_options)
+                    .await
+            }
+            .boxed();
+            let future = with_cache_and_timeout(
+                provider_id.clone(),
+                format!("\u{0}discover:{page}:{genre_label}"),
+                Some(media_type),
+                provider_options,
+                Arc::clone(&self.cache),
+                timeout_duration,
+                future,
+            );
+            tasks.push((filter_locally, "metadata", provider_id, future));
+        }
+
+        let mut attempted = 0usize;
+        let mut succeeded = 0usize;
+        let mut first_error: Option<MythraError> = None;
+        let mut items = Vec::new();
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
+        let mut has_more = false;
+
+        let results = join_all(
+            tasks
+                .into_iter()
+                .map(|(filter_locally, kind, id, future)| async move {
+                    (filter_locally, kind, id, future.await)
+                }),
+        )
+        .await;
+
+        for (filter_locally, kind, provider_id, result) in results {
+            attempted += 1;
+            match result {
+                Ok(provider_items) => {
+                    succeeded += 1;
+                    if !provider_items.is_empty() {
+                        has_more = true;
+                    }
+                    for item in provider_items {
+                        if item.media_type != media_type {
+                            continue;
+                        }
+                        if filter_locally {
+                            if let Some(genre) = genre_filter.as_deref() {
+                                if !genre_matches(&item.genres, genre) {
+                                    continue;
+                                }
+                            }
+                        }
+                        add_media_item(&mut items, &mut index_by_key, item);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        provider_kind = kind,
+                        provider = %provider_id,
+                        %error,
+                        "provedor falhou ao listar destaques; continuando com os demais"
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+
+        if attempted > 0 && succeeded == 0 {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+        }
+
+        Ok(DiscoverPage { items, has_more })
+    }
+
     /// Obtém detalhes de um item, procurando primeiro nos provedores de
-    /// metadados e depois nos provedores de vídeo/leitura registrados.
+    /// metadados e depois nos provedores de vídeo registrados.
     ///
     /// Itens de catálogo com `tmdb_id` são enriquecidos automaticamente com
     /// `imdb_id`/títulos alternativos via TMDB (quando configurado) antes de
@@ -743,8 +1042,6 @@ impl ProviderRegistry {
         let item = if let Some(provider) = self.metadata.get(provider_id) {
             provider.get_details(id).await?
         } else if let Some(provider) = self.video.get(provider_id) {
-            provider.get_details(id).await?
-        } else if let Some(provider) = self.reading.get(provider_id) {
             provider.get_details(id).await?
         } else {
             return Err(MythraError::ProviderNotFound(provider_id.to_owned()));
@@ -810,7 +1107,7 @@ impl ProviderRegistry {
             let catalog_units = metadata.get_episodes(&item.id).await?;
             let mut units = Vec::new();
             for unit in catalog_units {
-                if let ContentUnit::Episode {
+                let ContentUnit::Episode {
                     season,
                     number,
                     title,
@@ -818,18 +1115,16 @@ impl ProviderRegistry {
                     synopsis,
                     thumbnail_url,
                     ..
-                } = unit
-                {
-                    units.push(ContentUnit::Episode {
-                        id: direct_episode_unit_id(&catalog_provider, &catalog_id, season, number),
-                        season,
-                        number,
-                        title,
-                        air_date,
-                        synopsis,
-                        thumbnail_url,
-                    });
-                }
+                } = unit;
+                units.push(ContentUnit::Episode {
+                    id: direct_episode_unit_id(&catalog_provider, &catalog_id, season, number),
+                    season,
+                    number,
+                    title,
+                    air_date,
+                    synopsis,
+                    thumbnail_url,
+                });
             }
             if units.is_empty() {
                 return Err(MythraError::InvalidResponse(format!(
@@ -870,8 +1165,12 @@ impl ProviderRegistry {
         episode_id: &str,
         options: &RequestOptions,
     ) -> Result<Vec<StreamSource>> {
+        let tv_mode = options.tv_mode();
         if let Some(unit_ref) = parse_direct_unit_id(episode_id) {
             let video = self.video_provider(provider_id)?;
+            if tv_mode && provider_is_tv_blocked(video.id(), video.name()) {
+                return Ok(Vec::new());
+            }
             let item = self
                 .get_details(&unit_ref.catalog_provider, &unit_ref.catalog_id)
                 .await?;
@@ -885,112 +1184,28 @@ impl ProviderRegistry {
                 .get_direct_streams_with_options(&item, &unit, options)
                 .await?
             {
-                return Ok(streams);
+                return Ok(filter_tv_streams(streams, tv_mode));
             }
             return Err(MythraError::InvalidInput(format!(
                 "provedor '{provider_id}' não suporta resolução direta de streams por IDs"
             )));
         }
         let provider = self.video_provider(provider_id)?;
-        provider.get_streams_with_options(episode_id, options).await
-    }
-
-    /// Lista capítulos de uma mídia de leitura.
-    pub async fn get_chapters(
-        &self,
-        provider_id: &str,
-        media_id: &str,
-    ) -> Result<Vec<ContentUnit>> {
-        self.get_chapters_with_options(provider_id, media_id, &RequestOptions::default())
-            .await
-    }
-
-    /// Lista capítulos usando espelho/idioma preferidos.
-    pub async fn get_chapters_with_options(
-        &self,
-        provider_id: &str,
-        media_id: &str,
-        options: &RequestOptions,
-    ) -> Result<Vec<ContentUnit>> {
-        let mut chapters = if let Some((catalog_provider, catalog_id)) =
-            parse_direct_media_id(media_id)
-        {
-            let reading = self.reading_provider(provider_id)?;
-            let item = self.get_details(&catalog_provider, &catalog_id).await?;
-            if let Some(chapters) = reading
-                .get_direct_chapters_with_options(&item, options)
-                .await?
-            {
-                chapters
-            } else {
-                return Err(MythraError::InvalidInput(format!(
-                    "provedor de leitura '{provider_id}' não suporta resolução direta de capítulos por IDs"
-                )));
-            }
-        } else {
-            let provider = self.reading_provider(provider_id)?;
-            provider
-                .get_chapters_with_options(media_id, options)
-                .await?
-        };
-        if let Some(language) = options.language_code() {
-            chapters.sort_by_key(|unit| match unit {
-                ContentUnit::Chapter {
-                    language: unit_language,
-                    ..
-                } if language_matches(Some(language), unit_language.as_deref()) => 0,
-                _ => 1,
-            });
+        if tv_mode && provider_is_tv_blocked(provider.id(), provider.name()) {
+            return Ok(Vec::new());
         }
-        Ok(chapters)
+        let streams = provider.get_streams_with_options(episode_id, options).await?;
+        Ok(filter_tv_streams(streams, tv_mode))
     }
 
-    /// Obtém as páginas de um capítulo.
-    pub async fn get_pages(&self, provider_id: &str, chapter_id: &str) -> Result<Vec<PageSource>> {
-        self.get_pages_with_options(provider_id, chapter_id, &RequestOptions::default())
-            .await
-    }
-
-    /// Obtém páginas usando espelho/idioma preferidos.
-    pub async fn get_pages_with_options(
-        &self,
-        provider_id: &str,
-        chapter_id: &str,
-        options: &RequestOptions,
-    ) -> Result<Vec<PageSource>> {
-        if let Some(unit_ref) = parse_direct_unit_id(chapter_id) {
-            let reading = self.reading_provider(provider_id)?;
-            let item = self
-                .get_details(&unit_ref.catalog_provider, &unit_ref.catalog_id)
-                .await?;
-            let unit = DirectUnitContext {
-                unit_id: Some(chapter_id.to_owned()),
-                season: unit_ref.season,
-                episode: unit_ref.episode,
-                title: None,
-            };
-            if let Some(pages) = reading
-                .get_direct_pages_with_options(&item, &unit, options)
-                .await?
-            {
-                return Ok(pages);
-            }
-            return Err(MythraError::InvalidInput(format!(
-                "provedor de leitura '{provider_id}' não suporta resolução direta de páginas por IDs"
-            )));
-        }
-        let provider = self.reading_provider(provider_id)?;
-        provider.get_pages_with_options(chapter_id, options).await
-    }
-
-    /// Ponte Catálogo → Stream/Reader com resolução tardia e direcionada.
+    /// Ponte Catálogo -> Stream com resolução tardia e direcionada.
     ///
     /// 1. Busca os detalhes do item original (enriquecidos com IDs canônicos).
     /// 2. Filtra apenas extensões habilitadas compatíveis com o
     ///    `media_type` do nicho e com a capacidade exigida (`stream`/`reader`).
     /// 3. Extensões com templates parametrizados por `{tmdb_id}`/`{imdb_id}`/
     ///    `{anilist_id}` viram candidatos diretos **sem busca textual**.
-    /// 4. Somente as demais extensões (ex.: anime/mangá por slug/título) são
+    /// 4. Somente as demais extensões (ex.: anime por slug/título) são
     ///    consultadas com título + títulos alternativos, com timeout de 6 s
     ///    sob demanda (não a cada tecla digitada).
     pub async fn resolve_sources(
@@ -1047,14 +1262,21 @@ impl ProviderRegistry {
         preferred_provider: Option<&str>,
         options: &RequestOptions,
     ) -> Result<SourceResolution> {
-        let preferred_mirror = options.mirror_id();
-        let self_playable = self.provider_is_playable(provider_id, item.media_type);
-        let catalog_is_video = item.media_type.is_video();
+        let tv_mode = options.tv_mode();
+        let preferred_mirror = options
+            .mirror_id()
+            .filter(|mirror| !(tv_mode && is_torrentio_label(mirror)));
+        let self_playable = !(tv_mode
+            && self
+                .video
+                .get(provider_id)
+                .is_some_and(|video| provider_is_tv_blocked(video.id(), video.name())))
+            && self.provider_is_playable(provider_id, item.media_type);
 
         let mut best_by_provider: HashMap<String, (i32, SourceCandidate)> = HashMap::new();
         let mut diagnostics: Vec<MirrorDiagnostic> = Vec::new();
         let mut all_mirrors_off = false;
-        let action = if catalog_is_video { "streams" } else { "pages" };
+        let action = "streams";
 
         if self_playable {
             let mirror_state = action_mirror_state_for(
@@ -1062,6 +1284,7 @@ impl ProviderRegistry {
                 action,
                 Some(item.media_type),
                 preferred_mirror,
+                tv_mode,
             );
             for diagnostic in &mirror_state.diagnostics {
                 upsert_diagnostic(&mut diagnostics, diagnostic.clone());
@@ -1073,6 +1296,7 @@ impl ProviderRegistry {
                     provider_id,
                     item.clone(),
                     preferred_mirror,
+                    tv_mode,
                 );
                 best_by_provider.insert(provider_id.to_owned(), (0, candidate));
             }
@@ -1088,94 +1312,55 @@ impl ProviderRegistry {
             if candidate_id == provider_id && self_playable {
                 continue;
             }
-            if catalog_is_video {
-                let Some(video) = self.video.get(&candidate_id) else {
-                    continue;
-                };
-                if !video.supports(Some(item.media_type)) {
-                    continue;
-                }
-                let mirror_state = action_mirror_state_for(
-                    &candidate_id,
-                    action,
-                    Some(item.media_type),
-                    preferred_mirror,
-                );
-                if let Some(mirror) = preferred_mirror {
-                    if mirror != candidate_id
-                        && !mirror_state
-                            .diagnostics
-                            .iter()
-                            .any(|diagnostic| diagnostic.mirror_id == mirror)
-                    {
-                        continue;
-                    }
-                }
-                for diagnostic in &mirror_state.diagnostics {
-                    upsert_diagnostic(&mut diagnostics, diagnostic.clone());
-                }
-                if mirror_state.has_mirrors && mirror_state.enabled_mirror.is_none() {
-                    all_mirrors_off = true;
+            let Some(video) = self.video.get(&candidate_id) else {
+                continue;
+            };
+            if tv_mode && provider_is_tv_blocked(video.id(), video.name()) {
+                continue;
+            }
+            if !video.supports(Some(item.media_type)) {
+                continue;
+            }
+            let mirror_state = action_mirror_state_for(
+                &candidate_id,
+                action,
+                Some(item.media_type),
+                preferred_mirror,
+                tv_mode,
+            );
+            if let Some(mirror) = preferred_mirror {
+                if mirror != candidate_id
+                    && !mirror_state
+                        .diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.mirror_id == mirror)
+                {
                     continue;
                 }
-                let direct_possible = video.supports_direct_resolution(&item)
-                    && (item.media_type == MediaType::Movie || catalog_has_episodes);
-                if direct_possible {
-                    let mut media = item.clone();
-                    media.provider_id = candidate_id.clone();
-                    media.id = direct_media_id(&item.provider_id, &item.id);
-                    let candidate = self.make_source_candidate_with_mirror(
+            }
+            for diagnostic in &mirror_state.diagnostics {
+                upsert_diagnostic(&mut diagnostics, diagnostic.clone());
+            }
+            if mirror_state.has_mirrors && mirror_state.enabled_mirror.is_none() {
+                all_mirrors_off = true;
+                continue;
+            }
+            let direct_possible = video.supports_direct_resolution(&item)
+                && (item.media_type == MediaType::Movie || catalog_has_episodes);
+            if direct_possible {
+                let mut media = item.clone();
+                media.provider_id = candidate_id.clone();
+                media.id = direct_media_id(&item.provider_id, &item.id);
+                let candidate =
+                    self.make_source_candidate_with_mirror(
                         &candidate_id,
                         media,
                         preferred_mirror,
+                        tv_mode,
                     );
-                    best_by_provider.insert(candidate_id, (0, candidate));
-                } else {
-                    search_ids.push(candidate_id);
-                }
+                best_by_provider.insert(candidate_id, (0, candidate));
             } else {
-                let Some(reading) = self.reading.get(&candidate_id) else {
-                    continue;
-                };
-                if !reading.supports(Some(item.media_type)) {
-                    continue;
-                }
-                let mirror_state = action_mirror_state_for(
-                    &candidate_id,
-                    action,
-                    Some(item.media_type),
-                    preferred_mirror,
-                );
-                if let Some(mirror) = preferred_mirror {
-                    if mirror != candidate_id
-                        && !mirror_state
-                            .diagnostics
-                            .iter()
-                            .any(|diagnostic| diagnostic.mirror_id == mirror)
-                    {
-                        continue;
-                    }
-                }
-                for diagnostic in &mirror_state.diagnostics {
-                    upsert_diagnostic(&mut diagnostics, diagnostic.clone());
-                }
-                if mirror_state.has_mirrors && mirror_state.enabled_mirror.is_none() {
-                    all_mirrors_off = true;
-                    continue;
-                }
-                if reading.supports_direct_resolution(&item) {
-                    let mut media = item.clone();
-                    media.provider_id = candidate_id.clone();
-                    media.id = direct_media_id(&item.provider_id, &item.id);
-                    let candidate = self.make_source_candidate_with_mirror(
-                        &candidate_id,
-                        media,
-                        preferred_mirror,
-                    );
-                    best_by_provider.insert(candidate_id, (0, candidate));
-                } else {
-                    search_ids.push(candidate_id);
-                }
+                search_ids.push(candidate_id);
             }
         }
 
@@ -1248,6 +1433,7 @@ impl ProviderRegistry {
                                     &candidate_provider_id,
                                     media,
                                     preferred_mirror,
+                                    tv_mode,
                                 );
                                 // Em buscas textuais, mostra o espelho que
                                 // realmente respondeu quando ele também é
@@ -1256,6 +1442,7 @@ impl ProviderRegistry {
                                     &candidate_provider_id,
                                     "search",
                                     Some(item.media_type),
+                                    tv_mode,
                                 )
                                 .into_iter()
                                 .find(|diagnostic| {
@@ -1268,6 +1455,7 @@ impl ProviderRegistry {
                                         action,
                                         Some(item.media_type),
                                         preferred_mirror,
+                                        tv_mode,
                                     )
                                     .diagnostics
                                     .iter()
@@ -1296,9 +1484,18 @@ impl ProviderRegistry {
         // Coleta o diagnóstico real das buscas textuais feitas nas extensões
         // (inclui espelhos ignorados por estarem OFF e falhas por timeout).
         for candidate_id in &search_ids {
-            for diagnostic in diagnostics_for(candidate_id, "search", Some(item.media_type)) {
+            for diagnostic in diagnostics_for(candidate_id, "search", Some(item.media_type), tv_mode)
+            {
                 upsert_diagnostic(&mut diagnostics, diagnostic);
             }
+        }
+        if tv_mode {
+            diagnostics.retain(|diagnostic| {
+                !is_torrentio_label(&diagnostic.mirror_id)
+                    && !is_torrentio_label(&diagnostic.mirror_name)
+                    && !is_torrentio_label(&diagnostic.plugin_id)
+                    && !is_torrentio_label(&diagnostic.plugin_name)
+            });
         }
 
         let preferred = preferred_provider
@@ -1335,6 +1532,17 @@ impl ProviderRegistry {
 
         let mut sources: Vec<SourceCandidate> =
             ranked.into_iter().map(|(_, candidate)| candidate).collect();
+        if tv_mode {
+            sources.retain(|candidate| {
+                !is_torrentio_label(&candidate.provider_id)
+                    && !is_torrentio_label(&candidate.provider_name)
+                    && candidate.mirror_id.as_deref().is_none_or(|id| !is_torrentio_label(id))
+                    && candidate
+                        .mirror_name
+                        .as_deref()
+                        .is_none_or(|name| !is_torrentio_label(name))
+            });
+        }
         if let Some(mirror) = preferred_mirror {
             let matching: Vec<SourceCandidate> = sources
                 .iter()
@@ -1353,38 +1561,15 @@ impl ProviderRegistry {
             .iter()
             .any(|diagnostic| diagnostic.status == "ignored_off");
         let message = if sources.is_empty() {
-            let kind_label = if item.media_type.is_video() {
-                "reprodução (stream)"
-            } else {
-                "leitura (reader)"
-            };
             let suffix = if all_mirrors_off || has_ignored_off {
                 " Há espelhos desativados (OFF) nas Extensões — reative ao menos um para consultar esta fonte."
             } else {
                 ""
             };
-            let detail = match item.media_type {
-                MediaType::Anime => format!(
-                    "“{}” foi encontrado no catálogo \"{}\" como anime (não mangá) e nenhum provedor de stream ativo para anime encontrou uma correspondência. Para assistir ao anime, instale ou ative um provedor de vídeo compatível em Extensões. Se você procura a versão em mangá/manhwa, abra o resultado de leitura correspondente.{}",
-                    item.title, provider_id, suffix
-                ),
-                MediaType::Manga | MediaType::Manhwa => format!(
-                    "“{}” foi encontrado como {} (leitura) no catálogo \"{}\" e nenhum provedor de leitura ativo encontrou uma correspondência. Ative a extensão de mangá/manhwa (Mangapill/WeebCentral) em Extensões para ler.{}",
-                    item.title,
-                    if item.media_type == MediaType::Manhwa {
-                        "manhwa"
-                    } else {
-                        "mangá"
-                    },
-                    provider_id,
-                    suffix
-                ),
-                _ => format!(
-                    "“{}” foi encontrado apenas no catálogo \"{}\" e nenhum provedor de {} ativo encontrou uma correspondência. Instale ou habilite um plugin de {} compatível.{}",
-                    item.title, provider_id, kind_label, kind_label, suffix
-                ),
-            };
-            Some(detail)
+            Some(format!(
+                "\"{}\" foi encontrado no catálogo \"{}\" e nenhum provedor de reprodução (stream) ativo encontrou uma correspondência. Instale ou habilite uma extensão de vídeo compatível em Extensões.{}",
+                item.title, provider_id, suffix
+            ))
         } else {
             None
         };
@@ -1403,18 +1588,16 @@ impl ProviderRegistry {
         provider_id: &str,
         media: MediaItem,
         preferred_mirror: Option<&str>,
+        tv_mode: bool,
     ) -> SourceCandidate {
         let info = self.provider_info(provider_id);
-        let action = if media.media_type.is_video() {
-            "streams"
-        } else {
-            "pages"
-        };
+        let action = "streams";
         let mirror_state = action_mirror_state_for(
             provider_id,
             action,
             Some(media.media_type),
             preferred_mirror,
+            tv_mode,
         );
         let (mirror_id, mirror_name, validation_status) = match mirror_state.enabled_mirror {
             Some((id, name, status)) => (Some(id), Some(name), Some(status)),
@@ -1445,39 +1628,21 @@ impl ProviderRegistry {
     }
 
     fn merge_catalog_context_for(&self, candidate: &SourceCandidate, catalog_item: &MediaItem) {
-        if catalog_item.media_type.is_video() {
-            if let Some(video) = self.video.get(&candidate.provider_id) {
-                video.merge_catalog_context(&candidate.media.id, catalog_item);
-            }
-        } else if let Some(reading) = self.reading.get(&candidate.provider_id) {
-            reading.merge_catalog_context(&candidate.media.id, catalog_item);
+        if let Some(video) = self.video.get(&candidate.provider_id) {
+            video.merge_catalog_context(&candidate.media.id, catalog_item);
         }
     }
 
     fn provider_is_playable(&self, provider_id: &str, media_type: MediaType) -> bool {
-        if media_type.is_video() {
-            self.video
-                .get(provider_id)
-                .is_some_and(|provider| provider.supports(Some(media_type)))
-        } else {
-            self.reading
-                .get(provider_id)
-                .is_some_and(|provider| provider.supports(Some(media_type)))
-        }
+        self.video
+            .get(provider_id)
+            .is_some_and(|provider| provider.supports(Some(media_type)))
     }
 
     fn video_provider(&self, provider_id: &str) -> Result<Arc<dyn VideoProvider>> {
         self.video.get(provider_id).cloned().ok_or_else(|| {
             MythraError::ProviderNotFound(format!(
                 "provedor de vídeo '{provider_id}' não está registrado"
-            ))
-        })
-    }
-
-    fn reading_provider(&self, provider_id: &str) -> Result<Arc<dyn ReadingProvider>> {
-        self.reading.get(provider_id).cloned().ok_or_else(|| {
-            MythraError::ProviderNotFound(format!(
-                "provedor de leitura '{provider_id}' não está registrado"
             ))
         })
     }
@@ -1493,6 +1658,13 @@ fn with_cache_and_timeout<'a>(
     future: ProviderFuture<'a>,
 ) -> ProviderFuture<'a> {
     async move {
+        let page = options.page();
+        let per_page = options.per_page();
+        let include_all_mirrors = options.include_all_mirrors();
+        let genre = options
+            .genre()
+            .map(normalize_genre_key)
+            .filter(|genre| !genre.is_empty());
         let key = SearchCacheKey {
             query: query_key,
             media_type,
@@ -1502,6 +1674,10 @@ fn with_cache_and_timeout<'a>(
                 .language
                 .as_deref()
                 .and_then(normalize_language_code),
+            page,
+            per_page,
+            genre,
+            include_all_mirrors,
         };
         if let Some(cached) = cache
             .lock()
@@ -1540,6 +1716,172 @@ fn normalize_title(value: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn search_dedup_keys(item: &MediaItem) -> Vec<String> {
+    let media_type = item.media_type.as_str();
+    let mut keys = Vec::new();
+    if let Some(tmdb) = item
+        .tmdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        keys.push(format!("{media_type}:tmdb:{tmdb}"));
+    }
+    if let Some(imdb) = item
+        .imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        keys.push(format!("{media_type}:imdb:{imdb}"));
+    }
+    if let Some(anilist) = item
+        .anilist_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        keys.push(format!("{media_type}:anilist:{anilist}"));
+    }
+    let mut titles: Vec<&str> = vec![item.title.as_str()];
+    titles.extend(item.alternative_titles.iter().map(String::as_str));
+    titles.extend(item.romaji_title.iter().map(String::as_str));
+    titles.extend(item.native_title.iter().map(String::as_str));
+    for (index, title) in titles.into_iter().enumerate() {
+        let normalized = normalize_match_text(title);
+        if normalized.is_empty() {
+            continue;
+        }
+        match item.year {
+            Some(year) => keys.push(format!("{media_type}:{normalized}:{year}")),
+            None if index == 0 => keys.push(format!("{media_type}:{normalized}")),
+            None => {}
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn merge_item_metadata(target: &mut MediaItem, incoming: &MediaItem) {
+    if target.synopsis.is_none() {
+        target.synopsis = incoming.synopsis.clone();
+    }
+    if target.poster_url.is_none() {
+        target.poster_url = incoming.poster_url.clone();
+    }
+    if target.banner_url.is_none() {
+        target.banner_url = incoming.banner_url.clone();
+    }
+    if target.year.is_none() {
+        target.year = incoming.year;
+    }
+    if target.rating.is_none() {
+        target.rating = incoming.rating;
+    }
+    if target.language.is_none() {
+        target.language = incoming.language.clone();
+    }
+    if target.tmdb_id.is_none() {
+        target.tmdb_id = incoming.tmdb_id.clone();
+    }
+    if target.imdb_id.is_none() {
+        target.imdb_id = incoming.imdb_id.clone();
+    }
+    if target.anilist_id.is_none() {
+        target.anilist_id = incoming.anilist_id.clone();
+    }
+    for (key, value) in &incoming.external_ids {
+        target
+            .external_ids
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+    for genre in &incoming.genres {
+        if !target
+            .genres
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(genre))
+        {
+            target.genres.push(genre.clone());
+        }
+    }
+    for title in std::iter::once(incoming.title.as_str())
+        .chain(incoming.alternative_titles.iter().map(String::as_str))
+        .chain(incoming.romaji_title.iter().map(String::as_str))
+        .chain(incoming.native_title.iter().map(String::as_str))
+    {
+        let trimmed = title.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(&target.title) {
+            continue;
+        }
+        if !target
+            .alternative_titles
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            target.alternative_titles.push(trimmed.to_owned());
+        }
+    }
+    target.alternative_titles.sort();
+    target.alternative_titles.dedup();
+    target.normalize_canonical_ids();
+}
+
+fn add_media_item(
+    items: &mut Vec<MediaItem>,
+    index_by_key: &mut HashMap<String, usize>,
+    item: MediaItem,
+) {
+    let item = item.with_canonical_ids();
+    let keys = search_dedup_keys(&item);
+    if let Some(index) = keys
+        .iter()
+        .find_map(|key| index_by_key.get(key).copied())
+    {
+        merge_item_metadata(&mut items[index], &item);
+        for key in search_dedup_keys(&items[index]) {
+            index_by_key.entry(key).or_insert(index);
+        }
+        return;
+    }
+    let index = items.len();
+    for key in keys {
+        index_by_key.insert(key, index);
+    }
+    items.push(item);
+}
+
+fn collect_alternative_queries(items: &[MediaItem], query: &str) -> Vec<String> {
+    let query_normalized = normalize_match_text(query);
+    let mut candidates: Vec<String> = Vec::new();
+    for item in items {
+        let titles = std::iter::once(item.title.as_str())
+            .chain(item.alternative_titles.iter().map(String::as_str))
+            .chain(item.romaji_title.iter().map(String::as_str))
+            .chain(item.native_title.iter().map(String::as_str));
+        for title in titles {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = normalize_match_text(trimmed);
+            if normalized.is_empty() || normalized == query_normalized {
+                continue;
+            }
+            if !candidates
+                .iter()
+                .any(|existing| normalize_match_text(existing) == normalized)
+            {
+                candidates.push(trimmed.to_owned());
+            }
+        }
+    }
+    candidates.sort_by_key(|title| (!title.is_ascii(), title.to_lowercase()));
+    candidates.truncate(3);
+    candidates
 }
 
 fn title_match_score(candidate: &str, target: &str) -> u8 {
@@ -1693,6 +2035,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type,
             provider_id: provider_id.to_owned(),
         }
@@ -1876,6 +2223,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type,
             provider_id: "anilist".into(),
         }
@@ -1918,6 +2270,11 @@ mod tests {
                 rating: None,
                 language: None,
                 cache_warning: None,
+                romaji_title: None,
+                native_title: None,
+                episodes_count: None,
+                format: None,
+                genres: Vec::new(),
                 media_type: self.media_type,
                 provider_id: self.id.to_owned(),
             }])
@@ -1949,7 +2306,7 @@ mod tests {
         }
 
         fn supports(&self, media_type: Option<MediaType>) -> bool {
-            media_type.is_none_or(|value| value == MediaType::Book)
+            media_type.is_none_or(|value| value == MediaType::Movie)
         }
 
         async fn search(
@@ -1957,16 +2314,230 @@ mod tests {
             _query: &str,
             _media_type: Option<MediaType>,
         ) -> Result<Vec<MediaItem>> {
-            let mut english = item("languages", "en-book", MediaType::Book);
+            let mut english = item("languages", "en-movie", MediaType::Movie);
             english.language = Some("en".into());
-            let mut portuguese = item("languages", "pt-book", MediaType::Book);
+            let mut portuguese = item("languages", "pt-movie", MediaType::Movie);
             portuguese.language = Some("pt-BR".into());
             Ok(vec![english, portuguese])
         }
 
         async fn get_details(&self, id: &str) -> Result<MediaItem> {
-            Ok(item("languages", id, MediaType::Book))
+            Ok(item("languages", id, MediaType::Movie))
         }
+    }
+
+    struct RelevanceMetadata;
+
+    #[async_trait]
+    impl MetadataProvider for RelevanceMetadata {
+        fn id(&self) -> &str {
+            "relevance"
+        }
+
+        fn name(&self) -> &str {
+            "Relevance"
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _media_type: Option<MediaType>,
+        ) -> Result<Vec<MediaItem>> {
+            let make = |id: &str, title: &str, media_type: MediaType, year: u32| {
+                let mut value = item("relevance", id, media_type);
+                value.title = title.to_owned();
+                value.year = Some(year);
+                value
+            };
+            Ok(vec![
+                make("reloaded", "Matrix Reloaded", MediaType::Movie, 2003),
+                make("the-matrix", "The Matrix", MediaType::Movie, 1999),
+                make("duplicate-title", "The Matrix", MediaType::Movie, 1999),
+                make(
+                    "resurrections",
+                    "Matrix Resurrections",
+                    MediaType::Movie,
+                    2021,
+                ),
+                make("matrix-anime", "Matrix", MediaType::Anime, 2007),
+            ])
+        }
+
+        async fn get_details(&self, id: &str) -> Result<MediaItem> {
+            Ok(item("relevance", id, MediaType::Movie))
+        }
+    }
+
+    struct DiscoverMetadata;
+
+    #[async_trait]
+    impl MetadataProvider for DiscoverMetadata {
+        fn id(&self) -> &str {
+            "discoverer"
+        }
+
+        fn name(&self) -> &str {
+            "Discoverer"
+        }
+
+        fn supports(&self, media_type: Option<MediaType>) -> bool {
+            media_type.is_none_or(|value| value == MediaType::Movie)
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _media_type: Option<MediaType>,
+        ) -> Result<Vec<MediaItem>> {
+            Ok(Vec::new())
+        }
+
+        async fn discover(&self, media_type: MediaType, page: usize) -> Result<Vec<MediaItem>> {
+            if media_type != MediaType::Movie {
+                return Err(MythraError::UnsupportedMediaType("movie only".into()));
+            }
+            Ok(vec![item(
+                "discoverer",
+                &format!("popular-{page}"),
+                MediaType::Movie,
+            )])
+        }
+
+        async fn get_details(&self, id: &str) -> Result<MediaItem> {
+            Ok(item("discoverer", id, MediaType::Movie))
+        }
+    }
+
+    struct GenreFallbackMetadata;
+
+    #[async_trait]
+    impl MetadataProvider for GenreFallbackMetadata {
+        fn id(&self) -> &str {
+            "genre-fallback"
+        }
+
+        fn name(&self) -> &str {
+            "Genre Fallback"
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _media_type: Option<MediaType>,
+        ) -> Result<Vec<MediaItem>> {
+            Ok(Vec::new())
+        }
+
+        async fn discover(&self, media_type: MediaType, page: usize) -> Result<Vec<MediaItem>> {
+            if media_type != MediaType::Movie {
+                return Err(MythraError::UnsupportedMediaType("movie only".into()));
+            }
+            match page {
+                1 => {
+                    let mut action = item("genre-fallback", "action-1", MediaType::Movie);
+                    action.genres = vec!["Ação".to_owned()];
+                    let mut horror = item("genre-fallback", "horror-1", MediaType::Movie);
+                    horror.genres = vec!["Horror".to_owned()];
+                    Ok(vec![action, horror])
+                }
+                2 => {
+                    let mut action = item("genre-fallback", "action-2", MediaType::Movie);
+                    action.genres = vec!["Action".to_owned()];
+                    Ok(vec![action])
+                }
+                _ => Ok(Vec::new()),
+            }
+        }
+
+        async fn get_details(&self, id: &str) -> Result<MediaItem> {
+            Ok(item("genre-fallback", id, MediaType::Movie))
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_filters_non_supporting_provider_locally_by_genre() {
+        let mut registry = ProviderRegistry::new();
+        registry.register_metadata(Arc::new(GenreFallbackMetadata));
+
+        let page1 = registry
+            .discover_page_filtered(
+                MediaType::Movie,
+                1,
+                None,
+                &RequestOptions::default().with_genre("Terror"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.items.len(), 1);
+        assert_eq!(page1.items[0].id, "horror-1");
+        assert!(page1.has_more);
+
+        // Página 2 só tem ação: o filtro local esvazia itens, mas `has_more`
+        // continua verdadeiro para o frontend avançar para a página seguinte.
+        let page2 = registry
+            .discover_page_filtered(
+                MediaType::Movie,
+                2,
+                None,
+                &RequestOptions::default().with_genre("Terror"),
+            )
+            .await
+            .unwrap();
+        assert!(page2.items.is_empty());
+        assert!(page2.has_more);
+
+        let page3 = registry
+            .discover_page_filtered(
+                MediaType::Movie,
+                3,
+                None,
+                &RequestOptions::default().with_genre("Terror"),
+            )
+            .await
+            .unwrap();
+        assert!(page3.items.is_empty());
+        assert!(!page3.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_prioritizes_exact_title_and_deduplicates_by_title() {
+        let mut registry = ProviderRegistry::new();
+        registry.register_metadata(Arc::new(RelevanceMetadata));
+
+        let items = registry.search("Matrix", None).await.unwrap();
+        let ids: Vec<&str> = items.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["the-matrix", "reloaded", "resurrections", "matrix-anime"]
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_aggregates_popular_catalog_and_separates_pages() {
+        let mut registry = ProviderRegistry::new();
+        registry.register_metadata(Arc::new(DiscoverMetadata));
+        registry.register_metadata(Arc::new(FailingMetadata));
+
+        let page1 = registry
+            .discover_filtered(MediaType::Movie, 1, None, &RequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, "popular-1");
+        assert_eq!(page1[0].media_type, MediaType::Movie);
+
+        let page2 = registry
+            .discover_filtered(MediaType::Movie, 2, None, &RequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, "popular-2");
+
+        let anime = registry
+            .discover_filtered(MediaType::Anime, 1, None, &RequestOptions::default())
+            .await
+            .unwrap();
+        assert!(anime.is_empty());
     }
 
     #[tokio::test]
@@ -1975,7 +2546,7 @@ mod tests {
         registry.register_metadata(Arc::new(LanguageMetadata));
 
         let default_items = registry
-            .search_filtered("dom", Some(MediaType::Book), None)
+            .search_filtered("dom", Some(MediaType::Movie), None)
             .await
             .unwrap();
         assert_eq!(
@@ -1983,13 +2554,13 @@ mod tests {
                 .iter()
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["en-book", "pt-book"]
+            vec!["en-movie", "pt-movie"]
         );
 
         let pt_items = registry
             .search_filtered_with_options(
                 "dom",
-                Some(MediaType::Book),
+                Some(MediaType::Movie),
                 None,
                 &RequestOptions::new(None, Some("pt-BR")),
             )
@@ -2000,14 +2571,14 @@ mod tests {
                 .iter()
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["pt-book", "en-book"]
+            vec!["pt-movie", "en-movie"]
         );
 
         // O cache não reutiliza a ordenação de outro idioma.
         let en_items = registry
             .search_filtered_with_options(
                 "dom",
-                Some(MediaType::Book),
+                Some(MediaType::Movie),
                 None,
                 &RequestOptions::new(None, Some("en")),
             )
@@ -2018,7 +2589,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["en-book", "pt-book"]
+            vec!["en-movie", "pt-movie"]
         );
     }
 
@@ -2068,7 +2639,7 @@ mod tests {
         ));
         // Nenhum provedor compatível consultado => lista vazia, sem erro.
         assert!(registry
-            .search("anything", Some(MediaType::Book))
+            .search("anything", Some(MediaType::Series))
             .await
             .unwrap()
             .is_empty());
@@ -2234,174 +2805,266 @@ mod tests {
         assert_eq!(preferred.sources[0].provider_name, "Zeta Streams");
     }
 
-    struct SoloLevelingCatalog;
+    struct AniFallbackMetadata;
 
     #[async_trait]
-    impl MetadataProvider for SoloLevelingCatalog {
+    impl MetadataProvider for AniFallbackMetadata {
         fn id(&self) -> &str {
             "anilist"
         }
 
         fn name(&self) -> &str {
-            "AniList"
+            "AniList Mock"
         }
 
         fn supports(&self, media_type: Option<MediaType>) -> bool {
-            matches!(
-                media_type,
-                None | Some(MediaType::Anime) | Some(MediaType::Manga)
-            )
+            media_type.is_none_or(|value| value == MediaType::Anime)
         }
 
-        async fn search(
-            &self,
-            query: &str,
-            media_type: Option<MediaType>,
-        ) -> Result<Vec<MediaItem>> {
-            if !query.to_ascii_lowercase().contains("solo leveling") {
+        async fn search(&self, query: &str, media_type: Option<MediaType>) -> Result<Vec<MediaItem>> {
+            if media_type.is_some_and(|value| value != MediaType::Anime) {
+                return Err(MythraError::UnsupportedMediaType("anime only".into()));
+            }
+            let normalized = normalize_title(query);
+            if !normalized.contains("attack on titan") && !normalized.contains("shingeki") {
                 return Ok(Vec::new());
             }
-            let kind = match media_type {
-                Some(MediaType::Anime) => MediaType::Anime,
-                _ => MediaType::Manga,
-            };
-            Ok(vec![MediaItem {
-                id: if kind == MediaType::Anime {
-                    "anilist:1".into()
-                } else {
-                    "anilist:30002".into()
-                },
-                external_ids: HashMap::from([("anilist".to_owned(), "30002".to_owned())]),
-                tmdb_id: None,
-                imdb_id: None,
-                anilist_id: Some("30002".into()),
-                title: "Solo Leveling".into(),
-                synopsis: None,
-                poster_url: None,
-                banner_url: None,
-                alternative_titles: vec!["Solo Leveling".into()],
-                year: Some(2024),
-                rating: None,
-                language: None,
-                cache_warning: None,
-                media_type: kind,
-                provider_id: "anilist".into(),
-            }])
+            let mut value = item("anilist", "anilist:16498", MediaType::Anime);
+            value.title = "Attack on Titan".into();
+            value.alternative_titles = vec!["Shingeki no Kyojin".into()];
+            value.year = Some(2013);
+            Ok(vec![value])
         }
 
         async fn get_details(&self, id: &str) -> Result<MediaItem> {
-            let anime = id.ends_with(":1");
-            Ok(MediaItem {
-                id: id.to_owned(),
-                external_ids: HashMap::new(),
-                tmdb_id: None,
-                imdb_id: None,
-                anilist_id: Some(id.trim_start_matches("anilist:").to_owned()),
-                title: "Solo Leveling".into(),
-                synopsis: None,
-                poster_url: None,
-                banner_url: None,
-                alternative_titles: vec!["Solo Leveling".into()],
-                year: Some(2024),
-                rating: None,
-                language: None,
-                cache_warning: None,
-                media_type: if anime {
-                    MediaType::Anime
-                } else {
-                    MediaType::Manga
-                },
-                provider_id: "anilist".into(),
-            })
+            Ok(item("anilist", id, MediaType::Anime))
         }
     }
 
-    struct MockReadingProvider;
+    struct TranslationMetadata;
 
     #[async_trait]
-    impl ReadingProvider for MockReadingProvider {
+    impl MetadataProvider for TranslationMetadata {
         fn id(&self) -> &str {
-            "niche-manga-manhwa"
+            "tmdb"
         }
 
         fn name(&self) -> &str {
-            "Mangá & Manhwa"
+            "TMDB Mock"
         }
 
         fn supports(&self, media_type: Option<MediaType>) -> bool {
-            matches!(
-                media_type,
-                None | Some(MediaType::Manga) | Some(MediaType::Manhwa)
-            )
+            matches!(media_type, None | Some(MediaType::Movie) | Some(MediaType::Series))
         }
 
-        async fn search(&self, _query: &str) -> Result<Vec<MediaItem>> {
-            Ok(vec![MediaItem {
-                id: "mangapill:solo-leveling".into(),
-                external_ids: HashMap::new(),
-                tmdb_id: None,
-                imdb_id: None,
-                anilist_id: None,
-                title: "Solo Leveling".into(),
-                synopsis: None,
-                poster_url: None,
-                banner_url: None,
-                alternative_titles: Vec::new(),
-                year: Some(2024),
-                rating: None,
-                language: None,
-                cache_warning: None,
-                media_type: MediaType::Manga,
-                provider_id: "niche-manga-manhwa".into(),
-            }])
-        }
-
-        async fn get_chapters(&self, _media_id: &str) -> Result<Vec<ContentUnit>> {
+        async fn search(&self, query: &str, media_type: Option<MediaType>) -> Result<Vec<MediaItem>> {
+            if media_type == Some(MediaType::Anime) {
+                return Err(MythraError::UnsupportedMediaType("movie/series only".into()));
+            }
+            let normalized = normalize_match_text(query);
+            if media_type.is_none()
+                && (normalized.contains("ataque aos tita")
+                    || normalized.contains("shingeki no kyojin"))
+            {
+                let mut value = item("tmdb", "tmdb:1429", MediaType::Movie);
+                value.title = "Ataque dos Titãs".into();
+                value.alternative_titles = vec!["Attack on Titan".into()];
+                value.year = Some(2015);
+                return Ok(vec![value]);
+            }
             Ok(Vec::new())
         }
 
-        async fn get_pages(&self, _chapter_id: &str) -> Result<Vec<PageSource>> {
-            Ok(Vec::new())
+        async fn get_details(&self, id: &str) -> Result<MediaItem> {
+            Ok(item("tmdb", id, MediaType::Movie))
         }
     }
 
     #[tokio::test]
-    async fn solo_leveling_manga_from_anilist_routes_to_reading_plugin_not_video() {
-        let mut registry = ProviderRegistry::new().with_search_timeout(Duration::from_millis(500));
-        registry.register_metadata(Arc::new(SoloLevelingCatalog));
-        registry.register_reading(Arc::new(MockReadingProvider));
-        registry.register_video(Arc::new(MockVideoProvider {
-            id: "wrong-video",
-            name: "Wrong Video",
-            media_type: MediaType::Manga,
-            title: "Solo Leveling",
+    async fn search_falls_back_to_alternative_title_from_translation_provider() {
+        let mut registry = ProviderRegistry::new();
+        registry.register_metadata(Arc::new(AniFallbackMetadata));
+        registry.register_metadata(Arc::new(TranslationMetadata));
+
+        let items = registry
+            .search("Ataque aos Titãs", Some(MediaType::Anime))
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].provider_id, "anilist");
+        assert_eq!(items[0].title, "Attack on Titan");
+    }
+
+    struct TorrentioMetadata;
+
+    #[async_trait]
+    impl MetadataProvider for TorrentioMetadata {
+        fn id(&self) -> &str {
+            "torrentio-catalog"
+        }
+
+        fn name(&self) -> &str {
+            "Torrentio"
+        }
+
+        fn supports(&self, media_type: Option<MediaType>) -> bool {
+            media_type.is_none_or(|value| value == MediaType::Movie)
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _media_type: Option<MediaType>,
+        ) -> Result<Vec<MediaItem>> {
+            Ok(vec![item("torrentio-catalog", "torrent-item", MediaType::Movie)])
+        }
+
+        async fn discover(&self, _media_type: MediaType, _page: usize) -> Result<Vec<MediaItem>> {
+            Ok(vec![item("torrentio-catalog", "torrent-item", MediaType::Movie)])
+        }
+
+        async fn get_details(&self, id: &str) -> Result<MediaItem> {
+            Ok(item("torrentio-catalog", id, MediaType::Movie))
+        }
+    }
+
+    struct StreamListVideo {
+        id: &'static str,
+        name: &'static str,
+        streams: Vec<StreamSource>,
+    }
+
+    #[async_trait]
+    impl VideoProvider for StreamListVideo {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn supports(&self, media_type: Option<MediaType>) -> bool {
+            media_type.is_none_or(|value| value == MediaType::Movie)
+        }
+
+        async fn search(&self, _query: &str) -> Result<Vec<MediaItem>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_episodes(&self, _media_id: &str) -> Result<Vec<ContentUnit>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_streams(&self, _episode_id: &str) -> Result<Vec<StreamSource>> {
+            Ok(self.streams.clone())
+        }
+
+        async fn get_details(&self, media_id: &str) -> Result<MediaItem> {
+            Ok(item(self.id, media_id, MediaType::Movie))
+        }
+    }
+
+    fn test_stream(url: &str, kind: crate::models::StreamKind) -> StreamSource {
+        use crate::models::StreamFormat;
+        StreamSource {
+            url: url.to_owned(),
+            quality: "1080p".to_owned(),
+            format: StreamFormat::Hls,
+            kind,
+            allow_unsandboxed: false,
+            headers: HashMap::new(),
+            subtitles: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tv_mode_ignores_torrentio_and_magnet_streams_but_keeps_them_outside_tv() {
+        use crate::models::StreamKind;
+
+        let mut registry = ProviderRegistry::new();
+        registry.register_metadata(Arc::new(WorkingMetadata));
+        registry.register_metadata(Arc::new(DiscoverMetadata));
+        registry.register_metadata(Arc::new(TorrentioMetadata));
+        registry.register_video(Arc::new(StreamListVideo {
+            id: "torrentio",
+            name: "Torrentio",
+            streams: vec![test_stream(
+                "magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+                StreamKind::Magnet,
+            )],
+        }));
+        registry.register_video(Arc::new(StreamListVideo {
+            id: "mixed-plugin",
+            name: "Mixed Plugin",
+            streams: vec![
+                test_stream("https://cdn.example/stream.m3u8", StreamKind::Hls),
+                test_stream(
+                    "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+                    StreamKind::Magnet,
+                ),
+            ],
         }));
 
-        let resolution = registry
-            .resolve_sources("anilist", "anilist:30002", None)
-            .await
-            .unwrap();
-        assert_eq!(resolution.item.media_type, MediaType::Manga);
-        assert_eq!(resolution.sources.len(), 1);
-        assert_eq!(resolution.sources[0].provider_id, "niche-manga-manhwa");
-        assert!(resolution
-            .sources
-            .iter()
-            .all(|source| source.provider_id != "wrong-video"));
+        let tv_mode = RequestOptions::default().with_tv_mode(true);
+        let normal = RequestOptions::default();
 
-        // Anime sem provedor de stream: mensagem diferencia anime de mangá e
-        // orienta abrir a leitura ou ativar provedores em Extensões.
-        let mut anime_only = ProviderRegistry::new();
-        anime_only.register_metadata(Arc::new(SoloLevelingCatalog));
-        let anime_resolution = anime_only
-            .resolve_sources("anilist", "anilist:1", None)
+        let tv_search = registry
+            .search_filtered_with_options("matrix", Some(MediaType::Movie), None, &tv_mode)
             .await
             .unwrap();
-        assert_eq!(anime_resolution.item.media_type, MediaType::Anime);
-        assert!(anime_resolution.sources.is_empty());
-        let message = anime_resolution.message.as_deref().unwrap_or_default();
-        assert!(message.contains("anime"), "{message}");
-        assert!(message.contains("mangá"), "{message}");
-        assert!(message.contains("Extensões"), "{message}");
+        assert!(tv_search.iter().all(|entry| entry.provider_id != "torrentio-catalog"));
+        assert!(tv_search.iter().any(|entry| entry.provider_id == "good"));
+
+        let normal_search = registry
+            .search_filtered_with_options("matrix", Some(MediaType::Movie), None, &normal)
+            .await
+            .unwrap();
+        assert!(normal_search
+            .iter()
+            .any(|entry| entry.provider_id == "torrentio-catalog"));
+
+        let tv_discover = registry
+            .discover_filtered(MediaType::Movie, 1, None, &tv_mode)
+            .await
+            .unwrap();
+        assert!(tv_discover
+            .iter()
+            .all(|entry| entry.provider_id != "torrentio-catalog"));
+        assert!(tv_discover.iter().any(|entry| entry.provider_id == "discoverer"));
+
+        let normal_discover = registry
+            .discover_filtered(MediaType::Movie, 1, None, &normal)
+            .await
+            .unwrap();
+        assert!(normal_discover
+            .iter()
+            .any(|entry| entry.provider_id == "torrentio-catalog"));
+
+        let tv_torrentio_streams = registry
+            .get_streams_with_options("torrentio", "unit-1", &tv_mode)
+            .await
+            .unwrap();
+        assert!(tv_torrentio_streams.is_empty());
+
+        let normal_torrentio_streams = registry
+            .get_streams_with_options("torrentio", "unit-1", &normal)
+            .await
+            .unwrap();
+        assert_eq!(normal_torrentio_streams.len(), 1);
+        assert_eq!(normal_torrentio_streams[0].kind, StreamKind::Magnet);
+
+        let tv_mixed = registry
+            .get_streams_with_options("mixed-plugin", "unit-1", &tv_mode)
+            .await
+            .unwrap();
+        assert_eq!(tv_mixed.len(), 1);
+        assert_eq!(tv_mixed[0].kind, StreamKind::Hls);
+
+        let normal_mixed = registry
+            .get_streams_with_options("mixed-plugin", "unit-1", &normal)
+            .await
+            .unwrap();
+        assert_eq!(normal_mixed.len(), 2);
     }
 }

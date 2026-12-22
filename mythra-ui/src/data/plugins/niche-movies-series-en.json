@@ -66,7 +66,8 @@
             }
           ]
         }
-      }
+      },
+      "allow_unsandboxed": true
     },
     {
       "id": "vidlink",
@@ -171,7 +172,8 @@
         }
       },
       "last_error": "DNS/Conexão recusada",
-      "note": "Teste real com DoH: vidfast.pro redireciona para vidfast.vc e falha no handshake TLS/DNS nesta rede; desativado."
+      "note": "Teste real com DoH: vidfast.pro redireciona para vidfast.vc e falha no handshake TLS/DNS nesta rede; desativado.",
+      "allow_unsandboxed": true
     },
     {
       "id": "vidsrc",
@@ -343,7 +345,8 @@
         }
       },
       "last_error": "Timeout 15s",
-      "note": "Anúncios intrusivos"
+      "note": "Anúncios intrusivos",
+      "allow_unsandboxed": true
     },
     {
       "id": "embedwave",
@@ -395,7 +398,8 @@
         }
       },
       "last_error": "DNS/Conexão recusada",
-      "note": "Teste real com DoH: embedwave.cc/embed/movie/550 falhou no handshake TLS nesta rede; timeout de validação 15s + retry 500ms aplicado; desativado."
+      "note": "Teste real com DoH: embedwave.cc/embed/movie/550 falhou no handshake TLS nesta rede; timeout de validação 15s + retry 500ms aplicado; desativado.",
+      "allow_unsandboxed": true
     },
     {
       "id": "bingeapi",
@@ -477,7 +481,8 @@
           ]
         }
       },
-      "last_error": "DNS/Conexão recusada"
+      "last_error": "DNS/Conexão recusada",
+      "allow_unsandboxed": true
     },
     {
       "id": "autoembed",
@@ -485,7 +490,7 @@
       "enabled": false,
       "mode": "embed",
       "allow_unsandboxed": true,
-      "validation_status": "validated",
+      "validation_status": "pending",
       "note": "Lentidão excessiva / domínio stellarconductornexus.com fora do ar",
       "media_types": [
         "movie",
@@ -530,7 +535,8 @@
           ]
         }
       },
-      "last_validated_at": "2026-12-17T14:45:34.376Z"
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "last_error": "Domínio fora do ar; validação anterior não se aplica."
     },
     {
       "id": "kairou",
@@ -582,7 +588,8 @@
       "last_validated_at": "2026-12-17T14:45:34.376Z",
       "headers": {
         "Referer": "https://www.kairou.space/"
-      }
+      },
+      "allow_unsandboxed": true
     }
   ]
 }

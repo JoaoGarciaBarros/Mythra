@@ -17,7 +17,7 @@ export interface ProviderMirrorOption {
 }
 
 interface SourceSelectorProps {
-  /** Ex.: "Fonte de reprodução" ou "Fonte de leitura". */
+  /** Ex.: "Fonte de reprodução". */
   label: string;
   description?: string;
   sources: SourceCandidate[];
@@ -48,8 +48,8 @@ const STATUS_LABEL: Record<ValidationStatus, string> = {
 
 const STATUS_CLASS: Record<ValidationStatus, string> = {
   validated: "border-white bg-white text-black",
-  pending: "border-white/60 bg-white/[0.04] text-white/70",
-  failed: "border-white/80 bg-white/[0.02] text-white/80",
+  pending: "border-white/60 bg-[#181818] text-white/70",
+  failed: "border-white/80 bg-[#121212] text-white/80",
 };
 
 function reliabilityRank(source: SourceCandidate): number {
@@ -95,7 +95,7 @@ function fallbackOptionsFromSources(sources: SourceCandidate[]): ProviderMirrorO
 }
 
 /**
- * Seletor manual de provedor/espelho (Catálogo → Stream/Reader).
+ * Seletor manual de provedor/espelho (Catálogo → Stream).
  *
  * Oferece "Todos (Auto)" e cada espelho detectado nos diagnósticos/fontes.
  * A escolha é enviada ao backend (`?mirror=`), que consulta apenas o espelho
@@ -134,14 +134,14 @@ export default function SourceSelector({
   return (
     <section className="panel p-4 sm:p-5" aria-label={label}>
       <div className="flex items-start gap-2.5">
-        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded border border-white/80 bg-white/10 text-white">
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded border border-white/80 bg-[#222222] text-white">
           <Layers size={17} aria-hidden="true" />
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-bold uppercase tracking-wider text-white/85">{label}</h2>
             {resolvedActiveLabel && (
-              <span className="inline-flex items-center gap-1 rounded-sm border border-white bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-black">
+              <span className="inline-flex items-center gap-1 rounded-full border border-white bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-black">
                 <Radio size={10} aria-hidden="true" />
                 Ativo: {resolvedActiveLabel}
               </span>
@@ -149,7 +149,7 @@ export default function SourceSelector({
           </div>
           <p className="mt-1 text-xs leading-relaxed text-white/55">
             {description ??
-              "Escolha \"Todos (Auto)\" ou force um provedor/espelho específico. A troca cancela requisições antigas e recarrega as fontes do provedor escolhido."}
+ "Escolha \"Todos (Auto)\" ou force um provedor/espelho específico. A troca cancela requisições antigas e recarrega as fontes do provedor escolhido."}
           </p>
         </div>
       </div>
@@ -174,10 +174,10 @@ export default function SourceSelector({
             }
           }}
           className={cn(
-            "inline-flex min-h-11 max-w-full items-center gap-2 rounded border px-3 py-2 text-left text-xs font-semibold transition focus-visible:outline-offset-2 disabled:cursor-wait disabled:opacity-60",
+ "inline-flex min-h-11 max-w-full items-center gap-2 rounded border px-3 py-2 text-left text-xs font-semibold transition focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-60",
             autoSelected
               ? "border-white bg-white text-black shadow-glow-sm"
-              : "border-white/60 bg-black/40 text-white/80 hover:border-white hover:text-white",
+              : "border-white/60 bg-[#0F0F0F] text-white/80 hover:border-white hover:text-white",
           )}
         >
           <span className="flex min-w-0 flex-col gap-0.5">
@@ -185,10 +185,10 @@ export default function SourceSelector({
               <span className="truncate">Todos (Auto)</span>
               <span
                 className={cn(
-                  "shrink-0 rounded-sm border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider",
+ "shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider",
                   autoSelected
                     ? "border-black/30 bg-black/10 text-black/70"
-                    : "border-white/60 bg-white/[0.04] text-white/70",
+                    : "border-white/60 bg-[#181818] text-white/70",
                 )}
               >
                 paralelo
@@ -196,7 +196,7 @@ export default function SourceSelector({
             </span>
             <span
               className={cn(
-                "truncate text-[10px] font-medium normal-case",
+ "truncate text-[10px] font-medium normal-case",
                 autoSelected ? "text-black/65" : "text-white/45",
               )}
             >
@@ -235,10 +235,10 @@ export default function SourceSelector({
                 }
               }}
               className={cn(
-                "inline-flex min-h-11 max-w-full items-center gap-2 rounded border px-3 py-2 text-left text-xs font-semibold transition focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50",
+ "inline-flex min-h-11 max-w-full items-center gap-2 rounded border px-3 py-2 text-left text-xs font-semibold transition focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50",
                 selected
                   ? "border-white bg-white text-black shadow-glow-sm"
-                  : "border-white/60 bg-black/40 text-white/80 hover:border-white hover:text-white",
+                  : "border-white/60 bg-[#0F0F0F] text-white/80 hover:border-white hover:text-white",
               )}
             >
               <span className="flex min-w-0 flex-col gap-0.5">
@@ -247,7 +247,7 @@ export default function SourceSelector({
                   {validationStatus && (
                     <span
                       className={cn(
-                        "shrink-0 rounded-sm border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider",
+ "shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider",
                         selected && validationStatus === "validated"
                           ? "border-black/30 bg-black/10 text-black/70"
                           : STATUS_CLASS[validationStatus] ?? STATUS_CLASS.pending,
@@ -257,7 +257,7 @@ export default function SourceSelector({
                     </span>
                   )}
                   {option.enabled === false && (
-                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-white/40 bg-white/[0.02] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-white/55">
+                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-white/40 bg-[#121212] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-white/55">
                       <PowerOff size={9} aria-hidden="true" />
                       OFF
                     </span>
@@ -265,7 +265,7 @@ export default function SourceSelector({
                 </span>
                 <span
                   className={cn(
-                    "truncate text-[10px] font-medium normal-case",
+ "truncate text-[10px] font-medium normal-case",
                     selected ? "text-black/65" : "text-white/45",
                   )}
                 >

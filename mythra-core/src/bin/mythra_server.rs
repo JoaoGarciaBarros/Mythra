@@ -45,7 +45,23 @@ async fn run() -> Result<()> {
 
     // Mesma montagem usada pelo servidor embutido no Tauri: SQLite, provedores
     // nativos, plugins persistentes, API REST e proxy HLS.
-    let app = mythra_core::server::build_router(&database_path, &plugins_directory).await?;
+    // O token também pode ser fixado em desenvolvimento via MYTHRA_SESSION_TOKEN
+    // (o frontend usa VITE_MYTHRA_TOKEN). Por padrão é aleatório por execução.
+    let session_token = std::env::var("MYTHRA_SESSION_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(mythra_core::generate_session_token);
+    let allow_private_targets = std::env::var("MYTHRA_ALLOW_PRIVATE_TARGETS")
+        .ok()
+        .is_some_and(|value| value.trim() == "1" || value.eq_ignore_ascii_case("true"));
+    let app = mythra_core::server::build_router_with_options(
+        &database_path,
+        &plugins_directory,
+        session_token.clone(),
+        allow_private_targets,
+    )
+    .await?;
 
     let listener = TcpListener::bind(&bind_address).await.map_err(|error| {
         MythraError::Config(format!(
@@ -61,7 +77,11 @@ async fn run() -> Result<()> {
         database = %database_path,
         plugins_directory = %plugins_directory,
         version = mythra_core::VERSION,
+        session_token = %session_token,
         "Mythra Core Engine ouvindo"
+    );
+    eprintln!(
+        "mythra_server: envie X-Mythra-Token: {session_token} (ou VITE_MYTHRA_TOKEN no frontend web)"
     );
 
     axum::serve(listener, app)

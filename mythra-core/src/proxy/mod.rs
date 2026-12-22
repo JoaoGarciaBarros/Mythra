@@ -1,4 +1,4 @@
-//! Proxy HTTP do Mythra para vídeo, playlists HLS e imagens de leitura.
+//! Proxy HTTP do Mythra para vídeo e playlists HLS.
 //!
 //! O proxy existe para resolver três problemas práticos de clientes locais
 //! (navegador/Tauri/WebView):

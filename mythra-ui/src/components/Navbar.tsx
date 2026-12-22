@@ -1,10 +1,29 @@
-import { Download, Heart, Home, LoaderCircle, Puzzle, Search, Wifi, WifiOff } from "lucide-react";
+import {
+  Film,
+  Heart,
+  Home,
+  LoaderCircle,
+  Search,
+  Settings,
+  Sparkles,
+  Tv,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
 import { cn } from "../lib/cn";
-import { MythraMonogram } from "./MythraLogo";
+import { MythraLogo } from "./MythraLogo";
 
-export type NavTab = "home" | "search" | "favorites" | "plugins" | "downloads";
+export type NavTab =
+  | "home"
+  | "movies"
+  | "series"
+  | "anime"
+  | "favorites"
+  | "search"
+  | "plugins"
+  | "downloads";
 export type ApiStatus = "checking" | "online" | "offline";
 
 interface NavbarProps {
@@ -23,71 +42,52 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { tab: "home", href: "#/", label: "Início", icon: Home },
-  { tab: "search", href: "#/search", label: "Buscar", icon: Search },
-  { tab: "downloads", href: "#/downloads", label: "Downloads", icon: Download },
+  { tab: "movies", href: "#/search?type=movie", label: "Filmes", icon: Film },
+  { tab: "series", href: "#/search?type=series", label: "Séries", icon: Tv },
+  { tab: "anime", href: "#/search?type=anime", label: "Animes", icon: Sparkles },
   { tab: "favorites", href: "#/favorites", label: "Favoritos", icon: Heart },
-  { tab: "plugins", href: "#/plugins", label: "Extensões", icon: Puzzle },
+  { tab: "search", href: "#/search", label: "Buscar", icon: Search },
 ];
 
-const STATUS_META: Record<
-  ApiStatus,
-  { label: string; dotClass: string; containerClass: string; icon: LucideIcon }
-> = {
-  checking: {
-    label: "Verificando API",
-    dotClass: "bg-white/60 animate-pulse",
-    containerClass: "border-white/80 bg-black/80 backdrop-blur-sm text-white/80",
-    icon: LoaderCircle,
-  },
-  online: {
-    label: "API online",
-    dotClass: "bg-white",
-    containerClass: "border-white/80 bg-black/80 backdrop-blur-sm text-white",
-    icon: Wifi,
-  },
-  offline: {
-    label: "API offline",
-    dotClass: "bg-white/40",
-    containerClass: "border-white/80 bg-black/80 backdrop-blur-sm text-white/65",
-    icon: WifiOff,
-  },
-};
+const NAV_ITEM_BASE =
+ "inline-flex h-10 items-center gap-1.5 rounded-full border border-white px-3 text-[10px] font-medium uppercase tracking-wide transition xl:px-4 xl:text-xs";
 
 /**
- * Cabeçalho fixo (desktop) + navegação inferior fixa (mobile).
- *
- * No mobile, os quatro destinos principais ficam em uma barra inferior com áreas
- * de toque de 56px, padrão confortável para WebViews/APK. No desktop, a mesma
- * navegação aparece em pills no topo.
+ * Cabeçalho em 3 blocos sobre preto puro: marca à esquerda, navegação em pills
+ * no centro e ações (indicador API + Configurações) à direita. A aba ativa usa
+ * o estilo invertido (fundo branco/texto preto) e as inativas ficam pretas com
+ * borda e texto brancos. Em telas menores a navegação migra para a barra
+ * inferior fixa.
  */
 export default function Navbar({ activeTab, apiStatus, apiVersion, apiError }: NavbarProps) {
-  const status = STATUS_META[apiStatus];
-  const StatusIcon = status.icon;
   const statusTitle =
     apiStatus === "online"
       ? `Backend conectado${apiVersion ? ` · mythra-core v${apiVersion}` : ""}`
       : apiStatus === "checking"
-        ? "Verificando /api/health..."
+        ? "Verificando /api/health…"
         : apiError?.trim()
           ? `Backend indisponível — ${apiError.trim()}`
           : "Backend indisponível — inicie o mythra_server na porta 8787";
 
   return (
     <>
-      <header className="app-header fixed inset-x-0 top-0 z-50 border-b border-white/80 bg-black/80 backdrop-blur-sm">
-        <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-2 px-3 min-[380px]:gap-3 sm:px-6 lg:px-10">
+      <header className="app-header fixed inset-x-0 top-0 z-50 border-b border-white/25 bg-[#0A0A0A]">
+        <div className="mx-auto flex h-[var(--header-height)] max-w-[1700px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-10">
           <a
             href="#/"
-            className="group flex min-h-11 min-w-0 shrink items-center gap-2 rounded border border-white/40 px-2 py-1.5 opacity-100 transition duration-200 hover:border-white/80 hover:opacity-[0.85] focus-visible:border-white/80 focus-visible:opacity-[0.85]"
-            aria-label="Mythra - ir para o início"
+            className="group flex shrink-0 items-center gap-2.5 bg-transparent focus-visible:outline-offset-4"
+            aria-label="Mythra — ir para o início"
           >
-            <MythraMonogram className="h-7 w-7 shrink-0 text-white" />
-            <span className="truncate text-base font-semibold uppercase tracking-widest text-white min-[380px]:text-lg">
+            <MythraLogo className="h-8 w-auto sm:h-11" />
+            <span className="text-lg font-normal uppercase tracking-[0.16em] text-white sm:text-2xl">
               MYTHRA
             </span>
           </a>
 
-          <nav aria-label="Navegação principal" className="hidden items-center gap-1 md:flex">
+          <nav
+            aria-label="Navegação principal"
+            className="hidden min-w-0 items-center justify-center gap-1.5 min-[1150px]:flex xl:gap-2"
+          >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.tab;
@@ -97,57 +97,56 @@ export default function Navbar({ activeTab, apiStatus, apiVersion, apiError }: N
                   href={item.href}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "flex min-h-11 items-center gap-1.5 rounded-sm px-2.5 py-2 text-xs font-medium transition lg:gap-2 lg:px-4 lg:text-sm",
+                    NAV_ITEM_BASE,
                     active
-                      ? "bg-white text-black ring-1 ring-inset ring-white"
-                      : "text-white/65 hover:bg-white/[0.05] hover:text-white",
+                      ? "bg-white text-black hover:bg-white/90"
+                      : "bg-[#0D0D0D] text-white hover:bg-white hover:text-black",
                   )}
                 >
-                  <Icon size={16} strokeWidth={2.1} aria-hidden="true" />
+                  <Icon size={13} strokeWidth={active ? 2.2 : 1.8} aria-hidden="true" />
                   {item.label}
                 </a>
               );
             })}
           </nav>
 
-          <div
-            className={cn(
-              "flex min-h-11 shrink-0 items-center gap-1.5 rounded-sm border px-2 py-1 text-[11px] font-semibold sm:gap-2 sm:px-3",
-              status.containerClass,
-            )}
-            title={statusTitle}
-            role="status"
-            aria-live="polite"
-          >
-            {apiStatus === "checking" ? (
-              <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
-            ) : (
-              <StatusIcon size={14} className="hidden sm:block" aria-hidden="true" />
-            )}
-            <span className="hidden sm:inline">{status.label}</span>
-            <span className="sm:hidden">
-              {apiStatus === "online" ? "Online" : apiStatus === "offline" ? "Offline" : "..."}
-            </span>
-            <span
-              className={cn("h-1.5 w-1.5 shrink-0 rounded-full", status.dotClass)}
-              aria-hidden="true"
-            />
+          <div className="flex shrink-0 items-center gap-2">
+            {/* Indicador estático de status: não é botão/link e não tem ação. */}
+            <div
+              role="status"
+              aria-label={statusTitle}
+              title={statusTitle}
+              className="flex h-11 w-11 shrink-0 cursor-default select-none flex-col items-center justify-center gap-0.5 rounded-full border border-white bg-[#0D0D0D]"
+            >
+              {apiStatus === "checking" ? (
+                <LoaderCircle size={15} className="animate-spin text-white" aria-hidden="true" />
+              ) : apiStatus === "online" ? (
+                <Wifi size={15} strokeWidth={2.2} className="text-green-500" aria-hidden="true" />
+              ) : (
+                <WifiOff size={15} strokeWidth={2.2} className="text-red-500" aria-hidden="true" />
+              )}
+              <span className="text-[8px] font-bold uppercase leading-none tracking-wider text-white">
+                API
+              </span>
+            </div>
+            <a
+              href="#/plugins"
+              aria-label="Configurações e Extensões"
+              title="Configurações e Extensões"
+              className="inline-flex h-10 items-center gap-1.5 rounded-full border border-white bg-[#0D0D0D] px-3 text-[10px] font-semibold uppercase tracking-wider text-white transition hover:bg-white hover:text-black sm:px-3.5 sm:text-[11px]"
+            >
+              <Settings size={14} aria-hidden="true" />
+              <span className="hidden sm:inline">Configurações</span>
+            </a>
           </div>
         </div>
       </header>
 
       <nav
         aria-label="Navegação principal mobile"
-        className="app-bottom-nav fixed inset-x-0 bottom-0 z-50 border-t border-white/80 bg-black/80 backdrop-blur-sm md:hidden"
+        className="app-bottom-nav fixed inset-x-0 bottom-0 z-50 border-t border-white/25 bg-[#0A0A0A] min-[1150px]:hidden"
       >
-        <div className="relative mx-auto flex h-16 max-w-lg items-stretch justify-around px-1 sm:px-2">
-          {/* Monograma 'M' como crista discreta no centro da barra inferior */}
-          <span
-            className="pointer-events-none absolute left-1/2 top-1/2 z-0 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center text-white/35"
-            aria-hidden="true"
-          >
-            <MythraMonogram className="h-6 w-6" strokeWidth={2.8} />
-          </span>
+        <div className="mx-auto flex h-[4.25rem] max-w-xl items-stretch justify-around gap-0.5 px-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.tab;
@@ -157,25 +156,14 @@ export default function Navbar({ activeTab, apiStatus, apiVersion, apiError }: N
                 href={item.href}
                 aria-current={active ? "page" : undefined}
                 className={cn(
-                  "relative z-10 flex min-h-14 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded px-1 text-[11px] font-semibold transition",
-                  active ? "text-white" : "text-white/50 active:text-white/85",
+ "my-1.5 flex min-h-12 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-full px-0.5 text-[9px] font-medium uppercase tracking-wide transition",
+                  active
+                    ? "bg-white text-black"
+                    : "text-white/65 hover:text-white active:text-white",
                 )}
               >
-                {active && (
-                  <span
-                    className="absolute top-0 h-0.5 w-8 rounded-sm bg-white"
-                    aria-hidden="true"
-                  />
-                )}
-                <span
-                  className={cn(
-                    "flex h-8 w-12 items-center justify-center rounded-sm transition",
-                    active ? "bg-white text-black" : "bg-transparent",
-                  )}
-                >
-                  <Icon size={20} strokeWidth={active ? 2.3 : 1.9} aria-hidden="true" />
-                </span>
-                {item.label}
+                <Icon size={17} strokeWidth={active ? 2.2 : 1.7} aria-hidden="true" />
+                <span className="truncate">{item.label}</span>
               </a>
             );
           })}

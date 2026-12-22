@@ -2,6 +2,12 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 interface TauriWindow extends Window {
   __TAURI_INTERNALS__?: unknown;
+  MythraAndroidDownloads?: AndroidDownloadsBridge;
+  __MYTHRA_ANDROID_DOWNLOADS__?: AndroidDownloadsBridge;
+}
+
+interface AndroidDownloadsBridge {
+  exportToDownloads?: (filePath: string, displayName: string, mimeType: string) => void;
 }
 
 /** `true` quando a UI está rodando dentro do shell Tauri (desktop/Android). */
@@ -12,14 +18,72 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+export function isAndroidDevice(): boolean {
+  return typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+}
+
+export function isDesktopTauriRuntime(): boolean {
+  return (
+    isTauriRuntime() &&
+    typeof navigator !== "undefined" &&
+    !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  );
+}
+
 /** Abre no gerenciador de arquivos do sistema a pasta que contém `filePath`. */
 export async function openDownloadFolderInSystem(filePath: string): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error(
-      "Abrir pasta no sistema está disponível apenas no aplicativo Mythra para desktop/Android.",
+      "Abrir pasta no sistema está disponível apenas no aplicativo Mythra para desktop.",
     );
   }
+  if (isAndroidDevice()) {
+    throw new Error("Abrir pasta não é suportado no Android; use Salvar em Downloads.");
+  }
   await invoke("open_download_folder", { path: filePath });
+}
+
+/** Abre o seletor nativo de pasta no Desktop (retorna `null` se cancelado). */
+export async function pickDownloadFolder(): Promise<string | null> {
+  if (!isDesktopTauriRuntime()) {
+    return null;
+  }
+  const selected = await invoke<string | null>("pick_download_folder");
+  const trimmed = selected?.trim() ?? "";
+  return trimmed ? trimmed : null;
+}
+
+function getAndroidDownloadsBridge(): AndroidDownloadsBridge | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const candidate = window as TauriWindow;
+  const bridge =
+    candidate.MythraAndroidDownloads ?? candidate.__MYTHRA_ANDROID_DOWNLOADS__;
+  return bridge && typeof bridge.exportToDownloads === "function" ? bridge : null;
+}
+
+export function isAndroidDownloadsExportAvailable(): boolean {
+  return getAndroidDownloadsBridge() !== null;
+}
+
+/** Exporta um arquivo interno do app para Downloads/Mythra via MediaStore/SAF. */
+export function exportDownloadToPublicDownloads(
+  filePath: string,
+  displayName: string,
+  mimeType: string,
+): boolean {
+  const bridge = getAndroidDownloadsBridge();
+  if (!bridge || typeof bridge.exportToDownloads !== "function") {
+    return false;
+  }
+  try {
+    bridge.exportToDownloads(filePath, displayName, mimeType);
+    return true;
+  } catch (error) {
+    console.warn("Mythra: falha ao solicitar exportação para Downloads", error);
+    return false;
+  }
 }
 
 /** Abre um player/embed em WebviewWindow nativa controlada (sem sandbox). */

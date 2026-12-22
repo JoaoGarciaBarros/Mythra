@@ -1,12 +1,12 @@
 //! Executor dinâmico de plugins: interpreta um [`PluginManifest`] e implementa
-//! `MetadataProvider`, `VideoProvider` e `ReadingProvider` sem recompilar.
+//! `MetadataProvider` e `VideoProvider` sem recompilar.
 //!
 //! Cada chamada de trait vira uma requisição HTTP declarativa (template de URL,
 //! método GET/POST e headers padrão do manifesto) seguida da extração dos
 //! registros via `json_path` ou `html_css`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,7 +16,6 @@ use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE};
 use reqwest::{Client, Method};
 use scraper::{ElementRef, Html, Selector};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
@@ -28,175 +27,13 @@ use super::manifest::{
 use crate::circuit_breaker::{self, FailureKind};
 use crate::error::{MythraError, Result};
 use crate::models::{
-    language_english_name, language_iso639_2, language_matches, language_short_code,
-    normalize_language_code, ContentUnit, MediaItem, MediaType, MirrorDiagnostic, PageSource,
-    StreamFormat, StreamKind, StreamSource,
+    is_torrent_or_magnet_stream, is_torrentio_label, language_matches, language_short_code,
+    normalize_language_code, ContentUnit, MediaItem, MediaType, MirrorDiagnostic, StreamFormat,
+    StreamKind, StreamSource,
 };
-use crate::storage::StorageRepository;
-use crate::traits::{
-    DirectUnitContext, MetadataProvider, ReadingProvider, RequestOptions, VideoProvider,
-};
+use crate::traits::{DirectUnitContext, MetadataProvider, RequestOptions, VideoProvider};
 use crate::webview::{self, WebViewFallbackRequest, WebViewFallbackResult};
 use crate::BROWSER_USER_AGENT;
-
-const GOOGLE_BOOKS_API_KEY_ENV: [&str; 2] = ["GOOGLE_BOOKS_API_KEY", "GOOGLE_API_KEY"];
-const GOOGLE_BOOKS_BACKOFF_BASE_MS: u64 = 200;
-const GOOGLE_BOOKS_BACKOFF_MAX_MS: u64 = 2_000;
-const GOOGLE_BOOKS_MAX_ATTEMPTS: u32 = 4;
-const GOOGLE_BOOKS_CACHE_TTL_SECS: i64 = 6 * 60 * 60;
-
-static GOOGLE_BOOKS_API_KEY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-static MEMORY_SEARCH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
-
-fn memory_search_cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
-    MEMORY_SEARCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn google_books_backoff_ms(attempt: u32) -> u64 {
-    let factor = 1u64.checked_shl(attempt.min(5)).unwrap_or(32);
-    GOOGLE_BOOKS_BACKOFF_BASE_MS
-        .saturating_mul(factor)
-        .min(GOOGLE_BOOKS_BACKOFF_MAX_MS)
-}
-
-fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
-    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
-    if let Ok(seconds) = raw.parse::<f64>() {
-        if seconds.is_finite() && seconds >= 0.0 {
-            return Some(((seconds * 1000.0) as u64).min(GOOGLE_BOOKS_BACKOFF_MAX_MS));
-        }
-    }
-    None
-}
-
-fn mirror_is_google_books(mirror: &MirrorConfig) -> bool {
-    if mirror.id.eq_ignore_ascii_case("google-books") {
-        return true;
-    }
-    mirror
-        .specs_for(PluginAction::Search)
-        .iter()
-        .filter_map(|spec| Url::parse(spec.url_template.trim()).ok())
-        .any(|url| is_google_books_url(&url))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedFetchResult {
-    records: Vec<HashMap<String, String>>,
-    base_url: String,
-    raw_body: String,
-    headers: HashMap<String, String>,
-    mirror_mode: MirrorMode,
-    mirror_id: Option<String>,
-    cached_at: i64,
-}
-
-fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn is_free_book_doc(doc: &Value) -> Option<bool> {
-    let has_fulltext = doc.get("has_fulltext").and_then(Value::as_bool);
-    let public_scan = doc.get("public_scan_b").and_then(Value::as_bool);
-    let ebook_access = doc.get("ebook_access").and_then(Value::as_str);
-    if has_fulltext.is_none() && public_scan.is_none() && ebook_access.is_none() {
-        return None;
-    }
-    if has_fulltext == Some(true)
-        || public_scan == Some(true)
-        || ebook_access.is_some_and(|access| access.eq_ignore_ascii_case("public"))
-    {
-        Some(true)
-    } else {
-        Some(false)
-    }
-}
-
-/// Filtra resultados de Open Library/Archive que exigem empréstimo/login,
-/// preservando os de leitura livre e colocando-os primeiro. Respostas sem os
-/// campos de acesso (mocks/APIs mínimas) são preservadas por compatibilidade.
-fn filter_book_search_body(body: &[u8]) -> Vec<u8> {
-    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
-        return body.to_vec();
-    };
-    let pointer = if value.pointer("/response/docs").is_some() {
-        "/response/docs"
-    } else if value.pointer("/docs").is_some() {
-        "/docs"
-    } else {
-        return body.to_vec();
-    };
-    let has_access_fields = value
-        .pointer(pointer)
-        .and_then(Value::as_array)
-        .is_some_and(|docs| {
-            docs.iter().any(|doc| {
-                doc.get("has_fulltext").is_some()
-                    || doc.get("public_scan_b").is_some()
-                    || doc.get("ebook_access").is_some()
-            })
-        });
-    if !has_access_fields {
-        return body.to_vec();
-    }
-    let Some(docs) = value.pointer_mut(pointer).and_then(Value::as_array_mut) else {
-        return body.to_vec();
-    };
-    let mut free = Vec::new();
-    let mut unknown = Vec::new();
-    for doc in docs.drain(..) {
-        match is_free_book_doc(&doc) {
-            Some(true) => free.push(doc),
-            Some(false) => {}
-            None => unknown.push(doc),
-        }
-    }
-    free.extend(unknown);
-    *docs = free;
-    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
-}
-
-fn google_books_key_slot() -> &'static RwLock<Option<String>> {
-    GOOGLE_BOOKS_API_KEY.get_or_init(|| RwLock::new(None))
-}
-
-/// Configura a API key do Google Books em runtime (salva no SQLite/settings ou
-/// variáveis de ambiente). `None`/vazio remove a chave.
-pub fn set_google_books_api_key(value: Option<&str>) {
-    let normalized = value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    if let Ok(mut guard) = google_books_key_slot().write() {
-        *guard = normalized;
-    }
-}
-
-fn google_books_api_key() -> Option<String> {
-    if let Ok(guard) = google_books_key_slot().read() {
-        if let Some(value) = guard.as_ref().filter(|value| !value.trim().is_empty()) {
-            return Some(value.clone());
-        }
-    }
-    for key in GOOGLE_BOOKS_API_KEY_ENV {
-        if let Ok(value) = std::env::var(key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn is_google_books_url(url: &Url) -> bool {
-    url.host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("www.googleapis.com"))
-        && url.path().contains("/books/v1/")
-}
 
 const MAX_PLUGIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_SNIPPET_BYTES: usize = 16 * 1024;
@@ -208,8 +45,8 @@ const EMBED_FETCH_TIMEOUT_MS: u64 = 8_000;
 /// manifesto pode encurtar o timeout, mas nunca alongá-lo além destes tetos.
 const SEARCH_TIMEOUT_CAP_MS: u64 = 5_000;
 const METADATA_TIMEOUT_CAP_MS: u64 = 5_000;
-const CHAPTERS_PAGES_TIMEOUT_CAP_MS: u64 = 6_000;
-const STREAMS_TIMEOUT_CAP_MS: u64 = 8_000;
+const STREAMS_TIMEOUT_CAP_MS: u64 = 20_000;
+const STREAMS_TOTAL_TIMEOUT_MS: u64 = 45_000;
 /// Janela curta para agregar espelhos saudáveis que já estão quase prontos
 /// quando o primeiro resultado válido chega; espelhos lentos/travados são
 /// cancelados sem bloquear a resposta.
@@ -224,9 +61,6 @@ fn effective_action_timeout_ms(action: PluginAction, configured_ms: u64) -> u64 
     match action {
         PluginAction::Search => configured.min(SEARCH_TIMEOUT_CAP_MS),
         PluginAction::Details | PluginAction::Episodes => configured.min(METADATA_TIMEOUT_CAP_MS),
-        PluginAction::Chapters | PluginAction::Pages => {
-            configured.min(CHAPTERS_PAGES_TIMEOUT_CAP_MS)
-        }
         PluginAction::Streams => configured.min(STREAMS_TIMEOUT_CAP_MS),
     }
 }
@@ -252,7 +86,9 @@ fn effective_action_timeout_ms_for(
 }
 
 fn is_year_token(token: &str) -> bool {
-    let tail_clean = token.trim_end_matches(['.', ')', ']', ',', ';', '!', '?']);
+    let tail_clean = token
+        .trim_start_matches(['(', '['])
+        .trim_end_matches(['.', ')', ']', ',', ';', '!', '?']);
     tail_clean.len() == 4
         && (tail_clean.starts_with("19") || tail_clean.starts_with("20"))
         && tail_clean
@@ -261,7 +97,7 @@ fn is_year_token(token: &str) -> bool {
 }
 
 /// Higieniza títulos/consultas para todas as buscas (filmes, séries, animes,
-/// mangás, manhwas e livros): normaliza aspas tipográficas, remove caracteres
+/// Higieniza títulos/consultas para todas as buscas (filmes, séries e animes):
 /// que quebram URLs de busca, descarta ano final (`\s+(19|20)\d{2}$`) e colapsa
 /// espaços extras.
 ///
@@ -297,25 +133,17 @@ pub fn normalize_search_query(query: &str) -> String {
     let mut tokens: Vec<&str> = sanitized.split_whitespace().collect();
     if tokens.len() > 1 {
         if let Some(last) = tokens.last().copied() {
-            if is_year_token(last) {
+            // Só remove ano quando o usuário o isolou em parênteses/colchetes;
+            // anos que fazem parte do título (Blade Runner 2049, Wonder Woman
+            // 1984, Death Note 2017) são preservados.
+            let parenthesized = (last.starts_with('(') && last.ends_with(')'))
+                || (last.starts_with('[') && last.ends_with(']'));
+            if parenthesized && is_year_token(last) {
                 tokens.pop();
             }
         }
     }
     tokens.join(" ")
-}
-
-/// Compatibilidade com o nome anterior (usado pela ponte AniList → Mangá).
-/// Mantém o comportamento histórico de descartar uma consulta composta apenas
-/// por um ano (ex.: `"1999"` → `""`).
-pub fn normalize_manga_search_query(query: &str) -> String {
-    let normalized = normalize_search_query(query);
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
-    if tokens.len() == 1 && is_year_token(tokens[0]) {
-        String::new()
-    } else {
-        normalized
-    }
 }
 
 /// Manifestos conhecidos por plugin (atualizados a cada `DynamicPluginProvider::new`).
@@ -340,8 +168,6 @@ fn action_from_str(action: &str) -> Option<PluginAction> {
         "details" => Some(PluginAction::Details),
         "episodes" => Some(PluginAction::Episodes),
         "streams" => Some(PluginAction::Streams),
-        "chapters" => Some(PluginAction::Chapters),
-        "pages" => Some(PluginAction::Pages),
         _ => None,
     }
 }
@@ -367,8 +193,16 @@ fn diagnostic_reason(error: &MythraError) -> String {
     }
 }
 
-fn store_diagnostics(plugin_id: &str, action: PluginAction, diagnostics: &[MirrorDiagnostic]) {
-    let key = format!("{plugin_id}|{}", action.as_str());
+fn store_diagnostics(
+    plugin_id: &str,
+    action: PluginAction,
+    request_id: Option<&str>,
+    diagnostics: &[MirrorDiagnostic],
+) {
+    let key = match request_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(id) => format!("{plugin_id}|{}|{id}", action.as_str()),
+        None => format!("{plugin_id}|{}", action.as_str()),
+    };
     let mut guard = last_diagnostics_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -384,6 +218,37 @@ pub fn last_diagnostics(plugin_id: &str, action: &str) -> Vec<MirrorDiagnostic> 
         .get(&key)
         .cloned()
         .unwrap_or_default()
+}
+
+/// Diagnóstico isolado de uma requisição específica.
+pub fn last_diagnostics_for(
+    plugin_id: &str,
+    action: &str,
+    request_id: &str,
+) -> Vec<MirrorDiagnostic> {
+    let key = format!(
+        "{plugin_id}|{}|{}",
+        action.trim().to_ascii_lowercase(),
+        request_id.trim()
+    );
+    last_diagnostics_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Remove manifesto e diagnósticos conhecidos de um plugin desinstalado.
+pub fn forget_plugin(plugin_id: &str) {
+    known_manifests()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(plugin_id);
+    last_diagnostics_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|key, _| !key.starts_with(&format!("{plugin_id}|")));
 }
 
 /// Estado dos espelhos de uma ação segundo o manifesto atual do plugin.
@@ -406,16 +271,17 @@ pub fn action_mirror_state(
     action: &str,
     media_type: Option<MediaType>,
 ) -> ActionMirrorState {
-    action_mirror_state_for(plugin_id, action, media_type, None)
+    action_mirror_state_for(plugin_id, action, media_type, None, false)
 }
 
 /// Igual a [`action_mirror_state`], mas prioriza/força um espelho escolhido
-/// manualmente pelo usuário.
+/// manualmente pelo usuário e respeita o bloqueio do Torrentio no Modo TV.
 pub fn action_mirror_state_for(
     plugin_id: &str,
     action: &str,
     media_type: Option<MediaType>,
     preferred_mirror: Option<&str>,
+    tv_mode: bool,
 ) -> ActionMirrorState {
     let Some(parsed_action) = action_from_str(action) else {
         return ActionMirrorState::default();
@@ -441,6 +307,10 @@ pub fn action_mirror_state_for(
         .iter()
         .filter(|mirror| mirror.declares_action(parsed_action))
         .filter(|mirror| mirror.supports_media_type(media_type))
+        .filter(|mirror| {
+            !(tv_mode
+                && (is_torrentio_label(&mirror.id) || is_torrentio_label(&mirror.name)))
+        })
         .collect();
     let requested = preferred_mirror
         .map(str::trim)
@@ -524,12 +394,22 @@ pub fn diagnostics_for(
     plugin_id: &str,
     action: &str,
     media_type: Option<MediaType>,
+    tv_mode: bool,
 ) -> Vec<MirrorDiagnostic> {
     let real = last_diagnostics(plugin_id, action);
     if !real.is_empty() {
+        if tv_mode {
+            return real
+                .into_iter()
+                .filter(|diagnostic| {
+                    !is_torrentio_label(&diagnostic.mirror_id)
+                        && !is_torrentio_label(&diagnostic.mirror_name)
+                })
+                .collect();
+        }
         return real;
     }
-    action_mirror_state(plugin_id, action, media_type).diagnostics
+    action_mirror_state_for(plugin_id, action, media_type, None, tv_mode).diagnostics
 }
 
 /// Provedor dinâmico construído a partir de um manifesto JSON.
@@ -541,8 +421,6 @@ pub struct DynamicPluginProvider {
     manifest: Arc<PluginManifest>,
     client: Client,
     state: Arc<Mutex<RuntimeState>>,
-    storage: Option<Arc<dyn StorageRepository>>,
-    google_books_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -550,9 +428,6 @@ struct ExternalIds {
     imdb_id: Option<String>,
     tmdb_id: Option<String>,
     anilist_id: Option<String>,
-    ia_id: Option<String>,
-    openlibrary_id: Option<String>,
-    libgen_id: Option<String>,
 }
 
 impl ExternalIds {
@@ -570,13 +445,6 @@ impl ExternalIds {
                 "anilist" | "anilist_id" | "anilistid" => {
                     result.anilist_id = Some(value.to_owned())
                 }
-                "ia" | "ia_id" | "archive" | "archive_id" | "archiveorg" => {
-                    result.ia_id = Some(value.to_owned())
-                }
-                "openlibrary" | "open_library" | "openlibrary_id" => {
-                    result.openlibrary_id = Some(value.to_owned())
-                }
-                "libgen" | "libgen_id" | "md5" => result.libgen_id = Some(value.to_owned()),
                 _ => {}
             }
         }
@@ -629,9 +497,6 @@ impl ExternalIds {
         if self.anilist_id.is_none() {
             self.anilist_id = extract_anilist_id(&lower);
         }
-        if self.ia_id.is_none() {
-            self.ia_id = extract_ia_id(trimmed);
-        }
     }
 
     fn fill_missing_from(&mut self, other: &Self) {
@@ -643,15 +508,6 @@ impl ExternalIds {
         }
         if self.anilist_id.is_none() {
             self.anilist_id = other.anilist_id.clone();
-        }
-        if self.ia_id.is_none() {
-            self.ia_id = other.ia_id.clone();
-        }
-        if self.openlibrary_id.is_none() {
-            self.openlibrary_id = other.openlibrary_id.clone();
-        }
-        if self.libgen_id.is_none() {
-            self.libgen_id = other.libgen_id.clone();
         }
     }
 }
@@ -741,33 +597,6 @@ fn extract_tmdb_id(lower: &str) -> Option<String> {
     None
 }
 
-fn extract_ia_id(raw: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    if let Some(relative) = lower.find("archive.org/details/") {
-        let rest = &raw[relative + "archive.org/details/".len()..];
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .collect();
-        if !id.is_empty() {
-            return Some(id);
-        }
-    }
-    for prefix in ["ia:", "ia/", "ia-", "archive:", "archive/"] {
-        if lower.starts_with(prefix) {
-            let original_rest = &raw[prefix.len()..];
-            let id: String = original_rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                .collect();
-            if !id.is_empty() {
-                return Some(id);
-            }
-        }
-    }
-    None
-}
-
 fn parse_season_episode_from_text(text: &str) -> (Option<u32>, Option<f32>) {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -847,9 +676,10 @@ struct RuntimeContext {
     title: Option<String>,
     alternative_titles: Vec<String>,
     year: Option<u32>,
-    /// Espelho que produziu este item (usado para rotear capítulos/páginas de
-    /// livros e mangás somente ao espelho de origem).
-    origin_mirror: Option<String>,
+    romaji_title: Option<String>,
+    native_title: Option<String>,
+    episodes_count: Option<u32>,
+    format: Option<String>,
 }
 
 impl RuntimeContext {
@@ -872,7 +702,10 @@ impl RuntimeContext {
             title: Some(item.title.clone()),
             alternative_titles: item.alternative_titles.clone(),
             year: item.year,
-            origin_mirror: None,
+            romaji_title: item.romaji_title.clone(),
+            native_title: item.native_title.clone(),
+            episodes_count: item.episodes_count,
+            format: item.format.clone(),
         }
     }
 
@@ -903,15 +736,27 @@ impl RuntimeContext {
         if catalog.media_type.is_some() {
             self.media_type = catalog.media_type;
         }
+        if catalog.romaji_title.is_some() {
+            self.romaji_title = catalog.romaji_title;
+        }
+        if catalog.native_title.is_some() {
+            self.native_title = catalog.native_title;
+        }
+        if catalog.episodes_count.is_some() {
+            self.episodes_count = catalog.episodes_count;
+        }
+        if catalog.format.is_some() {
+            self.format = catalog.format;
+        }
     }
 }
 
 #[derive(Default)]
 struct RuntimeState {
-    /// mídias mapeadas em `search`/`details`: id -> contexto (IDs externos e tipo)
+    /// mídias mapeadas em search/details: id -> contexto (IDs externos e tipo)
     media: HashMap<String, RuntimeContext>,
-    /// unidades geradas em `episodes`/`chapters`: id -> contexto + temporada/ep.
-    units: HashMap<String, RuntimeContext>,
+    /// unidades geradas em episodes: (media_id, unit_id) -> contexto.
+    units: HashMap<(String, String), RuntimeContext>,
 }
 
 /// Registra/atualiza o manifesto conhecido de um plugin (usado pelo
@@ -932,26 +777,7 @@ impl DynamicPluginProvider {
             manifest: Arc::new(manifest),
             client,
             state: Arc::new(Mutex::new(RuntimeState::default())),
-            storage: None,
-            google_books_api_key: None,
         })
-    }
-
-    /// Injeta o repositório local (usado para cache SQLite de buscas, como
-    /// Google Books).
-    pub fn with_storage(mut self, storage: Option<Arc<dyn StorageRepository>>) -> Self {
-        self.storage = storage;
-        self
-    }
-
-    /// Define uma API key explícita do Google Books para este executor
-    /// (sobrepõe a configuração global/ambiente).
-    pub fn with_google_books_api_key(mut self, key: Option<&str>) -> Self {
-        self.google_books_api_key = key
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        self
     }
 
     /// Executor isolado (ex.: validação de um único espelho) que **não**
@@ -962,8 +788,6 @@ impl DynamicPluginProvider {
             manifest: Arc::new(manifest),
             client,
             state: Arc::new(Mutex::new(RuntimeState::default())),
-            storage: None,
-            google_books_api_key: None,
         })
     }
 
@@ -976,57 +800,6 @@ impl DynamicPluginProvider {
         self.client.clone()
     }
 
-    async fn load_search_cache(&self, key: &str) -> Option<FetchResult> {
-        let payload = match &self.storage {
-            Some(storage) => storage.get_search_cache(key).await.ok().flatten(),
-            None => memory_search_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(key)
-                .map(|(_, payload)| payload.clone()),
-        }?;
-        let cached = serde_json::from_str::<CachedFetchResult>(&payload).ok()?;
-        if unix_now_secs().saturating_sub(cached.cached_at) > GOOGLE_BOOKS_CACHE_TTL_SECS {
-            return None;
-        }
-        let base_url = Url::parse(&cached.base_url).ok()?;
-        Some(FetchResult {
-            records: cached.records,
-            base_url,
-            raw_body: cached.raw_body,
-            headers: cached.headers,
-            mirror_mode: cached.mirror_mode,
-            mirror_id: cached.mirror_id,
-        })
-    }
-
-    async fn store_search_cache(&self, key: &str, result: &FetchResult) {
-        let Ok(payload) = serde_json::to_string(&CachedFetchResult {
-            records: result.records.clone(),
-            base_url: result.base_url.to_string(),
-            raw_body: result.raw_body.clone(),
-            headers: result.headers.clone(),
-            mirror_mode: result.mirror_mode,
-            mirror_id: result.mirror_id.clone(),
-            cached_at: unix_now_secs(),
-        }) else {
-            return;
-        };
-        match &self.storage {
-            Some(storage) => {
-                if let Err(error) = storage.set_search_cache(key, &payload).await {
-                    tracing::debug!(%error, "não foi possível gravar cache de busca no SQLite");
-                }
-            }
-            None => {
-                memory_search_cache()
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(key.to_owned(), (Instant::now(), payload));
-            }
-        }
-    }
-
     fn lock_state(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
         self.state
             .lock()
@@ -1035,7 +808,22 @@ impl DynamicPluginProvider {
 
     fn cached_context(&self, id: &str) -> Option<RuntimeContext> {
         let state = self.lock_state();
-        state.units.get(id).or_else(|| state.media.get(id)).cloned()
+        if let Some(context) = state.media.get(id) {
+            return Some(context.clone());
+        }
+        let mut matches = state
+            .units
+            .iter()
+            .filter(|((_, unit_id), _)| unit_id == id)
+            .map(|(_, context)| context);
+        let first = matches.next()?.clone();
+        // Se o mesmo ID de unidade existir em mídias diferentes, evita usar o
+        // contexto errado; o chamador deve resolver pela mídia canônica.
+        if matches.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
     }
 
     fn context_for_id(&self, id: &str) -> RuntimeContext {
@@ -1059,20 +847,26 @@ impl DynamicPluginProvider {
         }
         let mut state = self.lock_state();
         if state.media.len() > 2048 {
-            state.media.clear();
+            if let Some(oldest) = state.media.keys().next().cloned() {
+                state.media.remove(&oldest);
+            }
         }
         state.media.insert(id.trim().to_owned(), context);
     }
 
-    fn remember_unit(&self, id: &str, context: RuntimeContext) {
+    fn remember_unit(&self, media_id: &str, id: &str, context: RuntimeContext) {
         if id.trim().is_empty() {
             return;
         }
         let mut state = self.lock_state();
         if state.units.len() > 4096 {
-            state.units.clear();
+            if let Some(oldest) = state.units.keys().next().cloned() {
+                state.units.remove(&oldest);
+            }
         }
-        state.units.insert(id.trim().to_owned(), context);
+        state
+            .units
+            .insert((media_id.trim().to_owned(), id.trim().to_owned()), context);
     }
 
     fn remember_media_item(&self, item: &MediaItem) {
@@ -1090,8 +884,17 @@ impl DynamicPluginProvider {
             if context.year.is_none() {
                 context.year = existing.year;
             }
-            if context.origin_mirror.is_none() {
-                context.origin_mirror = existing.origin_mirror;
+            if context.romaji_title.is_none() {
+                context.romaji_title = existing.romaji_title;
+            }
+            if context.native_title.is_none() {
+                context.native_title = existing.native_title;
+            }
+            if context.episodes_count.is_none() {
+                context.episodes_count = existing.episodes_count;
+            }
+            if context.format.is_none() {
+                context.format = existing.format;
             }
         }
         self.remember_media(&item.id, context);
@@ -1162,6 +965,55 @@ impl DynamicPluginProvider {
             .as_deref()
             .map(|value| value.trim().trim_end_matches('/'))
             .unwrap_or("")
+    }
+
+    /// Detecta manifestos de teste/desenvolvimento que apontam explicitamente
+    /// para servidores locais (mock em 127.0.0.1/localhost). Nesses casos o
+    /// runtime permite alvos privados; manifestos públicos continuam sujeitos
+    /// à política anti-SSRF.
+    fn manifest_uses_local_test_targets(&self) -> bool {
+        let mut templates: Vec<&str> = Vec::new();
+        if let Some(base) = self.manifest.base_url.as_deref() {
+            templates.push(base);
+        }
+        for mirror in &self.manifest.mirrors {
+            if let Some(template) = mirror.url_template.as_deref() {
+                templates.push(template);
+            }
+            if let Some(template) = mirror.stream_url_template.as_deref() {
+                templates.push(template);
+            }
+            for endpoint in mirror.endpoints.values() {
+                for spec in endpoint.specs() {
+                    templates.push(spec.url_template.as_str());
+                }
+            }
+        }
+        for endpoint in self.manifest.endpoints.values() {
+            for spec in endpoint.specs() {
+                templates.push(spec.url_template.as_str());
+            }
+        }
+        templates.iter().any(|template| {
+            let lower = template.to_ascii_lowercase();
+            lower.contains("127.0.0.1")
+                || lower.contains("localhost")
+                || lower.contains("[::1]")
+                || lower.contains("0.0.0.0")
+        })
+    }
+
+    fn ensure_outbound_target_allowed(&self, url: &Url) -> Result<()> {
+        if self.manifest_uses_local_test_targets() {
+            return Ok(());
+        }
+        if url.host_str().is_some_and(crate::security::is_blocked_host) {
+            return Err(MythraError::InvalidInput(format!(
+                "plugin '{}': destino local/privado bloqueado por política anti-SSRF: '{}'",
+                self.manifest.id, url
+            )));
+        }
+        Ok(())
     }
 
     /// Headers efetivos de uma requisição/stream: `default_headers` +
@@ -1263,6 +1115,7 @@ impl DynamicPluginProvider {
         action: PluginAction,
         context_media_type: Option<MediaType>,
         preferred_mirror: Option<&str>,
+        tv_mode: bool,
     ) -> Option<MirrorPlan> {
         let manifest = &self.manifest;
         let plugin_id = manifest.id.as_str();
@@ -1278,6 +1131,10 @@ impl DynamicPluginProvider {
             .iter()
             .filter(|mirror| mirror.declares_action(action))
             .filter(|mirror| mirror.supports_media_type(context_media_type))
+            .filter(|mirror| {
+                !(tv_mode
+                    && (is_torrentio_label(&mirror.id) || is_torrentio_label(&mirror.name)))
+            })
             .cloned()
             .collect();
         let requested = preferred_mirror
@@ -1391,40 +1248,6 @@ impl DynamicPluginProvider {
             );
         }
 
-        let google_books_cache_key =
-            (action == PluginAction::Search && mirror_is_google_books(mirror)).then(|| {
-                let language = context.language.to_ascii_lowercase();
-                let query = context.query.to_ascii_lowercase();
-                format!(
-                    "google-books:{plugin_id}:{}:{}:{language}|{query}",
-                    mirror.id, context.media_type
-                )
-            });
-        if let Some(cache_key) = &google_books_cache_key {
-            if let Some(mut cached) = self.load_search_cache(cache_key).await {
-                cached.mirror_id = Some(mirror.id.clone());
-                let snippet = Some(format!(
-                    "cache local SQLite: {}",
-                    snippet_300(&cached.raw_body)
-                ));
-                let request_url = mirror
-                    .specs_for(action)
-                    .iter()
-                    .find_map(|spec| {
-                        render_url_template(&spec.url_template, context, plugin_id).ok()
-                    })
-                    .map(|url| url.to_string());
-                return (
-                    Ok(cached),
-                    (started.elapsed().as_millis() as u64).max(1),
-                    Some(200),
-                    had_specs,
-                    request_url,
-                    snippet,
-                );
-            }
-        }
-
         let spec_count = specs.len();
         let mut last_error: Option<MythraError> = None;
         let mut last_empty: Option<FetchResult> = None;
@@ -1448,17 +1271,11 @@ impl DynamicPluginProvider {
                     timeout_ms,
                     &mirror.headers,
                     mirror.mode,
-                    mirror_is_google_books(mirror),
                 )
                 .await;
             match result {
                 Ok(mut result) if !result_is_empty(&result) || mirror.mode != MirrorMode::Auto => {
                     result.mirror_id = Some(mirror.id.clone());
-                    if let Some(cache_key) = &google_books_cache_key {
-                        if !result_is_empty(&result) {
-                            self.store_search_cache(cache_key, &result).await;
-                        }
-                    }
                     let snippet = Some(snippet_300(&result.raw_body));
                     return (
                         Ok(result),
@@ -1726,24 +1543,6 @@ impl DynamicPluginProvider {
         outcomes
     }
 
-    fn requested_mirror_for_context(
-        &self,
-        action: PluginAction,
-        context: &TemplateContext,
-    ) -> Option<String> {
-        if !matches!(
-            action,
-            PluginAction::Details | PluginAction::Chapters | PluginAction::Pages
-        ) {
-            return None;
-        }
-        let media_type = context.media_type.parse::<MediaType>().ok()?;
-        if !media_type.is_reading() {
-            return None;
-        }
-        infer_reading_mirror(&self.manifest, action, context)
-    }
-
     async fn request_endpoint(
         &self,
         action: PluginAction,
@@ -1755,19 +1554,16 @@ impl DynamicPluginProvider {
         let context_media_type = context.media_type.parse::<MediaType>().ok();
         let mut last_error: Option<MythraError> = None;
         let mut last_empty: Option<FetchResult> = None;
-        let inferred_mirror = if options.mirror_id().is_none() {
-            self.requested_mirror_for_context(action, context)
-        } else {
-            None
-        };
-        let effective_requested = options.mirror_id().or(inferred_mirror.as_deref());
+        let effective_requested = options.mirror_id();
 
-        if let Some(plan) = self.mirror_plan(action, context_media_type, effective_requested) {
+        if let Some(plan) =
+            self.mirror_plan(action, context_media_type, effective_requested, options.tv_mode())
+        {
             let compatible_mirrors = plan.compatible;
             let mut diagnostics = plan.diagnostics;
             let enabled_mirrors = plan.enabled;
             if enabled_mirrors.is_empty() {
-                store_diagnostics(plugin_id, action, &diagnostics);
+                store_diagnostics(plugin_id, action, options.request_id(), &diagnostics);
                 let reason = if let Some(requested) = options.mirror_id() {
                     if compatible_mirrors
                         .iter()
@@ -1830,7 +1626,7 @@ impl DynamicPluginProvider {
                     }
                 }
             }
-            store_diagnostics(plugin_id, action, &diagnostics);
+            store_diagnostics(plugin_id, action, options.request_id(), &diagnostics);
             if let Some(primary) = primary {
                 return Ok(primary);
             }
@@ -1846,7 +1642,7 @@ impl DynamicPluginProvider {
             )));
         }
 
-        store_diagnostics(plugin_id, action, &[]);
+        store_diagnostics(plugin_id, action, options.request_id(), &[]);
         let endpoint = manifest.endpoints.get(&action).ok_or_else(|| {
             MythraError::UnsupportedMediaType(format!(
                 "plugin '{plugin_id}' não declara o endpoint '{}'",
@@ -1879,7 +1675,6 @@ impl DynamicPluginProvider {
                     timeout_ms,
                     &empty_mirror_headers,
                     MirrorMode::Auto,
-                    false,
                 )
                 .await
             {
@@ -1932,20 +1727,66 @@ impl DynamicPluginProvider {
         context: &TemplateContext,
         options: &RequestOptions,
     ) -> Result<Vec<StreamSource>> {
+        let budget = Duration::from_millis(STREAMS_TOTAL_TIMEOUT_MS);
+        let result = match tokio::time::timeout(
+            budget,
+            self.resolve_streams_request_inner(context, options),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(MythraError::Upstream(format!(
+                "plugin '{}': resolução de streams excedeu o timeout global de {} ms",
+                self.manifest.id, STREAMS_TOTAL_TIMEOUT_MS
+            ))),
+        }?;
+        if options.tv_mode() {
+            return Ok(result
+                .into_iter()
+                .filter(|stream| !is_torrent_or_magnet_stream(stream))
+                .collect());
+        }
+        Ok(result)
+    }
+
+    async fn resolve_streams_request_inner(
+        &self,
+        context: &TemplateContext,
+        options: &RequestOptions,
+    ) -> Result<Vec<StreamSource>> {
         let manifest = &self.manifest;
         let plugin_id = manifest.id.as_str();
         let action = PluginAction::Streams;
         let context_media_type = context.media_type.parse::<MediaType>().ok();
-        let Some(plan) = self.mirror_plan(action, context_media_type, options.mirror_id()) else {
+        let Some(plan) =
+            self.mirror_plan(action, context_media_type, options.mirror_id(), options.tv_mode())
+        else {
             let result = self.request_endpoint(action, context, options).await?;
             return self.resolve_streams_result(result, false).await;
         };
         let compatible_mirrors = plan.compatible;
         let mut diagnostics = plan.diagnostics;
-        let enabled_mirrors = plan.enabled;
+        let prefer_pt_br = options
+            .language_code()
+            .and_then(crate::models::normalize_language_code)
+            .as_deref()
+            == Some("pt-BR");
+        let mut enabled_mirrors = plan.enabled;
+        if prefer_pt_br {
+            enabled_mirrors.sort_by_key(|(index, mirror)| {
+                let tags = format!(
+                    "{} {}",
+                    mirror.name,
+                    mirror.note.as_deref().unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                let is_pt_br = tags.contains("pt-br") || tags.contains("portug");
+                (u8::from(!is_pt_br), validation_rank(mirror.validation_status), *index)
+            });
+        }
 
         if enabled_mirrors.is_empty() {
-            store_diagnostics(plugin_id, action, &diagnostics);
+            store_diagnostics(plugin_id, action, options.request_id(), &diagnostics);
             let reason = if let Some(requested) = options.mirror_id() {
                 if compatible_mirrors
                     .iter()
@@ -1983,6 +1824,7 @@ impl DynamicPluginProvider {
         // Kairou roda em tarefa própria (paralelo com os demais espelhos) e
         // com timeout curto/configurável. A latência só é medida depois do
         // await completo, nunca antes da requisição.
+        let kairou_anime_request = build_kairou_anime_request(context, options.language_code());
         let mut kairou_tasks = Vec::new();
         let include_all_mirrors = options.include_all_mirrors();
         for (compat_index, mirror) in kairou_mirrors {
@@ -2021,16 +1863,31 @@ impl DynamicPluginProvider {
             let client = self.client.clone();
             let request_url = url.clone();
             let allow_unsandboxed = mirror.allow_unsandboxed;
+            let anime_request = kairou_anime_request.clone();
             let started = Instant::now();
             let handle = tokio::spawn(async move {
+                let fetch = async {
+                    if let Some(request) = anime_request {
+                        crate::kairou::fetch_anime_streams(
+                            &client,
+                            &request,
+                            allow_unsandboxed,
+                            timeout_ms,
+                        )
+                        .await
+                    } else {
+                        crate::kairou::fetch_streams(
+                            &client,
+                            &request_url,
+                            allow_unsandboxed,
+                            timeout_ms,
+                        )
+                        .await
+                    }
+                };
                 match tokio::time::timeout(
                     Duration::from_millis(timeout_ms.max(1)),
-                    crate::kairou::fetch_streams(
-                        &client,
-                        &request_url,
-                        allow_unsandboxed,
-                        timeout_ms,
-                    ),
+                    fetch,
                 )
                 .await
                 {
@@ -2043,7 +1900,7 @@ impl DynamicPluginProvider {
             kairou_tasks.push((compat_index, url, started, timeout_ms, handle, circuit_key));
         }
 
-        let outcomes = if other_mirrors.is_empty() {
+        let mut outcomes = if other_mirrors.is_empty() {
             Vec::new()
         } else {
             self.execute_mirrors_parallel(
@@ -2055,13 +1912,27 @@ impl DynamicPluginProvider {
             )
             .await
         };
+        if prefer_pt_br {
+            // O runtime ordena os outcomes por validação/índice original; para
+            // pt-BR reaplicamos a prioridade dos espelhos PT-BR antes de montar
+            // a lista final de fontes.
+            outcomes.sort_by_key(|outcome| {
+                let name = outcome.mirror_name.to_ascii_lowercase();
+                let is_pt_br = name.contains("pt-br") || name.contains("portug");
+                (
+                    u8::from(!is_pt_br),
+                    validation_rank(outcome.validation_status),
+                    outcome.compat_index,
+                )
+            });
+        }
         let other_has_viable = outcomes.iter().any(|outcome| match &outcome.result {
             Ok(result) => !result_is_empty(result) || outcome.mirror_mode != MirrorMode::Auto,
             Err(_) => false,
         });
 
         for (compat_index, url, started, _timeout_ms, handle, circuit_key) in kairou_tasks {
-            if !include_all_mirrors && other_has_viable && !handle.is_finished() {
+            if !include_all_mirrors && !prefer_pt_br && other_has_viable && !handle.is_finished() {
                 handle.abort();
                 let elapsed_ms = (started.elapsed().as_millis() as u64).max(1);
                 if let Some(slot) = diagnostics.get_mut(compat_index) {
@@ -2206,7 +2077,7 @@ impl DynamicPluginProvider {
                 }
             }
         }
-        store_diagnostics(plugin_id, action, &diagnostics);
+        store_diagnostics(plugin_id, action, options.request_id(), &diagnostics);
         if !all_streams.is_empty() {
             return Ok(all_streams);
         }
@@ -2228,26 +2099,11 @@ impl DynamicPluginProvider {
         timeout_ms: u64,
         mirror_headers: &HashMap<String, String>,
         mirror_mode: MirrorMode,
-        is_google_books_mirror: bool,
     ) -> Result<FetchResult> {
         let manifest = &self.manifest;
         let plugin_id = manifest.id.as_str();
         let mut request_url = render_url_template(&spec.url_template, context, plugin_id)?;
-        let is_google_books = is_google_books_mirror || is_google_books_url(&request_url);
-        if is_google_books {
-            let has_key = request_url
-                .query_pairs()
-                .any(|(name, _)| name.eq_ignore_ascii_case("key"));
-            if !has_key {
-                let api_key = self
-                    .google_books_api_key
-                    .clone()
-                    .or_else(google_books_api_key);
-                if let Some(api_key) = api_key {
-                    request_url.query_pairs_mut().append_pair("key", &api_key);
-                }
-            }
-        }
+        self.ensure_outbound_target_allowed(&request_url)?;
         let method = match spec.method {
             HttpMethod::Get => Method::GET,
             HttpMethod::Post => Method::POST,
@@ -2267,8 +2123,8 @@ impl DynamicPluginProvider {
         let mut kairou_retry_available = crate::kairou::is_kairou_url(&request_url);
         let mut webview_attempted = false;
         let kairou_url = kairou_retry_available;
-        let mut google_books_429_attempts = 0u32;
         let (body, base_url, effective_headers) = loop {
+            self.ensure_outbound_target_allowed(&request_url)?;
             let effective_headers =
                 self.effective_headers(&spec.headers, mirror_headers, &request_url);
             let mut header_pairs: Vec<(HeaderName, HeaderValue)> = Vec::new();
@@ -2310,26 +2166,6 @@ impl DynamicPluginProvider {
                 ))
             })?;
             let status = response.status();
-            if is_google_books
-                && status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                && google_books_429_attempts + 1 < GOOGLE_BOOKS_MAX_ATTEMPTS
-            {
-                let delay = parse_retry_after_ms(response.headers())
-                    .map(Duration::from_millis)
-                    .unwrap_or_else(|| {
-                        Duration::from_millis(google_books_backoff_ms(google_books_429_attempts))
-                    });
-                drop(response);
-                google_books_429_attempts += 1;
-                tracing::debug!(
-                    plugin = %plugin_id,
-                    attempt = google_books_429_attempts,
-                    delay_ms = delay.as_millis() as u64,
-                    "Google Books retornou HTTP 429; aplicando exponential backoff"
-                );
-                tokio::time::sleep(delay).await;
-                continue;
-            }
             if kairou_retry_available && status == reqwest::StatusCode::FORBIDDEN {
                 kairou_retry_available = false;
                 crate::kairou::invalidate_session().await;
@@ -2359,7 +2195,7 @@ impl DynamicPluginProvider {
                     issue,
                     Some(ChallengeKind::Cloudflare) | Some(ChallengeKind::HttpBlocked(403 | 429))
                 );
-                if allows_webview && !webview_attempted && !kairou_url && !is_google_books {
+                if allows_webview && !webview_attempted && !kairou_url {
                     webview_attempted = true;
                     if let Some(fallback) = self
                         .try_webview_fallback(&request_url, issue.unwrap(), timeout_ms)
@@ -2438,14 +2274,8 @@ impl DynamicPluginProvider {
                     message: format!("endpoint '{}': {detail}", action.as_str()),
                 });
             }
-            let mut response_body =
+            let response_body =
                 read_body_limited(response, MAX_PLUGIN_RESPONSE_BYTES, plugin_id).await?;
-            if action == PluginAction::Search {
-                let filtered = filter_book_search_body(&response_body);
-                if filtered != response_body {
-                    response_body = filtered;
-                }
-            }
             if let Some(issue) = classify_response_issue(
                 Some(status.as_u16()),
                 &response_headers,
@@ -2779,7 +2609,7 @@ impl DynamicPluginProvider {
             unit_context
                 .external_ids
                 .fill_missing_from(&parsed.external_ids);
-            self.remember_unit(&unit_key, unit_context);
+            self.remember_unit(media_id, &unit_key, unit_context);
 
             units.push(ContentUnit::Episode {
                 id,
@@ -2801,133 +2631,6 @@ impl DynamicPluginProvider {
         if units.is_empty() {
             return Err(MythraError::InvalidResponse(format!(
                 "Plugin '{}': endpoint 'episodes' não retornou episódios com campo 'id' (seletor sem ID válido).",
-                self.manifest.id
-            )));
-        }
-
-        Ok(units)
-    }
-
-    async fn execute_chapters(
-        &self,
-        media_id: &str,
-        options: &RequestOptions,
-    ) -> Result<Vec<ContentUnit>> {
-        let media_id = media_id.trim();
-        if media_id.is_empty() {
-            return Err(MythraError::InvalidInput(
-                "o id da mídia não pode ser vazio".to_owned(),
-            ));
-        }
-
-        let mut media_context = self.context_for_id(media_id);
-        let media_type = media_context
-            .media_type
-            .unwrap_or_else(|| self.manifest.fallback_media_type());
-        let mut effective_media_id = media_id.to_owned();
-        let probe_context = TemplateContext::new(
-            "",
-            &effective_media_id,
-            &effective_media_id,
-            &effective_media_id,
-            "1",
-            &media_context,
-            self.manifest.fallback_media_type(),
-            self.base_url(),
-        );
-        let inferred_mirror =
-            infer_reading_mirror(&self.manifest, PluginAction::Chapters, &probe_context);
-        if media_type.is_reading() && (options.by_title || inferred_mirror.is_none()) {
-            let exclude = if options.by_title {
-                inferred_mirror.as_deref()
-            } else {
-                None
-            };
-            let mut matched = self
-                .find_reading_match(media_type, &media_context, options, exclude)
-                .await;
-            if matched.is_none() && exclude.is_some() {
-                matched = self
-                    .find_reading_match(media_type, &media_context, options, None)
-                    .await;
-            }
-            if let Some((mirror_id, matched)) = matched {
-                effective_media_id = matched.id.clone();
-                media_context.merge_from_catalog(&matched);
-                media_context.origin_mirror = Some(mirror_id);
-            }
-        }
-        let mut context = TemplateContext::new(
-            "",
-            &effective_media_id,
-            &effective_media_id,
-            &effective_media_id,
-            "1",
-            &media_context,
-            self.manifest.fallback_media_type(),
-            self.base_url(),
-        );
-        context.apply_language(options.language_code());
-        let result = self
-            .request_endpoint(PluginAction::Chapters, &context, options)
-            .await?;
-
-        let mut units = Vec::new();
-        for (position, record) in result.records.iter().enumerate() {
-            let Some(id) = nonempty_field(record, "id") else {
-                continue;
-            };
-            let number = parse_f32_field(record, "number").unwrap_or((position + 1) as f32);
-            let title = nonempty_field(record, "title")
-                .unwrap_or_else(|| format!("Capítulo {}", format_number(number)));
-            let volume = parse_u32_field(record, "volume");
-            let scanlator = nonempty_field(record, "scanlator");
-            let language =
-                nonempty_field(record, "language").and_then(|raw| normalize_language_code(&raw));
-            let download_url = nonempty_field(record, "download_url")
-                .and_then(|raw| resolve_asset_url(&result.base_url, &raw, false));
-
-            let unit_key = id.clone();
-            let mut unit_context = media_context.clone();
-            unit_context.media_id = Some(media_id.to_owned());
-            unit_context.season = None;
-            unit_context.episode = None;
-            let parsed = RuntimeContext::from_id(&unit_key);
-            unit_context
-                .external_ids
-                .fill_missing_from(&parsed.external_ids);
-            self.remember_unit(&unit_key, unit_context);
-
-            units.push(ContentUnit::Chapter {
-                id,
-                volume,
-                number,
-                title,
-                scanlator,
-                language,
-                download_url,
-            });
-        }
-
-        if let Some(language) = options.language_code() {
-            units.sort_by_key(|unit| match unit {
-                ContentUnit::Chapter {
-                    language: unit_language,
-                    ..
-                } if language_matches(Some(language), unit_language.as_deref()) => 0,
-                _ => 1,
-            });
-        }
-
-        if result.records.is_empty() {
-            return Err(MythraError::InvalidResponse(format!(
-                "Plugin '{}' não retornou registros no endpoint 'chapters' para '{media_id}' (seletor vazio ou resposta sem capítulos).",
-                self.manifest.id
-            )));
-        }
-        if units.is_empty() {
-            return Err(MythraError::InvalidResponse(format!(
-                "Plugin '{}': endpoint 'chapters' não retornou capítulos com campo 'id' (seletor sem ID válido).",
                 self.manifest.id
             )));
         }
@@ -3193,75 +2896,6 @@ impl DynamicPluginProvider {
         Ok(streams)
     }
 
-    async fn execute_pages(
-        &self,
-        chapter_id: &str,
-        options: &RequestOptions,
-    ) -> Result<Vec<PageSource>> {
-        let chapter_id = chapter_id.trim();
-        if chapter_id.is_empty() {
-            return Err(MythraError::InvalidInput(
-                "o id do capítulo não pode ser vazio".to_owned(),
-            ));
-        }
-
-        let runtime = self.context_for_id(chapter_id);
-        let media_id = runtime
-            .media_id
-            .clone()
-            .unwrap_or_else(|| chapter_id.to_owned());
-        let mut context = TemplateContext::new(
-            "",
-            chapter_id,
-            &media_id,
-            chapter_id,
-            "1",
-            &runtime,
-            self.manifest.fallback_media_type(),
-            self.base_url(),
-        );
-        context.apply_language(options.language_code());
-        let result = self
-            .request_endpoint(PluginAction::Pages, &context, options)
-            .await?;
-
-        let mut pages = Vec::new();
-        for (position, record) in result.records.iter().enumerate() {
-            let image_url = nonempty_field(record, "image_url")
-                .and_then(|raw| resolve_asset_url(&result.base_url, &raw, true));
-            let content = nonempty_field(record, "content");
-
-            if image_url.is_none() && content.is_none() {
-                continue;
-            }
-
-            let index = parse_u32_field(record, "index")
-                .unwrap_or_else(|| u32::try_from(position + 1).unwrap_or(u32::MAX));
-
-            pages.push(PageSource {
-                index,
-                image_url: image_url.unwrap_or_default(),
-                headers: self.merged_headers(&result.headers, record),
-                content,
-            });
-        }
-
-        if result.records.is_empty() {
-            return Err(MythraError::InvalidResponse(format!(
-                "Plugin '{}' não retornou registros no endpoint 'pages' para '{chapter_id}' (seletor vazio ou resposta sem páginas).",
-                self.manifest.id
-            )));
-        }
-        if pages.is_empty() {
-            return Err(MythraError::InvalidResponse(format!(
-                "Plugin '{}': endpoint 'pages' não retornou páginas com 'image_url' ou 'content' (seletor sem páginas válidas).",
-                self.manifest.id
-            )));
-        }
-
-        Ok(pages)
-    }
-
     async fn fetch_embed_page(
         &self,
         url: &Url,
@@ -3273,6 +2907,7 @@ impl DynamicPluginProvider {
         let mut request_url = url.clone();
         let mut webview_attempted = false;
         loop {
+            self.ensure_outbound_target_allowed(&request_url)?;
             let mut effective_headers: HashMap<String, String> = headers
                 .iter()
                 .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.clone()))
@@ -3603,75 +3238,6 @@ impl DynamicPluginProvider {
         (results, last_error)
     }
 
-    /// Busca um título de leitura (livro/mangá) por título e títulos
-    /// alternativos nos espelhos ativos e escolhe o melhor match normalizado.
-    async fn find_reading_match(
-        &self,
-        media_type: MediaType,
-        runtime: &RuntimeContext,
-        options: &RequestOptions,
-        exclude_mirror: Option<&str>,
-    ) -> Option<(String, MediaItem)> {
-        let mut queries: Vec<String> = Vec::new();
-        for raw in std::iter::once(runtime.title.as_deref().unwrap_or(""))
-            .chain(runtime.alternative_titles.iter().map(String::as_str))
-        {
-            let trimmed = normalize_search_query(raw);
-            if trimmed.is_empty()
-                || queries
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&trimmed))
-            {
-                continue;
-            }
-            queries.push(trimmed);
-        }
-        if queries.is_empty() {
-            return None;
-        }
-        let mirror_ids: Vec<String> = self
-            .manifest
-            .mirrors
-            .iter()
-            .filter(|mirror| mirror.enabled)
-            .filter(|mirror| mirror.declares_action(PluginAction::Search))
-            .filter(|mirror| mirror.supports_media_type(Some(media_type)))
-            .filter(|mirror| {
-                exclude_mirror.is_none_or(|excluded| !mirror.id.eq_ignore_ascii_case(excluded))
-            })
-            .map(|mirror| mirror.id.clone())
-            .collect();
-        let mut best: Option<(f64, String, MediaItem)> = None;
-        for mirror_id in mirror_ids {
-            let mirror_options = RequestOptions::new(Some(&mirror_id), options.language_code());
-            for query in &queries {
-                let Ok(items) = self
-                    .execute_search(query, Some(media_type), &mirror_options)
-                    .await
-                else {
-                    continue;
-                };
-                for item in items {
-                    if item.media_type != media_type {
-                        continue;
-                    }
-                    let score =
-                        match_title_similarity(&queries, &item.title, &item.alternative_titles);
-                    if score <= 0.0 {
-                        continue;
-                    }
-                    if best
-                        .as_ref()
-                        .is_none_or(|(best_score, _, _)| score > *best_score)
-                    {
-                        best = Some((score, mirror_id.clone(), item));
-                    }
-                }
-            }
-        }
-        best.and_then(|(score, mirror_id, item)| (score >= 0.45).then_some((mirror_id, item)))
-    }
-
     fn map_media_record(
         &self,
         record: &HashMap<String, String>,
@@ -3680,8 +3246,7 @@ impl DynamicPluginProvider {
     ) -> Option<MediaItem> {
         let id = nonempty_field(record, "id")?;
         let title = nonempty_field(record, "title")?;
-        let origin_mirror = nonempty_field(record, "__origin_mirror")
-            .or_else(|| fallback_mirror.map(str::to_owned));
+        let _ = fallback_mirror;
 
         let synopsis = nonempty_field(record, "synopsis");
         let poster_url = nonempty_field(record, "poster_url")
@@ -3711,6 +3276,15 @@ impl DynamicPluginProvider {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let genres = nonempty_field(record, "genres")
+            .map(|raw| {
+                raw.split(['|', ';', ','])
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let year = parse_u32_field(record, "year");
         let language = nonempty_field(record, "language")
             .and_then(|raw| crate::models::normalize_language_code(&raw));
@@ -3730,17 +3304,16 @@ impl DynamicPluginProvider {
             rating: None,
             language,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres,
             media_type,
             provider_id: self.manifest.id.clone(),
         }
         .with_canonical_ids();
         self.remember_media_item(&item);
-        if let Some(origin_mirror) = origin_mirror {
-            let mut state = self.lock_state();
-            if let Some(context) = state.media.get_mut(&item.id) {
-                context.origin_mirror = Some(origin_mirror);
-            }
-        }
         Some(item)
     }
 
@@ -3793,14 +3366,6 @@ impl DynamicPluginProvider {
             .has_capability(super::manifest::PluginCapability::Video)
             && self.manifest.supports_media_type(Some(item.media_type))
             && self.action_uses_available_canonical_id(PluginAction::Streams, item)
-    }
-
-    fn supports_direct_reading(&self, item: &MediaItem) -> bool {
-        self.manifest
-            .has_capability(super::manifest::PluginCapability::Reading)
-            && self.manifest.supports_media_type(Some(item.media_type))
-            && (self.action_uses_available_canonical_id(PluginAction::Pages, item)
-                || self.action_uses_available_canonical_id(PluginAction::Chapters, item))
     }
 
     fn merge_catalog_context_impl(&self, plugin_media_id: &str, catalog_item: &MediaItem) {
@@ -3856,71 +3421,6 @@ impl DynamicPluginProvider {
         self.resolve_streams_request(&context, options).await
     }
 
-    /// Resolve páginas de leitura usando os espelhos habilitados, sem exigir a
-    /// checagem de resolução direta. Usado pela validação real de um espelho.
-    pub async fn validate_catalog_pages(
-        &self,
-        catalog_item: &MediaItem,
-        unit: &DirectUnitContext,
-    ) -> Result<Vec<PageSource>> {
-        self.validate_catalog_pages_with_options(catalog_item, unit, &RequestOptions::default())
-            .await
-    }
-
-    async fn validate_catalog_pages_with_options(
-        &self,
-        catalog_item: &MediaItem,
-        unit: &DirectUnitContext,
-        options: &RequestOptions,
-    ) -> Result<Vec<PageSource>> {
-        let runtime = self.direct_context(catalog_item, Some(unit));
-        let media_id = catalog_item.id.trim();
-        let unit_id = unit
-            .unit_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(media_id);
-        let mut context = TemplateContext::new(
-            &catalog_item.title,
-            unit_id,
-            media_id,
-            unit_id,
-            "1",
-            &runtime,
-            catalog_item.media_type,
-            self.base_url(),
-        );
-        context.apply_language(options.language_code());
-        let result = self
-            .request_endpoint(PluginAction::Pages, &context, options)
-            .await?;
-        let mut pages = Vec::new();
-        for (position, record) in result.records.iter().enumerate() {
-            let image_url = nonempty_field(record, "image_url")
-                .and_then(|raw| resolve_asset_url(&result.base_url, &raw, true));
-            let content = nonempty_field(record, "content");
-            if image_url.is_none() && content.is_none() {
-                continue;
-            }
-            let index = parse_u32_field(record, "index")
-                .unwrap_or_else(|| u32::try_from(position + 1).unwrap_or(u32::MAX));
-            pages.push(PageSource {
-                index,
-                image_url: image_url.unwrap_or_default(),
-                headers: self.merged_headers(&result.headers, record),
-                content,
-            });
-        }
-        if result.records.is_empty() || pages.is_empty() {
-            return Err(MythraError::InvalidResponse(format!(
-                "Plugin '{}': endpoint 'pages' não retornou páginas válidas para '{unit_id}'.",
-                self.manifest.id
-            )));
-        }
-        Ok(pages)
-    }
-
     async fn execute_direct_streams(
         &self,
         catalog_item: &MediaItem,
@@ -3932,134 +3432,6 @@ impl DynamicPluginProvider {
         }
         Ok(Some(
             self.validate_catalog_streams_with_options(catalog_item, unit, options)
-                .await?,
-        ))
-    }
-
-    async fn execute_direct_chapters(
-        &self,
-        catalog_item: &MediaItem,
-        options: &RequestOptions,
-    ) -> Result<Option<Vec<ContentUnit>>> {
-        if !self.supports_direct_reading(catalog_item) {
-            return Ok(None);
-        }
-        let mut runtime = RuntimeContext::from_catalog_item(catalog_item);
-        let mut effective_media_id = catalog_item.id.trim().to_owned();
-        let probe_context = TemplateContext::new(
-            "",
-            &effective_media_id,
-            &effective_media_id,
-            &effective_media_id,
-            "1",
-            &runtime,
-            catalog_item.media_type,
-            self.base_url(),
-        );
-        let inferred_mirror =
-            infer_reading_mirror(&self.manifest, PluginAction::Chapters, &probe_context);
-        if catalog_item.media_type.is_reading() && (options.by_title || inferred_mirror.is_none()) {
-            let exclude = if options.by_title {
-                inferred_mirror.as_deref()
-            } else {
-                None
-            };
-            let mut matched = self
-                .find_reading_match(catalog_item.media_type, &runtime, options, exclude)
-                .await;
-            if matched.is_none() && exclude.is_some() {
-                matched = self
-                    .find_reading_match(catalog_item.media_type, &runtime, options, None)
-                    .await;
-            }
-            if let Some((mirror_id, matched)) = matched {
-                effective_media_id = matched.id.clone();
-                runtime.merge_from_catalog(&matched);
-                runtime.origin_mirror = Some(mirror_id);
-            }
-        }
-        let media_id = effective_media_id.as_str();
-        let mut context = TemplateContext::new(
-            "",
-            media_id,
-            media_id,
-            media_id,
-            "1",
-            &runtime,
-            catalog_item.media_type,
-            self.base_url(),
-        );
-        context.apply_language(options.language_code());
-        let result = self
-            .request_endpoint(PluginAction::Chapters, &context, options)
-            .await?;
-        let mut units = Vec::new();
-        for (position, record) in result.records.iter().enumerate() {
-            let Some(id) = nonempty_field(record, "id") else {
-                continue;
-            };
-            let number = parse_f32_field(record, "number").unwrap_or((position + 1) as f32);
-            let title = nonempty_field(record, "title")
-                .unwrap_or_else(|| format!("Capítulo {}", format_number(number)));
-            let volume = parse_u32_field(record, "volume");
-            let scanlator = nonempty_field(record, "scanlator");
-            let language =
-                nonempty_field(record, "language").and_then(|raw| normalize_language_code(&raw));
-            let download_url = nonempty_field(record, "download_url")
-                .and_then(|raw| resolve_asset_url(&result.base_url, &raw, false));
-            let unit_key = id.clone();
-            let mut unit_context = runtime.clone();
-            unit_context.media_id = Some(media_id.to_owned());
-            let parsed = RuntimeContext::from_id(&unit_key);
-            unit_context
-                .external_ids
-                .fill_missing_from(&parsed.external_ids);
-            self.remember_unit(&unit_key, unit_context);
-            units.push(ContentUnit::Chapter {
-                id,
-                volume,
-                number,
-                title,
-                scanlator,
-                language,
-                download_url,
-            });
-        }
-        if let Some(language) = options.language_code() {
-            units.sort_by_key(|unit| match unit {
-                ContentUnit::Chapter {
-                    language: unit_language,
-                    ..
-                } if language_matches(Some(language), unit_language.as_deref()) => 0,
-                _ => 1,
-            });
-        }
-        if result.records.is_empty() {
-            return Err(MythraError::InvalidResponse(format!(
-                "Plugin '{}' não retornou registros no endpoint 'chapters' para '{media_id}' (seletor vazio).",
-                self.manifest.id
-            )));
-        }
-        if units.is_empty() {
-            return Err(MythraError::InvalidResponse(format!(
-                "Plugin '{}': endpoint 'chapters' não retornou capítulos com campo 'id'.",
-                self.manifest.id
-            )));
-        }
-        Ok(Some(units))
-    }
-
-    async fn execute_direct_pages(
-        &self,
-        catalog_item: &MediaItem,
-        unit: &DirectUnitContext,
-        options: &RequestOptions,
-    ) -> Result<Option<Vec<PageSource>>> {
-        if !self.supports_direct_reading(catalog_item) {
-            return Ok(None);
-        }
-        Ok(Some(
-            self.validate_catalog_pages_with_options(catalog_item, unit, options)
                 .await?,
         ))
     }
@@ -4124,13 +3496,7 @@ fn merge_fetch_result(primary: &mut FetchResult, extra: FetchResult) {
     let base_url = extra.base_url;
     let extra_mirror = extra.mirror_id;
     for mut record in extra.records {
-        for key in [
-            "url",
-            "poster_url",
-            "banner_url",
-            "download_url",
-            "image_url",
-        ] {
+        for key in ["url", "poster_url", "banner_url"] {
             if let Some(raw) = record.get(key).cloned() {
                 if let Some(resolved) = resolve_asset_url(&base_url, &raw, key == "image_url") {
                     record.insert(key.to_owned(), resolved);
@@ -4144,187 +3510,11 @@ fn merge_fetch_result(primary: &mut FetchResult, extra: FetchResult) {
     }
 }
 
-fn infer_reading_mirror(
-    manifest: &PluginManifest,
-    action: PluginAction,
-    context: &TemplateContext,
-) -> Option<String> {
-    let media_type = context.media_type.parse::<MediaType>().ok()?;
-    if !media_type.is_reading() {
-        return None;
-    }
-    let compatible: Vec<&MirrorConfig> = manifest
-        .mirrors
-        .iter()
-        .filter(|mirror| mirror.declares_action(action))
-        .filter(|mirror| mirror.supports_media_type(Some(media_type)))
-        .collect();
-    if compatible.is_empty() {
-        return None;
-    }
-    let pick = |preferred_id: Option<&str>, needle: Option<&str>| -> Option<String> {
-        if let Some(preferred) = preferred_id {
-            if let Some(found) = compatible
-                .iter()
-                .find(|mirror| mirror.id.eq_ignore_ascii_case(preferred))
-            {
-                return Some(found.id.clone());
-            }
-        }
-        if let Some(needle) = needle {
-            let needle = needle.to_ascii_lowercase();
-            return compatible
-                .iter()
-                .filter(|mirror| mirror.enabled)
-                .chain(compatible.iter().filter(|mirror| !mirror.enabled))
-                .find(|mirror| {
-                    mirror
-                        .specs_for(action)
-                        .iter()
-                        .any(|spec| spec.url_template.to_ascii_lowercase().contains(&needle))
-                })
-                .map(|mirror| mirror.id.clone());
-        }
-        None
-    };
-
-    if let Some(origin) = context
-        .origin_mirror
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if compatible
-            .iter()
-            .any(|mirror| mirror.id.eq_ignore_ascii_case(origin))
-        {
-            return Some(origin.to_owned());
-        }
-    }
-
-    let joined = format!(
-        "{} {} {}",
-        context.id.to_ascii_lowercase(),
-        context.media_id.to_ascii_lowercase(),
-        context.unit_id.to_ascii_lowercase()
-    );
-    match media_type {
-        MediaType::Book => {
-            if !context.ia_id.trim().is_empty()
-                || joined.contains("archive.org")
-                || joined.contains("archive_id")
-            {
-                return pick(Some("archive"), Some("archive.org"))
-                    .or_else(|| pick(Some("openlibrary"), Some("openlibrary.org")));
-            }
-            if !context.libgen_id.trim().is_empty()
-                || joined.contains("libgen")
-                || joined.contains("ads.php")
-                || joined.contains("edition.php")
-                || is_md5_hex(context.id.trim())
-                || is_md5_hex(context.media_id.trim())
-            {
-                return pick(Some("libgen"), Some("libgen"));
-            }
-            if joined.contains("gutendex") || joined.contains("gutenberg") {
-                return pick(Some("gutendex"), Some("gutendex.com"));
-            }
-            if joined.contains("/ebooks/") || joined.contains("standardebooks") {
-                return pick(Some("standardebooks"), Some("standardebooks.org"));
-            }
-            None
-        }
-        MediaType::Manga | MediaType::Manhwa => {
-            if joined.contains("mangapill") || joined.contains("/manga/") {
-                return pick(Some("mangapill"), Some("mangapill.com"));
-            }
-            if joined.contains("weebcentral") || joined.contains("/series/") {
-                return pick(Some("weebcentral"), Some("weebcentral.com"));
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn is_md5_hex(value: &str) -> bool {
-    value.len() == 32 && value.chars().all(|character| character.is_ascii_hexdigit())
-}
-
-fn normalize_match_title(raw: &str) -> String {
-    let folded: String = raw
-        .chars()
-        .flat_map(|character| {
-            let lower = character.to_ascii_lowercase();
-            match lower {
-                'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => vec!['a'],
-                'é' | 'è' | 'ê' | 'ë' => vec!['e'],
-                'í' | 'ì' | 'î' | 'ï' => vec!['i'],
-                'ó' | 'ò' | 'ô' | 'õ' | 'ö' => vec!['o'],
-                'ú' | 'ù' | 'û' | 'ü' => vec!['u'],
-                'ç' => vec!['c'],
-                'ñ' => vec!['n'],
-                'ý' | 'ÿ' => vec!['y'],
-                other => vec![other],
-            }
-        })
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    folded.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn match_title_similarity(
-    targets: &[String],
-    candidate: &str,
-    candidate_alternatives: &[String],
-) -> f64 {
-    let target_norms: Vec<String> = targets
-        .iter()
-        .map(|value| normalize_match_title(value))
-        .filter(|value| !value.is_empty())
-        .collect();
-    let candidate_norms: Vec<String> = std::iter::once(candidate)
-        .chain(candidate_alternatives.iter().map(String::as_str))
-        .map(normalize_match_title)
-        .filter(|value| !value.is_empty())
-        .collect();
-    let mut best = 0.0f64;
-    for target in &target_norms {
-        let target_tokens: HashSet<&str> = target.split_whitespace().collect();
-        for candidate in &candidate_norms {
-            if target == candidate {
-                return 1.0;
-            }
-            if target.len() >= 3
-                && candidate.len() >= 3
-                && (candidate.contains(target.as_str()) || target.contains(candidate.as_str()))
-            {
-                let shorter = target.len().min(candidate.len()) as f64;
-                let longer = target.len().max(candidate.len()) as f64;
-                best = best.max(0.82 + 0.08 * (shorter / longer.max(1.0)));
-            }
-            let candidate_tokens: HashSet<&str> = candidate.split_whitespace().collect();
-            let intersection = target_tokens.intersection(&candidate_tokens).count() as f64;
-            let union = target_tokens.union(&candidate_tokens).count() as f64;
-            if union > 0.0 {
-                best = best.max(intersection / union);
-            }
-        }
-    }
-    best
-}
-
 fn fallback_kairou_url(context: &TemplateContext) -> String {
     let title = percent_encode_path(&context.title);
     match context.media_type.as_str() {
         "anime" => format!(
-            "https://www.kairou.space/api/extract?type=anime&anilistId={}&title={}&episode={}&animeLang=legendado",
+            "https://www.kairou.space/api/extract?type=anime&anilistId={}&title={}&episode={}&animeLang=sub",
             percent_encode_path(&context.anilist_id),
             title,
             percent_encode_path(&context.episode),
@@ -4342,6 +3532,30 @@ fn fallback_kairou_url(context: &TemplateContext) -> String {
             title,
         ),
     }
+}
+
+fn build_kairou_anime_request(
+    context: &TemplateContext,
+    language: Option<&str>,
+) -> Option<crate::kairou::KairouAnimeRequest> {
+    if context.media_type != "anime" || context.anilist_id.trim().is_empty() {
+        return None;
+    }
+    let parse_u32 = |value: &str| value.trim().parse::<u32>().ok();
+    Some(crate::kairou::KairouAnimeRequest {
+        anilist_id: context.anilist_id.trim().to_owned(),
+        title: context.title.clone(),
+        romaji_title: (!context.romaji_title.trim().is_empty())
+            .then(|| context.romaji_title.clone()),
+        native_title: (!context.native_title.trim().is_empty())
+            .then(|| context.native_title.clone()),
+        year: parse_u32(&context.year),
+        season: parse_u32(&context.season),
+        episode: context.episode.clone(),
+        episodes_count: parse_u32(&context.episodes_count),
+        format: (!context.format.trim().is_empty()).then(|| context.format.clone()),
+        language: language.map(str::to_owned),
+    })
 }
 
 fn spec_matches_context(template: &str, context: &TemplateContext) -> bool {
@@ -4962,10 +4176,6 @@ struct TemplateContext {
     imdb_id: String,
     tmdb_id: String,
     anilist_id: String,
-    ia_id: String,
-    openlibrary_id: String,
-    libgen_id: String,
-    origin_mirror: Option<String>,
     season: String,
     episode: String,
     media_type: String,
@@ -4973,10 +4183,12 @@ struct TemplateContext {
     title: String,
     alternative_titles: String,
     year: String,
+    romaji_title: String,
+    native_title: String,
+    episodes_count: String,
+    format: String,
     language: String,
     lang: String,
-    language_iso: String,
-    language_name: String,
 }
 
 impl TemplateContext {
@@ -5005,14 +4217,6 @@ impl TemplateContext {
             imdb_id: runtime.external_ids.imdb_id.clone().unwrap_or_default(),
             tmdb_id: runtime.external_ids.tmdb_id.clone().unwrap_or_default(),
             anilist_id: runtime.external_ids.anilist_id.clone().unwrap_or_default(),
-            ia_id: runtime.external_ids.ia_id.clone().unwrap_or_default(),
-            openlibrary_id: runtime
-                .external_ids
-                .openlibrary_id
-                .clone()
-                .unwrap_or_default(),
-            libgen_id: runtime.external_ids.libgen_id.clone().unwrap_or_default(),
-            origin_mirror: runtime.origin_mirror.clone(),
             season: runtime
                 .season
                 .map(|season| season.to_string())
@@ -5036,10 +4240,23 @@ impl TemplateContext {
                 .year
                 .map(|year| year.to_string())
                 .unwrap_or_default(),
+            romaji_title: runtime
+                .romaji_title
+                .as_deref()
+                .map(sanitize_title_placeholder)
+                .unwrap_or_default(),
+            native_title: runtime
+                .native_title
+                .as_deref()
+                .map(sanitize_title_placeholder)
+                .unwrap_or_default(),
+            episodes_count: runtime
+                .episodes_count
+                .map(|count| count.to_string())
+                .unwrap_or_default(),
+            format: runtime.format.clone().unwrap_or_default(),
             language: String::new(),
             lang: String::new(),
-            language_iso: String::new(),
-            language_name: String::new(),
         }
     }
 
@@ -5049,8 +4266,6 @@ impl TemplateContext {
         };
         self.language = normalize_language_code(raw).unwrap_or_default();
         self.lang = language_short_code(raw);
-        self.language_iso = language_iso639_2(raw);
-        self.language_name = language_english_name(raw);
     }
 
     fn value(&self, placeholder: &str) -> &str {
@@ -5063,8 +4278,6 @@ impl TemplateContext {
             "imdb_id" => &self.imdb_id,
             "tmdb_id" => &self.tmdb_id,
             "anilist_id" => &self.anilist_id,
-            "ia_id" => &self.ia_id,
-            "openlibrary_id" => &self.openlibrary_id,
             "season" => &self.season,
             "episode" => &self.episode,
             "media_type" => &self.media_type,
@@ -5074,8 +4287,6 @@ impl TemplateContext {
             "year" => &self.year,
             "language" => &self.language,
             "lang" => &self.lang,
-            "language_iso" => &self.language_iso,
-            "language_name" => &self.language_name,
             _ => "",
         }
     }
@@ -5086,9 +4297,6 @@ fn media_type_key(media_type: MediaType) -> &'static str {
         MediaType::Movie => "movie",
         MediaType::Series => "series",
         MediaType::Anime => "anime",
-        MediaType::Manga => "manga",
-        MediaType::Manhwa => "manhwa",
-        MediaType::Book => "book",
     }
 }
 
@@ -5105,17 +4313,7 @@ fn percent_encode_path(value: &str) -> String {
     encoded
 }
 
-const OPTIONAL_LANGUAGE_PLACEHOLDERS: [&str; 4] =
-    ["language", "lang", "language_iso", "language_name"];
-
-fn is_plausible_archive_id(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty()
-        && !trimmed.starts_with('/')
-        && !trimmed.starts_with('.')
-        && !trimmed.contains('/')
-        && !trimmed.contains("://")
-}
+const OPTIONAL_LANGUAGE_PLACEHOLDERS: [&str; 2] = ["language", "lang"];
 
 fn remove_optional_placeholder(rendered: &mut String, placeholder: &str) {
     let needle = format!("{{{placeholder}}}");
@@ -5215,22 +4413,7 @@ fn render_url_template(template: &str, context: &TemplateContext, plugin_id: &st
         if !rendered.contains(&needle) {
             continue;
         }
-        let raw_value = context.value(placeholder);
-        let fallback_archive_id;
-        let value = if placeholder == "ia_id" && raw_value.is_empty() {
-            let id_candidate = context.value("id");
-            let media_candidate = context.value("media_id");
-            fallback_archive_id = if is_plausible_archive_id(id_candidate) {
-                id_candidate
-            } else if is_plausible_archive_id(media_candidate) {
-                media_candidate
-            } else {
-                ""
-            };
-            fallback_archive_id
-        } else {
-            raw_value
-        };
+        let value = context.value(placeholder);
         if value.is_empty() {
             return Err(MythraError::Upstream(format!(
                 "plugin '{plugin_id}': placeholder '{{{placeholder}}}' sem valor para o template '{}'",
@@ -5846,106 +5029,6 @@ impl VideoProvider for DynamicPluginProvider {
     }
 }
 
-#[async_trait]
-impl ReadingProvider for DynamicPluginProvider {
-    fn id(&self) -> &str {
-        &self.manifest.id
-    }
-
-    fn name(&self) -> &str {
-        &self.manifest.name
-    }
-
-    fn supports(&self, media_type: Option<MediaType>) -> bool {
-        self.manifest.supports_media_type(media_type)
-    }
-
-    async fn search(&self, query: &str) -> Result<Vec<MediaItem>> {
-        self.execute_search(query, None, &RequestOptions::default())
-            .await
-    }
-
-    async fn search_with_options(
-        &self,
-        query: &str,
-        options: &RequestOptions,
-    ) -> Result<Vec<MediaItem>> {
-        self.execute_search(query, None, options).await
-    }
-
-    async fn get_chapters(&self, media_id: &str) -> Result<Vec<ContentUnit>> {
-        self.execute_chapters(media_id, &RequestOptions::default())
-            .await
-    }
-
-    async fn get_chapters_with_options(
-        &self,
-        media_id: &str,
-        options: &RequestOptions,
-    ) -> Result<Vec<ContentUnit>> {
-        self.execute_chapters(media_id, options).await
-    }
-
-    async fn get_pages(&self, chapter_id: &str) -> Result<Vec<PageSource>> {
-        self.execute_pages(chapter_id, &RequestOptions::default())
-            .await
-    }
-
-    async fn get_pages_with_options(
-        &self,
-        chapter_id: &str,
-        options: &RequestOptions,
-    ) -> Result<Vec<PageSource>> {
-        self.execute_pages(chapter_id, options).await
-    }
-
-    async fn get_details(&self, media_id: &str) -> Result<MediaItem> {
-        self.execute_details(media_id).await
-    }
-
-    fn supports_direct_resolution(&self, item: &MediaItem) -> bool {
-        self.supports_direct_reading(item)
-    }
-
-    fn merge_catalog_context(&self, plugin_media_id: &str, catalog_item: &MediaItem) {
-        self.merge_catalog_context_impl(plugin_media_id, catalog_item);
-    }
-
-    async fn get_direct_chapters(
-        &self,
-        catalog_item: &MediaItem,
-    ) -> Result<Option<Vec<ContentUnit>>> {
-        self.execute_direct_chapters(catalog_item, &RequestOptions::default())
-            .await
-    }
-
-    async fn get_direct_chapters_with_options(
-        &self,
-        catalog_item: &MediaItem,
-        options: &RequestOptions,
-    ) -> Result<Option<Vec<ContentUnit>>> {
-        self.execute_direct_chapters(catalog_item, options).await
-    }
-
-    async fn get_direct_pages(
-        &self,
-        catalog_item: &MediaItem,
-        unit: &DirectUnitContext,
-    ) -> Result<Option<Vec<PageSource>>> {
-        self.execute_direct_pages(catalog_item, unit, &RequestOptions::default())
-            .await
-    }
-
-    async fn get_direct_pages_with_options(
-        &self,
-        catalog_item: &MediaItem,
-        unit: &DirectUnitContext,
-        options: &RequestOptions,
-    ) -> Result<Option<Vec<PageSource>>> {
-        self.execute_direct_pages(catalog_item, unit, options).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6182,7 +5265,7 @@ mod tests {
 
         // Filtro de tipo é aplicado pelo MetadataProvider.
         assert!(
-            MetadataProvider::search(&provider, "matrix", Some(MediaType::Book))
+            MetadataProvider::search(&provider, "matrix", Some(MediaType::Anime))
                 .await
                 .unwrap()
                 .is_empty()
@@ -6215,7 +5298,6 @@ mod tests {
                 assert_eq!(title, "Pilot");
                 assert_eq!(air_date.as_deref(), Some("2026-01-02"));
             }
-            other => panic!("esperava episódio, recebeu {other:?}"),
         }
         match &episodes[1] {
             ContentUnit::Episode {
@@ -6232,7 +5314,6 @@ mod tests {
                 assert_eq!(title, "Episódio 2");
                 assert!(air_date.is_none());
             }
-            other => panic!("esperava episódio, recebeu {other:?}"),
         }
 
         let streams = VideoProvider::get_streams(&provider, "e1").await.unwrap();
@@ -6270,7 +5351,7 @@ mod tests {
 
     async fn html_requires_referer(headers: &HeaderMap) -> bool {
         headers.get("referer").and_then(|value| value.to_str().ok())
-            == Some("https://reader.example/")
+            == Some("https://video.example/")
     }
 
     async fn html_search(
@@ -6280,19 +5361,19 @@ mod tests {
         if !html_requires_referer(&headers).await {
             return (StatusCode::UNAUTHORIZED, "missing referer").into_response();
         }
-        if query.get("q").map(String::as_str) != Some("alice") {
+        if query.get("q").map(String::as_str) != Some("frieren") {
             return (StatusCode::BAD_REQUEST, "bad query").into_response();
         }
         (
             [(CONTENT_TYPE, "text/html; charset=utf-8")],
             r#"<!doctype html><html><body>
-                <article class="book" data-id="b1">
-                  <a class="title" href="/books/b1">Alice no País das Maravilhas</a>
-                  <img class="cover" src="/covers/b1.jpg" alt="capa">
-                  <p class="summary">Uma menina curiosa cai na toca do coelho.</p>
+                <article class="anime" data-id="a1">
+                  <a class="title" href="/anime/a1">Frieren: Beyond Journey's End</a>
+                  <img class="cover" src="/covers/a1.jpg" alt="capa">
+                  <p class="summary">Uma maga elfa viaja pelo mundo.</p>
                 </article>
-                <article class="book" data-id="b2">
-                  <a class="title" href="/books/b2">Alice Através do Espelho</a>
+                <article class="anime" data-id="a2">
+                  <a class="title" href="/anime/a2">Sousou no Frieren</a>
                 </article>
             </body></html>"#,
         )
@@ -6303,15 +5384,15 @@ mod tests {
         if !html_requires_referer(&headers).await {
             return (StatusCode::UNAUTHORIZED, "missing referer").into_response();
         }
-        if id != "b1" {
+        if id != "a1" {
             return (StatusCode::NOT_FOUND, "not found").into_response();
         }
         (
             [(CONTENT_TYPE, "text/html; charset=utf-8")],
             r#"<!doctype html><html><body>
-                <main class="book" data-id="b1">
-                  <h1>Alice no País das Maravilhas</h1>
-                  <img class="cover" src="/covers/b1.jpg" alt="capa">
+                <main class="anime" data-id="a1">
+                  <h1>Frieren: Beyond Journey's End</h1>
+                  <img class="cover" src="/covers/a1.jpg" alt="capa">
                   <div class="desc">Resumo <b>completo</b> da obra.</div>
                 </main>
             </body></html>"#,
@@ -6319,39 +5400,36 @@ mod tests {
             .into_response()
     }
 
-    async fn html_chapters(headers: HeaderMap, Path(id): Path<String>) -> Response {
+    async fn html_episodes(headers: HeaderMap, Path(id): Path<String>) -> Response {
         if !html_requires_referer(&headers).await {
             return (StatusCode::UNAUTHORIZED, "missing referer").into_response();
         }
-        if id != "b1" {
+        if id != "a1" {
             return (StatusCode::NOT_FOUND, "not found").into_response();
         }
         (
             [(CONTENT_TYPE, "text/html; charset=utf-8")],
             r#"<!doctype html><html><body>
                 <ul>
-                  <li class="chapter" data-id="c1"><a href="/read/c1">Capítulo 1 — A Toca do Coelho</a></li>
-                  <li class="chapter" data-id="c2"><a href="/read/c2">Capítulo 2 — A Lagoa de Lágrimas</a></li>
+                  <li class="episode" data-id="e1"><a href="/watch/e1">Episódio 1</a></li>
+                  <li class="episode" data-id="e2"><a href="/watch/e2">Episódio 2</a></li>
                 </ul>
             </body></html>"#,
         )
             .into_response()
     }
 
-    async fn html_pages(headers: HeaderMap, Path(id): Path<String>) -> Response {
+    async fn html_streams(headers: HeaderMap, Path(id): Path<String>) -> Response {
         if !html_requires_referer(&headers).await {
             return (StatusCode::UNAUTHORIZED, "missing referer").into_response();
         }
-        if id != "c1" {
+        if id != "e1" {
             return (StatusCode::NOT_FOUND, "not found").into_response();
         }
         (
             [(CONTENT_TYPE, "text/html; charset=utf-8")],
             r#"<!doctype html><html><body>
-                <div class="pages">
-                  <img class="page" src="/pages/c1-1.jpg" alt="página 1">
-                  <img class="page" src="/pages/c1-2.jpg" alt="página 2">
-                </div>
+                <video><source src="/media/e1.m3u8" type="application/vnd.apple.mpegurl"></video>
             </body></html>"#,
         )
             .into_response()
@@ -6359,22 +5437,22 @@ mod tests {
 
     fn html_manifest(base: &str) -> PluginManifest {
         serde_json::from_value(json!({
-            "id": "custom-opds",
-            "name": "Custom OPDS",
+            "id": "custom-html-video",
+            "name": "Custom HTML Video",
             "version": "0.2.0",
             "author": "Mythra Tests",
-            "description": "Plugin HTML de leitura",
-            "capabilities": ["metadata", "reading"],
-            "default_media_type": "book",
-            "default_headers": { "Referer": "https://reader.example/" },
+            "description": "Plugin HTML de anime",
+            "capabilities": ["metadata", "video"],
+            "default_media_type": "anime",
+            "default_headers": { "Referer": "https://video.example/" },
             "endpoints": {
                 "search": {
                     "url_template": format!("{base}/catalog?q={{query}}"),
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "article.book",
+                        "item_selector": "article.anime",
                         "fields": {
-                            "id": { "selector": "article.book", "attribute": "data-id" },
+                            "id": { "selector": "article.anime", "attribute": "data-id" },
                             "title": { "selector": "a.title", "attribute": "text" },
                             "poster_url": { "selector": "img.cover", "attribute": "src" },
                             "synopsis": { "selector": ".summary" }
@@ -6382,36 +5460,36 @@ mod tests {
                     }
                 },
                 "details": {
-                    "url_template": format!("{base}/books/{{id}}"),
+                    "url_template": format!("{base}/anime/{{id}}"),
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "main.book",
+                        "item_selector": "main.anime",
                         "fields": {
-                            "id": { "selector": "main.book", "attribute": "data-id" },
+                            "id": { "selector": "main.anime", "attribute": "data-id" },
                             "title": { "selector": "h1" },
                             "synopsis": { "selector": ".desc", "attribute": "text" },
                             "poster_url": { "selector": "img.cover", "attribute": "src" }
                         }
                     }
                 },
-                "chapters": {
-                    "url_template": format!("{base}/books/{{id}}/chapters"),
+                "episodes": {
+                    "url_template": format!("{base}/anime/{{id}}/episodes"),
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "li.chapter",
+                        "item_selector": "li.episode",
                         "fields": {
-                            "id": { "selector": "li.chapter", "attribute": "data-id" },
+                            "id": { "selector": "li.episode", "attribute": "data-id" },
                             "title": { "selector": "a" }
                         }
                     }
                 },
-                "pages": {
-                    "url_template": format!("{base}/read/{{id}}/pages"),
+                "streams": {
+                    "url_template": format!("{base}/watch/{{unit_id}}"),
                     "extractor": {
                         "type": "html_css",
-                        "item_selector": "img.page",
+                        "item_selector": "video source",
                         "fields": {
-                            "image_url": { "selector": "img.page", "attribute": "src" }
+                            "url": { "selector": "video source", "attribute": "src" }
                         }
                     }
                 }
@@ -6421,88 +5499,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn html_css_runtime_extracts_search_details_chapters_and_pages() {
+    async fn html_css_runtime_extracts_search_details_episodes_and_streams() {
         let router = Router::new()
             .route("/catalog", get(html_search))
-            .route("/books/{id}", get(html_details))
-            .route("/books/{id}/chapters", get(html_chapters))
-            .route("/read/{id}/pages", get(html_pages));
+            .route("/anime/{id}", get(html_details))
+            .route("/anime/{id}/episodes", get(html_episodes))
+            .route("/watch/{id}", get(html_streams));
         let (base, server) = spawn_router(router).await;
 
         let provider = DynamicPluginProvider::new(html_manifest(&base), test_client()).unwrap();
 
-        let items = MetadataProvider::search(&provider, "alice", Some(MediaType::Book))
+        let items = MetadataProvider::search(&provider, "frieren", Some(MediaType::Anime))
             .await
             .unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].id, "b1");
-        assert_eq!(items[0].title, "Alice no País das Maravilhas");
-        assert_eq!(items[0].media_type, MediaType::Book);
-        assert_eq!(items[0].poster_url, Some(format!("{base}/covers/b1.jpg")));
+        assert_eq!(items[0].id, "a1");
+        assert_eq!(items[0].title, "Frieren: Beyond Journey's End");
+        assert_eq!(items[0].media_type, MediaType::Anime);
+        assert_eq!(items[0].poster_url, Some(format!("{base}/covers/a1.jpg")));
         assert_eq!(
             items[0].synopsis.as_deref(),
-            Some("Uma menina curiosa cai na toca do coelho.")
+            Some("Uma maga elfa viaja pelo mundo.")
         );
-        assert_eq!(items[1].id, "b2");
-        assert_eq!(items[1].title, "Alice Através do Espelho");
+        assert_eq!(items[1].id, "a2");
+        assert_eq!(items[1].title, "Sousou no Frieren");
         assert!(items[1].poster_url.is_none());
 
-        // O fallback de tipo vem de default_media_type; filtro diferente => vazio.
         assert!(
-            MetadataProvider::search(&provider, "alice", Some(MediaType::Movie))
+            MetadataProvider::search(&provider, "frieren", Some(MediaType::Movie))
                 .await
                 .unwrap()
                 .is_empty()
         );
 
-        let details = MetadataProvider::get_details(&provider, "b1")
+        let details = MetadataProvider::get_details(&provider, "a1")
             .await
             .unwrap();
-        assert_eq!(details.title, "Alice no País das Maravilhas");
+        assert_eq!(details.title, "Frieren: Beyond Journey's End");
         assert_eq!(
             details.synopsis.as_deref(),
             Some("Resumo completo da obra.")
         );
-        assert_eq!(details.poster_url, Some(format!("{base}/covers/b1.jpg")));
+        assert_eq!(details.poster_url, Some(format!("{base}/covers/a1.jpg")));
 
-        let chapters = ReadingProvider::get_chapters(&provider, "b1")
-            .await
-            .unwrap();
-        assert_eq!(chapters.len(), 2);
-        match &chapters[0] {
-            ContentUnit::Chapter {
-                id,
-                number,
-                title,
-                download_url,
-                ..
-            } => {
-                assert_eq!(id, "c1");
-                assert_eq!(*number, 1.0);
-                assert_eq!(title, "Capítulo 1 — A Toca do Coelho");
-                assert!(download_url.is_none());
-            }
-            other => panic!("esperava capítulo, recebeu {other:?}"),
-        }
-        match &chapters[1] {
-            ContentUnit::Chapter { id, number, .. } => {
-                assert_eq!(id, "c2");
-                assert!((*number - 2.0).abs() < f32::EPSILON);
-            }
-            other => panic!("esperava capítulo, recebeu {other:?}"),
-        }
+        let episodes = VideoProvider::get_episodes(&provider, "a1").await.unwrap();
+        assert_eq!(episodes.len(), 2);
+        let ContentUnit::Episode { id, title, .. } = &episodes[0];
+        assert_eq!(id, "e1");
+        assert_eq!(title, "Episódio 1");
+        let ContentUnit::Episode { id, .. } = &episodes[1];
+        assert_eq!(id, "e2");
 
-        let pages = ReadingProvider::get_pages(&provider, "c1").await.unwrap();
-        assert_eq!(pages.len(), 2);
-        assert_eq!(pages[0].index, 1);
-        assert_eq!(pages[0].image_url, format!("{base}/pages/c1-1.jpg"));
-        assert_eq!(pages[1].index, 2);
-        assert_eq!(pages[1].image_url, format!("{base}/pages/c1-2.jpg"));
-        assert!(pages.iter().all(|page| page.content.is_none()));
-        assert!(pages
-            .iter()
-            .all(|page| page.headers.get("referer").map(String::as_str)
-                == Some("https://reader.example/")));
+        let streams = VideoProvider::get_streams(&provider, "e1").await.unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, format!("{base}/media/e1.m3u8"));
+        assert_eq!(
+            streams[0].headers.get("referer").map(String::as_str),
+            Some("https://video.example/")
+        );
 
         server.abort();
     }
@@ -6648,147 +5702,6 @@ mod tests {
         assert_eq!(
             hits,
             vec!["unavailable", "challenge", "empty", "slow", "good"]
-        );
-
-        server.abort();
-    }
-
-    // ------------------ MangaDex / template de imagem -------------------------
-
-    #[tokio::test]
-    async fn mangadex_pages_image_url_template_interpolates_base_and_hash() {
-        let router = Router::new().route(
-            "/at-home/server/{chapter_id}",
-            get(|Path(chapter_id): Path<String>| async move {
-                if chapter_id != "ch-1" {
-                    return (StatusCode::NOT_FOUND, "not found").into_response();
-                }
-                Json(json!({
-                    "baseUrl": "https://uploads.mangadex.org",
-                    "chapter": {
-                        "hash": "hash-abc",
-                        "data": ["page-1.jpg", "page-2.png"],
-                        "dataSaver": ["small-1.jpg"]
-                    }
-                }))
-                .into_response()
-            }),
-        );
-        let (base, server) = spawn_router(router).await;
-
-        let raw = include_str!("../../plugins-catalog/niche-manga-manhwa.json");
-        let mut value: Value = serde_json::from_str(raw).expect("manifesto mangá");
-        for mirror in value["mirrors"].as_array_mut().unwrap() {
-            let is_mangadex = mirror["id"] == "mangadex";
-            mirror["enabled"] = json!(is_mangadex);
-        }
-        let mangadex = value["mirrors"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|mirror| mirror["id"] == "mangadex")
-            .unwrap();
-        mangadex["endpoints"]["pages"]["fallbacks"][0]["url_template"] =
-            json!(format!("{base}/at-home/server/{{unit_id}}"));
-        mangadex["url_template"] = json!(format!("{base}/at-home/server/{{unit_id}}"));
-        let manifest: PluginManifest = serde_json::from_value(value).unwrap();
-        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
-
-        let pages = ReadingProvider::get_pages(&provider, "ch-1").await.unwrap();
-        assert_eq!(pages.len(), 2);
-        assert_eq!(pages[0].index, 1);
-        assert_eq!(
-            pages[0].image_url,
-            "https://uploads.mangadex.org/data/hash-abc/page-1.jpg"
-        );
-        assert_eq!(pages[1].index, 2);
-        assert_eq!(
-            pages[1].image_url,
-            "https://uploads.mangadex.org/data/hash-abc/page-2.png"
-        );
-        assert!(pages.iter().all(|page| page.content.is_none()));
-
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn mangadex_search_maps_original_language_and_cover_template() {
-        let router = Router::new().route(
-            "/manga",
-            get(|| async {
-                Json(json!({
-                    "data": [
-                        {
-                            "id": "md-ko",
-                            "attributes": {
-                                "title": { "en": "Solo Leveling" },
-                                "description": { "en": "Um caçador desperta." },
-                                "originalLanguage": "ko"
-                            },
-                            "relationships": [
-                                {
-                                    "type": "cover_art",
-                                    "attributes": { "fileName": "cover-ko.jpg" }
-                                }
-                            ]
-                        },
-                        {
-                            "id": "md-ja",
-                            "attributes": {
-                                "title": { "en": "Frieren" },
-                                "description": { "en": "Uma elfa maga." },
-                                "originalLanguage": "ja"
-                            },
-                            "relationships": [
-                                {
-                                    "type": "cover_art",
-                                    "attributes": { "fileName": "cover-ja.jpg" }
-                                }
-                            ]
-                        }
-                    ]
-                }))
-            }),
-        );
-        let (base, server) = spawn_router(router).await;
-
-        let raw = include_str!("../../plugins-catalog/niche-manga-manhwa.json");
-        let mut value: Value = serde_json::from_str(raw).expect("manifesto mangá");
-        for mirror in value["mirrors"].as_array_mut().unwrap() {
-            let is_mangadex = mirror["id"] == "mangadex";
-            mirror["enabled"] = json!(is_mangadex);
-        }
-        let mangadex = value["mirrors"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|mirror| mirror["id"] == "mangadex")
-            .unwrap();
-        mangadex["endpoints"]["search"]["fallbacks"][0]["url_template"] =
-            json!(format!("{base}/manga?title={{query}}"));
-        mangadex["url_template"] = json!(format!("{base}/manga?title={{query}}"));
-        let manifest: PluginManifest = serde_json::from_value(value).unwrap();
-        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
-
-        let items = MetadataProvider::search(&provider, "frieren", None)
-            .await
-            .unwrap();
-        assert_eq!(items.len(), 2);
-        let manhwa = items.iter().find(|item| item.id == "md-ko").unwrap();
-        assert_eq!(manhwa.media_type, MediaType::Manhwa);
-        assert_eq!(
-            manhwa.poster_url.as_deref(),
-            Some("https://uploads.mangadex.org/covers/md-ko/cover-ko.jpg")
-        );
-        assert_eq!(
-            manhwa.external_ids.get("mangadex").map(String::as_str),
-            Some("md-ko")
-        );
-        let manga = items.iter().find(|item| item.id == "md-ja").unwrap();
-        assert_eq!(manga.media_type, MediaType::Manga);
-        assert_eq!(
-            manga.poster_url.as_deref(),
-            Some("https://uploads.mangadex.org/covers/md-ja/cover-ja.jpg")
         );
 
         server.abort();
@@ -6952,7 +5865,6 @@ mod tests {
                 assert_eq!(*season, 2);
                 assert!((*number - 3.0).abs() < f32::EPSILON);
             }
-            other => panic!("esperava episódio, recebeu {other:?}"),
         }
 
         let streams = VideoProvider::get_streams(&provider, "S02E03")
@@ -7121,6 +6033,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type: MediaType::Movie,
             provider_id: "tmdb".into(),
         };
@@ -7354,6 +6271,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type: MediaType::Series,
             provider_id: "tmdb".into(),
         };
@@ -7456,6 +6378,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type: MediaType::Movie,
             provider_id: "tmdb".into(),
         };
@@ -7479,6 +6406,95 @@ mod tests {
         assert!(streams[0].url.starts_with("magnet:?xt=urn:btih:"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn tv_mode_mirror_plan_excludes_torrentio_but_keeps_it_outside_tv() {
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "mirror-tv-test",
+            "name": "Mirror TV Test",
+            "version": "1.0.0",
+            "capabilities": ["video"],
+            "default_media_type": "movie",
+            "media_types": ["movie"],
+            "requires_ids": ["imdb_id"],
+            "mirrors": [
+                {
+                    "id": "torrentio",
+                    "name": "torrentio",
+                    "enabled": true,
+                    "mode": "stremio",
+                    "validation_status": "validated",
+                    "endpoints": {
+                        "streams": {
+                            "url_template": "https://torrentio.strem.fun/stream/movie/{imdb_id}.json",
+                            "method": "GET",
+                            "min_timeout_ms": 8000,
+                            "extractor": {
+                                "type": "json_path",
+                                "root_path": "/streams",
+                                "fields": { "url": "url", "quality": "title" }
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "vidlink",
+                    "name": "vidlink",
+                    "enabled": true,
+                    "mode": "embed",
+                    "validation_status": "pending",
+                    "endpoints": {
+                        "streams": {
+                            "url_template": "https://vidlink.pro/movie/{imdb_id}",
+                            "method": "GET",
+                            "min_timeout_ms": 8000,
+                            "extractor": {
+                                "type": "regex",
+                                "pattern": "https://cdn\\.example/(?P<url>[^\"']+)",
+                                "fields": { "url": "url" }
+                            }
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("manifesto de espelhos TV");
+        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
+
+        let tv_plan = provider
+            .mirror_plan(PluginAction::Streams, Some(MediaType::Movie), None, true)
+            .expect("plano TV");
+        assert!(tv_plan.enabled.iter().all(|(_, mirror)| mirror.id != "torrentio"));
+        assert!(tv_plan.enabled.iter().any(|(_, mirror)| mirror.id == "vidlink"));
+        assert!(tv_plan
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.mirror_id != "torrentio"));
+
+        let normal_plan = provider
+            .mirror_plan(PluginAction::Streams, Some(MediaType::Movie), None, false)
+            .expect("plano normal");
+        assert!(normal_plan
+            .enabled
+            .iter()
+            .any(|(_, mirror)| mirror.id == "torrentio"));
+
+        let tv_state = action_mirror_state_for(
+            "mirror-tv-test",
+            "streams",
+            Some(MediaType::Movie),
+            None,
+            true,
+        );
+        assert_eq!(
+            tv_state.enabled_mirror.as_ref().map(|(id, _, _)| id.as_str()),
+            Some("vidlink")
+        );
+        assert!(tv_state
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.mirror_id != "torrentio"));
     }
 
     #[derive(Clone, Default)]
@@ -7568,6 +6584,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type: MediaType::Movie,
             provider_id: "tmdb".into(),
         };
@@ -7683,363 +6704,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn language_filter_propagates_to_template_and_prioritizes_results_and_chapters() {
-        async fn search_lang() -> Response {
-            Json(json!({
-                "items": [
-                    {"id": "en", "title": "English Book", "lang": "en"},
-                    {"id": "pt", "title": "Livro Português", "lang": "pt"}
-                ]
-            }))
-            .into_response()
-        }
-        async fn chapters_lang() -> Response {
-            Json(json!({
-                "chapters": [
-                    {"hid": "en-chapter", "chap": "1", "title": "Chapter 1", "lang": "en"},
-                    {"hid": "pt-chapter", "chap": "2", "title": "Capítulo 2", "lang": "pt"}
-                ]
-            }))
-            .into_response()
-        }
-        let router = Router::new()
-            .route("/search", get(search_lang))
-            .route("/chapters", get(chapters_lang));
-        let (base, server) = spawn_router(router).await;
-
-        let manifest: PluginManifest = serde_json::from_value(json!({
-            "id": "language-plugin",
-            "name": "Language Plugin",
-            "version": "1.0.0",
-            "capabilities": ["metadata", "reading"],
-            "default_media_type": "manga",
-            "media_types": ["manga"],
-            "mirrors": [{
-                "id": "lang-mirror",
-                "name": "lang-mirror",
-                "enabled": true,
-                "validation_status": "validated",
-                "endpoints": {
-                    "search": {
-                        "fallbacks": [{
-                            "url_template": format!("{base}/search?q={{query}}&languages={{lang}}"),
-                            "extractor": {
-                                "type": "json_path",
-                                "root_path": "/items",
-                                "fields": {"id": "id", "title": "title", "language": "lang"}
-                            }
-                        }]
-                    },
-                    "details": {
-                        "fallbacks": [{
-                            "url_template": format!("{base}/search?id={{id}}"),
-                            "extractor": {
-                                "type": "json_path",
-                                "root_path": "",
-                                "fields": {"id": "id", "title": "title"}
-                            }
-                        }]
-                    },
-                    "chapters": {
-                        "fallbacks": [{
-                            "url_template": format!("{base}/chapters?id={{id}}&lang={{lang}}"),
-                            "extractor": {
-                                "type": "json_path",
-                                "root_path": "/chapters",
-                                "fields": {
-                                    "id": "hid",
-                                    "number": "chap",
-                                    "title": "title",
-                                    "language": "lang"
-                                }
-                            }
-                        }]
-                    },
-                    "pages": {
-                        "fallbacks": [{
-                            "url_template": format!("{base}/pages?id={{id}}"),
-                            "extractor": {
-                                "type": "json_path",
-                                "root_path": "/pages",
-                                "fields": {"image_url": "url"}
-                            }
-                        }]
-                    }
-                }
-            }]
-        }))
-        .expect("manifesto de idioma");
-        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
-
-        let items = MetadataProvider::search_with_options(
-            &provider,
-            "livro",
-            Some(MediaType::Manga),
-            &RequestOptions::new(None, Some("pt-BR")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(items[0].id, "pt");
-        assert_eq!(items[0].language.as_deref(), Some("pt-BR"));
-        assert_eq!(items[1].id, "en");
-
-        let chapters = ReadingProvider::get_chapters_with_options(
-            &provider,
-            "m1",
-            &RequestOptions::new(None, Some("pt-BR")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(chapters[0].id(), "pt-chapter");
-        match &chapters[0] {
-            ContentUnit::Chapter { language, .. } => {
-                assert_eq!(language.as_deref(), Some("pt-BR"));
-            }
-            other => panic!("esperava capítulo, recebeu {other:?}"),
-        }
-
-        // Sem idioma selecionado, o parâmetro opcional é removido do template.
-        let url = render_url_template(
-            &format!("{base}/search?q={{query}}&languages={{lang}}"),
-            &TemplateContext::new(
-                "livro",
-                "",
-                "",
-                "",
-                "1",
-                &RuntimeContext::default(),
-                MediaType::Manga,
-                &base,
-            ),
-            "language-plugin",
-        )
-        .unwrap();
-        assert!(!url.as_str().contains("languages="), "{url}");
-
-        // Cláusula percent-encoded do Internet Archive também é removida
-        // quando nenhum idioma foi escolhido e aplicada quando há idioma.
-        let archive_template = "https://archive.org/advancedsearch.php?q={query}%20AND%20language%3A%28{language_name}%29&output=json";
-        let no_lang_url = render_url_template(
-            archive_template,
-            &TemplateContext::new(
-                "dom casmurro",
-                "",
-                "",
-                "",
-                "1",
-                &RuntimeContext::default(),
-                MediaType::Book,
-                "https://archive.org",
-            ),
-            "language-plugin",
-        )
-        .unwrap();
-        assert_eq!(
-            no_lang_url.as_str(),
-            "https://archive.org/advancedsearch.php?q=dom%20casmurro&output=json"
-        );
-        let mut all_languages_context = TemplateContext::new(
-            "dom casmurro",
-            "",
-            "",
-            "",
-            "1",
-            &RuntimeContext::default(),
-            MediaType::Book,
-            "https://archive.org",
-        );
-        all_languages_context.apply_language(Some("Todos"));
-        let all_languages_url =
-            render_url_template(archive_template, &all_languages_context, "language-plugin")
-                .unwrap();
-        assert_eq!(
-            all_languages_url.as_str(),
-            "https://archive.org/advancedsearch.php?q=dom%20casmurro&output=json"
-        );
-        let mut pt_context = TemplateContext::new(
-            "dom casmurro",
-            "",
-            "",
-            "",
-            "1",
-            &RuntimeContext::default(),
-            MediaType::Book,
-            "https://archive.org",
-        );
-        pt_context.apply_language(Some("pt-BR"));
-        let pt_url = render_url_template(archive_template, &pt_context, "language-plugin").unwrap();
-        assert!(
-            pt_url.as_str().contains("language%3A%28Portuguese%29"),
-            "{pt_url}"
-        );
-
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn ia_id_placeholder_falls_back_to_id_and_missing_ia_only_fails_that_mirror() {
-        let context = TemplateContext::new(
-            "",
-            "archive-item-1",
-            "",
-            "",
-            "1",
-            &RuntimeContext::default(),
-            MediaType::Book,
-            "https://archive.org",
-        );
-        let url =
-            render_url_template("https://archive.org/metadata/{ia_id}", &context, "books").unwrap();
-        assert_eq!(url.as_str(), "https://archive.org/metadata/archive-item-1");
-
-        let work_context = TemplateContext::new(
-            "",
-            "/works/OL1W",
-            "",
-            "",
-            "1",
-            &RuntimeContext::default(),
-            MediaType::Book,
-            "https://openlibrary.org",
-        );
-        let error = render_url_template(
-            "https://archive.org/metadata/{ia_id}",
-            &work_context,
-            "books",
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("ia_id"), "{error}");
-
-        async fn metadata(Path(id): Path<String>) -> Response {
-            match id.as_str() {
-                "ia-good" => Json(json!({
-                    "files": [{"name": "ia-good.pdf", "title": "Livro Archive"}]
-                }))
-                .into_response(),
-                _ => (StatusCode::NOT_FOUND, "missing").into_response(),
-            }
-        }
-        let router = Router::new().route("/metadata/{id}", get(metadata));
-        let (base, server) = spawn_router(router).await;
-
-        let manifest: PluginManifest = serde_json::from_value(json!({
-            "id": "ia-test",
-            "name": "IA Test",
-            "version": "1.0.0",
-            "capabilities": ["reading"],
-            "default_media_type": "book",
-            "media_types": ["book"],
-            "mirrors": [
-                {
-                    "id": "openlibrary",
-                    "name": "openlibrary",
-                    "enabled": true,
-                    "validation_status": "validated",
-                    "endpoints": {
-                        "chapters": {
-                            "fallbacks": [{
-                                "url_template": format!("{base}/metadata/{{ia_id}}"),
-                                "extractor": {
-                                    "type": "json_path",
-                                    "root_path": "/files",
-                                    "fields": {"id": "name", "title": "title"}
-                                }
-                            }]
-                        },
-                        "pages": {
-                            "fallbacks": [{
-                                "url_template": format!("{base}/metadata/{{ia_id}}"),
-                                "extractor": {
-                                    "type": "json_path",
-                                    "root_path": "/files",
-                                    "fields": {"content": "name"}
-                                }
-                            }]
-                        }
-                    }
-                },
-                {
-                    "id": "archive",
-                    "name": "archive",
-                    "enabled": true,
-                    "validation_status": "pending",
-                    "endpoints": {
-                        "chapters": {
-                            "fallbacks": [{
-                                "url_template": format!("{base}/metadata/ia-good"),
-                                "extractor": {
-                                    "type": "json_path",
-                                    "root_path": "/files",
-                                    "fields": {"id": "name", "title": "title"}
-                                }
-                            }]
-                        },
-                        "pages": {
-                            "fallbacks": [{
-                                "url_template": format!("{base}/metadata/ia-good"),
-                                "extractor": {
-                                    "type": "json_path",
-                                    "root_path": "/files",
-                                    "fields": {"content": "name"}
-                                }
-                            }]
-                        }
-                    }
-                }
-            ]
-        }))
-        .expect("manifesto archive");
-        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
-
-        let mut mirror_item = MediaItem {
-            id: "ia-good".into(),
-            external_ids: HashMap::new(),
-            tmdb_id: None,
-            imdb_id: None,
-            anilist_id: None,
-            title: "Livro".into(),
-            synopsis: None,
-            poster_url: None,
-            banner_url: None,
-            alternative_titles: Vec::new(),
-            year: None,
-            rating: None,
-            language: None,
-            cache_warning: None,
-            media_type: MediaType::Book,
-            provider_id: "ia-test".into(),
-        };
-        mirror_item
-            .external_ids
-            .insert("ia".to_owned(), "ia-good".to_owned());
-        provider.remember_media_item(&mirror_item);
-        // O contexto do item `openlibrary` não tem `ia_id`: ele falha, mas o
-        // espelho `archive` responde e os demais provedores não são abortados.
-        let mut openlibrary_item = mirror_item.clone();
-        openlibrary_item.id = "/works/OL1W".into();
-        openlibrary_item.external_ids.clear();
-        provider.remember_media_item(&openlibrary_item);
-        let chapters = provider.get_chapters("/works/OL1W").await.unwrap();
-        assert_eq!(chapters.len(), 1);
-        assert_eq!(chapters[0].id(), "ia-good.pdf");
-        let diagnostics = last_diagnostics("ia-test", "chapters");
-        assert!(diagnostics
-            .iter()
-            .find(|diag| diag.mirror_id == "archive")
-            .is_some_and(|diag| diag.status == "ok"));
-        assert!(diagnostics
-            .iter()
-            .find(|diag| diag.mirror_id == "openlibrary")
-            .is_some_and(|diag| diag.status == "failed"
-                && diag
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("ia_id"))));
-
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn embed_mirror_propagates_allow_unsandboxed_to_stream_source() {
         async fn player_html() -> Response {
             (
@@ -8122,6 +6786,11 @@ mod tests {
             rating: None,
             language: None,
             cache_warning: None,
+            romaji_title: None,
+            native_title: None,
+            episodes_count: None,
+            format: None,
+            genres: Vec::new(),
             media_type: MediaType::Movie,
             provider_id: "tmdb".into(),
         };
@@ -8151,166 +6820,6 @@ mod tests {
         server.abort();
     }
 
-    #[derive(Clone, Default)]
-    struct BookMirrorState {
-        hits: Arc<Mutex<Vec<String>>>,
-    }
-
-    async fn book_mirror(
-        Path(provider): Path<String>,
-        State(state): State<BookMirrorState>,
-    ) -> Response {
-        state.hits.lock().unwrap().push(provider.clone());
-        match provider.as_str() {
-            "openlibrary" => Json(json!({
-                "docs": [{
-                    "key": "/works/OL1W",
-                    "title": "Open Library Book",
-                    "cover_i": 1
-                }]
-            }))
-            .into_response(),
-            "archive" => Json(json!({
-                "response": {
-                    "docs": [{
-                        "identifier": "archive-book",
-                        "title": "Archive Book",
-                        "has_fulltext": true,
-                        "public_scan_b": true
-                    }, {
-                        "identifier": "archive-lending",
-                        "title": "Archive Lending Book",
-                        "has_fulltext": false,
-                        "public_scan_b": false
-                    }]
-                }
-            }))
-            .into_response(),
-            "gutendex" => Json(json!({
-                "results": [{
-                    "id": 1342,
-                    "title": "Gutendex Book",
-                    "authors": [{ "name": "Jane Austen" }],
-                    "languages": ["en"],
-                    "formats": {
-                        "image/jpeg": "https://example.test/gutendex.jpg",
-                        "text/html": "https://example.test/gutendex.html"
-                    }
-                }]
-            }))
-            .into_response(),
-            "google-books" => Json(json!({
-                "items": [{
-                    "id": "gb1",
-                    "volumeInfo": { "title": "Google Book" }
-                }]
-            }))
-            .into_response(),
-            _ => (StatusCode::NOT_FOUND, "not found").into_response(),
-        }
-    }
-
-    #[tokio::test]
-    async fn book_plugin_search_aggregates_gutendex_openlibrary_archive_and_google_books() {
-        let state = BookMirrorState::default();
-        let router = Router::new()
-            .route("/{provider}", get(book_mirror))
-            .with_state(state.clone());
-        let (base, server) = spawn_router(router).await;
-
-        let raw = include_str!("../../plugins-catalog/niche-books-comics.json");
-        let mut value: Value = serde_json::from_str(raw).unwrap();
-        for mirror in value["mirrors"].as_array_mut().unwrap() {
-            let id = mirror["id"].as_str().unwrap().to_owned();
-            if let Some(endpoints) = mirror["endpoints"].as_object_mut() {
-                if let Some(search) = endpoints.get_mut("search") {
-                    if let Some(fallbacks) = search["fallbacks"].as_array_mut() {
-                        for spec in fallbacks {
-                            spec["url_template"] = json!(format!("{base}/{id}?q={{query}}"));
-                        }
-                    }
-                }
-            }
-        }
-        let manifest: PluginManifest =
-            serde_json::from_value(value).expect("manifesto de livros deve permanecer válido");
-        let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
-
-        let items = MetadataProvider::search(&provider, "solo leveling", Some(MediaType::Book))
-            .await
-            .expect("busca de livros");
-        let mut titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
-        titles.sort();
-        assert_eq!(
-            titles,
-            vec![
-                "Archive Book",
-                "Google Book",
-                "Gutendex Book",
-                "Open Library Book"
-            ]
-        );
-        assert!(!titles.contains(&"Archive Lending Book"));
-        assert!(items
-            .iter()
-            .all(|item| item.provider_id == "niche-books-comics"));
-        assert!(items.iter().all(|item| item.media_type == MediaType::Book));
-        let archive_item = items
-            .iter()
-            .find(|item| item.title == "Archive Book")
-            .unwrap();
-        assert_eq!(
-            archive_item.external_ids.get("ia").map(String::as_str),
-            Some("archive-book")
-        );
-
-        let diagnostics = last_diagnostics("niche-books-comics", "search");
-        let status_for = |id: &str| {
-            diagnostics
-                .iter()
-                .find(|diag| diag.mirror_id == id)
-                .unwrap_or_else(|| panic!("diagnóstico ausente para {id}: {diagnostics:?}"))
-        };
-        for id in ["gutendex", "openlibrary", "archive", "google-books"] {
-            let diag = status_for(id);
-            assert_eq!(diag.status, "ok", "{diag:?}");
-            assert!(diag.elapsed_ms >= 1, "{diag:?}");
-            assert!(
-                diag.request_url
-                    .as_deref()
-                    .is_some_and(|url| url.starts_with(&base)),
-                "log deve registrar a URL final requisitada: {diag:?}"
-            );
-            assert!(
-                diag.response_snippet
-                    .as_deref()
-                    .is_some_and(|snippet| !snippet.is_empty()),
-                "log deve registrar o início da resposta: {diag:?}"
-            );
-        }
-        assert!(diagnostics.iter().all(|diag| diag.status != "skipped"));
-        let hits = state.hits.lock().unwrap().clone();
-        for id in ["gutendex", "openlibrary", "archive", "google-books"] {
-            assert!(hits.iter().any(|hit| hit == id), "hit ausente: {id}");
-        }
-
-        server.abort();
-    }
-
-    #[test]
-    fn normalizes_manga_search_query_removes_year_and_curly_apostrophes() {
-        assert_eq!(
-            normalize_manga_search_query("Frieren: Beyond Journey’s End 2020"),
-            "Frieren: Beyond Journey's End"
-        );
-        assert_eq!(
-            normalize_manga_search_query("  “Solo   Leveling”  2021  "),
-            "\"Solo Leveling\""
-        );
-        assert_eq!(normalize_manga_search_query("Berserk 1997"), "Berserk");
-        assert_eq!(normalize_manga_search_query("1999"), "");
-    }
-
     #[test]
     fn action_timeout_caps_are_short_and_configurable() {
         assert_eq!(
@@ -8326,16 +6835,8 @@ mod tests {
             5_000
         );
         assert_eq!(
-            effective_action_timeout_ms(PluginAction::Chapters, 15_000),
-            6_000
-        );
-        assert_eq!(
-            effective_action_timeout_ms(PluginAction::Pages, 15_000),
-            6_000
-        );
-        assert_eq!(
             effective_action_timeout_ms(PluginAction::Streams, 20_000),
-            8_000
+            20_000
         );
         assert_eq!(
             effective_action_timeout_ms(PluginAction::Streams, 4_000),
@@ -8343,7 +6844,7 @@ mod tests {
         );
         assert_eq!(
             effective_action_timeout_ms_for(PluginAction::Search, 15_000, true),
-            8_000
+            15_000
         );
         assert_eq!(
             effective_action_timeout_ms_for(PluginAction::Search, 1_000, true),
@@ -8351,7 +6852,7 @@ mod tests {
         );
         assert_eq!(
             effective_action_timeout_ms_for(PluginAction::Search, u64::MAX, true),
-            8_000
+            20_000
         );
     }
 
@@ -8359,14 +6860,14 @@ mod tests {
     async fn parallel_search_returns_when_healthy_mirror_responds_without_waiting_slow_mirror() {
         async fn fast() -> Response {
             Json(json!({
-                "results": [{ "id": "fast-1", "title": "Fast Book" }]
+                "results": [{ "id": "fast-1", "title": "Fast Movie" }]
             }))
             .into_response()
         }
         async fn slow() -> Response {
             tokio::time::sleep(Duration::from_millis(1_500)).await;
             Json(json!({
-                "results": [{ "id": "slow-1", "title": "Slow Book" }]
+                "results": [{ "id": "slow-1", "title": "Slow Movie" }]
             }))
             .into_response()
         }
@@ -8380,8 +6881,8 @@ mod tests {
             "name": "Parallel Search Early",
             "version": "1.0.0",
             "capabilities": ["metadata"],
-            "default_media_type": "book",
-            "media_types": ["book"],
+            "default_media_type": "movie",
+            "media_types": ["movie"],
             "mirrors": [
                 {
                     "id": "slow",
@@ -8447,7 +6948,7 @@ mod tests {
         let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
 
         let started = Instant::now();
-        let items = MetadataProvider::search(&provider, "fast", Some(MediaType::Book))
+        let items = MetadataProvider::search(&provider, "fast", Some(MediaType::Movie))
             .await
             .expect("busca deve retornar resultados do espelho saudável");
         let elapsed = started.elapsed();
@@ -8476,14 +6977,14 @@ mod tests {
     async fn full_test_mode_queries_all_mirrors_without_early_exit() {
         async fn fast() -> Response {
             Json(json!({
-                "results": [{ "id": "fast-1", "title": "Fast Book" }]
+                "results": [{ "id": "fast-1", "title": "Fast Movie" }]
             }))
             .into_response()
         }
         async fn slow() -> Response {
             tokio::time::sleep(Duration::from_millis(400)).await;
             Json(json!({
-                "results": [{ "id": "slow-1", "title": "Slow Book" }]
+                "results": [{ "id": "slow-1", "title": "Slow Movie" }]
             }))
             .into_response()
         }
@@ -8496,8 +6997,8 @@ mod tests {
             "name": "Diagnostics Full Test All",
             "version": "1.0.0",
             "capabilities": ["metadata"],
-            "default_media_type": "book",
-            "media_types": ["book"],
+            "default_media_type": "movie",
+            "media_types": ["movie"],
             "mirrors": [
                 {
                     "id": "slow",
@@ -8567,8 +7068,8 @@ mod tests {
         let started = Instant::now();
         let items = MetadataProvider::search_with_options(
             &provider,
-            "book",
-            Some(MediaType::Book),
+            "movie",
+            Some(MediaType::Movie),
             &options,
         )
         .await
@@ -8595,171 +7096,23 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn google_books_retries_429_uses_api_key_and_caches_in_sqlite() {
-        #[derive(Clone, Default)]
-        struct GoogleBooksState {
-            hits: Arc<Mutex<Vec<String>>>,
-            attempts: Arc<Mutex<u32>>,
-        }
-        async fn volumes(
-            State(state): State<GoogleBooksState>,
-            Query(params): Query<BTreeMap<String, String>>,
-        ) -> Response {
-            state
-                .hits
-                .lock()
-                .unwrap()
-                .push(params.get("key").cloned().unwrap_or_default());
-            let mut attempts = state.attempts.lock().unwrap();
-            *attempts += 1;
-            if *attempts <= 2 {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    [("retry-after", "0.01")],
-                    "quota",
-                )
-                    .into_response();
-            }
-            Json(json!({
-                "items": [{
-                    "id": "gb-1",
-                    "volumeInfo": { "title": "Google Book Cached" }
-                }]
-            }))
-            .into_response()
-        }
-        let state = GoogleBooksState::default();
-        let router = Router::new()
-            .route("/volumes", get(volumes))
-            .with_state(state.clone());
-        let (base, server) = spawn_router(router).await;
-        let manifest: PluginManifest = serde_json::from_value(json!({
-            "id": "google-books-cache-test",
-            "name": "Google Books Cache Test",
-            "version": "1.0.0",
-            "capabilities": ["metadata"],
-            "default_media_type": "book",
-            "media_types": ["book"],
-            "mirrors": [{
-                "id": "google-books",
-                "name": "google-books",
-                "enabled": true,
-                "validation_status": "pending",
-                "endpoints": {
-                    "search": {
-                        "fallbacks": [{
-                            "url_template": format!("{base}/volumes?q={{query}}"),
-                            "min_timeout_ms": 8000,
-                            "extractor": {
-                                "type": "json_path",
-                                "root_path": "/items",
-                                "fields": { "id": "id", "title": "volumeInfo.title" }
-                            }
-                        }]
-                    },
-                    "details": {
-                        "fallbacks": [{
-                            "url_template": format!("{base}/volumes?id={{id}}"),
-                            "min_timeout_ms": 8000,
-                            "extractor": {
-                                "type": "json_path",
-                                "root_path": "/items",
-                                "fields": { "id": "id", "title": "volumeInfo.title" }
-                            }
-                        }]
-                    }
-                }
-            }]
-        }))
-        .expect("manifesto google books");
-        let storage: Arc<dyn StorageRepository> = Arc::new(
-            crate::storage::SqliteStorage::open_in_memory()
-                .await
-                .unwrap(),
-        );
-        let provider = DynamicPluginProvider::new(manifest, test_client())
-            .unwrap()
-            .with_storage(Some(Arc::clone(&storage)))
-            .with_google_books_api_key(Some("test-google-key"));
-        let first = MetadataProvider::search(&provider, "dune", Some(MediaType::Book))
-            .await
-            .expect("busca google books");
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].title, "Google Book Cached");
-        {
-            let hits = state.hits.lock().unwrap();
-            assert_eq!(hits.len(), 3, "deve tentar 2x 429 + 1x sucesso");
-            assert!(hits.iter().all(|key| key == "test-google-key"), "{hits:?}");
-        }
-        let second = MetadataProvider::search(&provider, "dune", Some(MediaType::Book))
-            .await
-            .expect("busca em cache");
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].title, "Google Book Cached");
-        assert_eq!(
-            state.hits.lock().unwrap().len(),
-            3,
-            "cache evitou nova busca"
-        );
-        assert!(storage
-            .get_search_cache("google-books:google-books-cache-test:google-books:book:|dune")
-            .await
-            .unwrap()
-            .is_some());
-        assert!(google_books_backoff_ms(0) < google_books_backoff_ms(1));
-        assert!(google_books_backoff_ms(10) <= GOOGLE_BOOKS_BACKOFF_MAX_MS);
-        server.abort();
-    }
-
-    #[test]
-    fn filters_openlibrary_and_archive_lending_items() {
-        let openlibrary = serde_json::to_vec(&json!({
-            "docs": [
-                {"key": "/works/OL1W", "title": "Free", "has_fulltext": true, "public_scan_b": true},
-                {"key": "/works/OL2W", "title": "Lending", "has_fulltext": false, "public_scan_b": false},
-                {"key": "/works/OL3W", "title": "Unknown"}
-            ]
-        }))
-        .unwrap();
-        let filtered = filter_book_search_body(&openlibrary);
-        let payload: Value = serde_json::from_slice(&filtered).unwrap();
-        let docs = payload["docs"].as_array().unwrap();
-        assert_eq!(docs.len(), 2);
-        assert_eq!(docs[0]["title"], "Free");
-        assert_eq!(docs[1]["title"], "Unknown");
-
-        let archive = serde_json::to_vec(&json!({
-            "response": {"docs": [
-                {"identifier": "lend", "title": "Archive Lend", "has_fulltext": false},
-                {"identifier": "free", "title": "Archive Free", "public_scan_b": true}
-            ]}
-        }))
-        .unwrap();
-        let filtered = filter_book_search_body(&archive);
-        let payload: Value = serde_json::from_slice(&filtered).unwrap();
-        let docs = payload["response"]["docs"].as_array().unwrap();
-        assert_eq!(docs.len(), 1);
-        assert_eq!(docs[0]["identifier"], "free");
-    }
-
     #[test]
     fn normalizes_search_queries_for_all_media_types_and_url_hygiene() {
         assert_eq!(
             normalize_search_query("  Dune:   Part Two & 2024  "),
-            "Dune: Part Two"
+            "Dune: Part Two 2024"
         );
         assert_eq!(
             normalize_search_query("Alice’s Adventures? 1965"),
-            "Alice's Adventures"
+            "Alice's Adventures 1965"
         );
         assert_eq!(
             normalize_search_query("Frieren: Beyond Journey’s End 2020"),
-            "Frieren: Beyond Journey's End"
+            "Frieren: Beyond Journey's End 2020"
         );
         assert_eq!(
             normalize_search_query("“Solo Leveling” 2021"),
-            "\"Solo Leveling\""
+            "\"Solo Leveling\" 2021"
         );
         // Título/placeholder preserva anos que fazem parte do nome.
         assert_eq!(
@@ -8767,7 +7120,11 @@ mod tests {
             "Blade Runner 2049"
         );
         assert_eq!(normalize_search_query("1984"), "1984");
-        assert_eq!(normalize_manga_search_query("1999"), "");
+        assert_eq!(normalize_search_query("Dune (2024)"), "Dune");
+        assert_eq!(
+            normalize_search_query("Blade Runner 2049"),
+            "Blade Runner 2049"
+        );
     }
 
     #[test]
@@ -8877,8 +7234,8 @@ mod tests {
             "name": "Query Hygiene Search",
             "version": "1.0.0",
             "capabilities": ["metadata"],
-            "default_media_type": "book",
-            "media_types": ["book", "movie", "series", "anime", "manga", "manhwa"],
+            "default_media_type": "movie",
+            "media_types": ["movie", "series", "anime"],
             "mirrors": [{
                 "id": "mirror",
                 "name": "mirror",
@@ -8922,10 +7279,10 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                "Dune: Part Two".to_owned(),
-                "Alice's Adventures".to_owned(),
-                "Frieren: Beyond Journey's End".to_owned(),
-                "\"Solo Leveling\"".to_owned(),
+                "Dune: Part Two 2024".to_owned(),
+                "Alice's Adventures 1965".to_owned(),
+                "Frieren: Beyond Journey's End 2020".to_owned(),
+                "\"Solo Leveling\" 2021".to_owned(),
             ]
         );
         server.abort();
@@ -8959,8 +7316,8 @@ mod tests {
             "name": "Circuit Runtime Test",
             "version": "1.0.0",
             "capabilities": ["metadata"],
-            "default_media_type": "book",
-            "media_types": ["book"],
+            "default_media_type": "movie",
+            "media_types": ["movie"],
             "mirrors": [
                 {
                     "id": "unstable",
@@ -9016,7 +7373,7 @@ mod tests {
         let provider = DynamicPluginProvider::new(manifest, test_client()).unwrap();
 
         for _ in 0..2 {
-            let items = MetadataProvider::search(&provider, "book", Some(MediaType::Book))
+            let items = MetadataProvider::search(&provider, "movie", Some(MediaType::Movie))
                 .await
                 .expect("espelho saudável deve responder");
             assert_eq!(items.len(), 1);
@@ -9028,7 +7385,7 @@ mod tests {
         );
         assert_eq!(hits_after_two.iter().filter(|hit| *hit == "ok").count(), 2);
 
-        let items = MetadataProvider::search(&provider, "book", Some(MediaType::Book))
+        let items = MetadataProvider::search(&provider, "movie", Some(MediaType::Movie))
             .await
             .expect("terceira busca deve usar apenas espelho saudável");
         assert_eq!(items.len(), 1);
@@ -9058,8 +7415,8 @@ mod tests {
         let full_options = RequestOptions::default().with_include_all_mirrors(true);
         let items = MetadataProvider::search_with_options(
             &provider,
-            "book",
-            Some(MediaType::Book),
+            "movie",
+            Some(MediaType::Movie),
             &full_options,
         )
         .await

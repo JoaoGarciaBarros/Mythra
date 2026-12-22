@@ -5,19 +5,24 @@ import {
   inferProviderId,
   rememberMediaProvider,
 } from "./api/client";
-import { MythraEmblem } from "./components/MythraLogo";
+import Footer from "./components/Footer";
+import IntroSplash from "./components/IntroSplash";
+import type { IntroResult } from "./components/IntroSplash";
+import { MythraLogo } from "./components/MythraLogo";
 import Navbar from "./components/Navbar";
 import type { ApiStatus, NavTab } from "./components/Navbar";
 import StarsBackground from "./components/StarsBackground";
-import { isReadingMediaType, normalizeLanguage, parseMediaType } from "./lib/format";
-import Home, { type ContinueKind } from "./pages/Home";
+import TvSidebar from "./components/TvSidebar";
+import type { TvSidebarKey } from "./components/TvSidebar";
+import { useTvDpadNavigation } from "./hooks/useTvDpadNavigation";
+import { useTvMode } from "./hooks/useTvMode";
+import { normalizeLanguage, parseMediaType } from "./lib/format";
+import { isTvSearchFilter, type TvSearchFilter } from "./lib/tvTypes";
+import Home from "./pages/Home";
 import type { MediaItem, MediaType, WatchProgress } from "./types/mythra";
 
-// Watch (+ VideoPlayer/hls.js) e Read (+ leitor) são baixados sob demanda.
-// A Home inicial não carrega nenhum dos dois; cada chunk fica em cache após o
-// primeiro uso, mantendo o app leve em 4G/APK.
+// Watch (+ VideoPlayer/hls.js) e telas administrativas carregados sob demanda.
 const Watch = lazy(() => import("./pages/Watch"));
-const Read = lazy(() => import("./pages/Read"));
 const Plugins = lazy(() => import("./pages/Plugins"));
 const Downloads = lazy(() => import("./pages/Downloads"));
 
@@ -25,7 +30,7 @@ function RouteFallback({ label }: { label: string }) {
   return (
     <div className="mx-auto flex min-h-[60dvh] w-full max-w-[1600px] items-center justify-center px-4">
       <div className="flex flex-col items-center gap-4 text-white/65" role="status" aria-live="polite">
-        <MythraEmblem className="h-16 w-16 animate-pulse text-white" />
+        <MythraLogo className="h-16 w-auto animate-pulse" />
         <span className="text-xs font-semibold uppercase tracking-[0.32em] text-white/70">
           MYTHRA
         </span>
@@ -41,12 +46,17 @@ function RouteFallback({ label }: { label: string }) {
 
 export type Route =
   | { name: "home" }
-  | { name: "search"; query: string; mediaType?: MediaType; language?: string }
+  | {
+      name: "search";
+      query: string;
+      mediaType?: MediaType;
+      language?: string;
+      tvFilter?: TvSearchFilter;
+    }
   | { name: "favorites" }
   | { name: "plugins" }
   | { name: "downloads" }
-  | { name: "watch"; provider: string; mediaId: string; unitId?: string }
-  | { name: "read"; provider: string; mediaId: string; unitId?: string };
+  | { name: "watch"; provider: string; mediaId: string; unitId?: string };
 
 const HEALTH_POLL_INTERVAL_MS = 5_000;
 /** Quando offline, reconsulta /api/health rapidamente para reconectar sozinho. */
@@ -68,12 +78,8 @@ function safeDecode(value: string): string {
  * - `#/search?q=...&type=...` → busca
  * - `#/favorites` → favoritos
  * - `#/watch/{provider}/{mediaId}?unit={unitId}` → detalhes + player
- * - `#/read/{provider}/{mediaId}?unit={unitId}` → leitor (livros, mangás, manhwas)
- * - `#/plugins` → gerenciamento de extensões externas
- *
- * Qualquer rota desconhecida cai na home. O roteamento por hash funciona em
- * qualquer hospedagem estática e em WebViews Tauri (incluindo Android), sem
- * exigir fallback de servidor para `index.html`.
+ * - `#/plugins` → gerenciamento de extensões e configurações
+ * - `#/downloads` → fila de downloads offline
  */
 export function parseHash(hash: string): Route {
   const raw = hash.replace(/^#/, "").replace(/^\/+/, "");
@@ -89,11 +95,14 @@ export function parseHash(hash: string): Route {
       return { name: "home" };
     case "search": {
       const language = normalizeLanguage(params.get("lang") ?? params.get("language"));
+      const rawType = params.get("type")?.trim().toLowerCase() ?? "";
+      const filterParam = params.get("filter")?.trim().toLowerCase() ?? "";
       return {
         name: "search",
         query: (params.get("q") ?? "").trim(),
-        mediaType: parseMediaType(params.get("type")),
+        mediaType: parseMediaType(rawType),
         language: language || undefined,
+        tvFilter: isTvSearchFilter(filterParam) ? filterParam : undefined,
       };
     }
     case "favorites":
@@ -102,15 +111,13 @@ export function parseHash(hash: string): Route {
       return { name: "plugins" };
     case "downloads":
       return { name: "downloads" };
-    case "watch":
-    case "read": {
+    case "watch": {
       const provider = segments[1];
       const mediaId = segments[2];
       if (provider && mediaId) {
         const unitId = params.get("unit")?.trim();
-        const name = segments[0] === "read" ? "read" : "watch";
         return {
-          name,
+          name: "watch",
           provider,
           mediaId,
           unitId: unitId ? unitId : undefined,
@@ -123,7 +130,12 @@ export function parseHash(hash: string): Route {
   }
 }
 
-function buildSearchHash(query: string, mediaType?: MediaType, language?: string): string {
+function buildSearchHash(
+  query: string,
+  mediaType?: MediaType,
+  language?: string,
+  tvFilter?: TvSearchFilter,
+): string {
   const params = new URLSearchParams();
   params.set("q", query.trim());
   if (mediaType) {
@@ -133,17 +145,48 @@ function buildSearchHash(query: string, mediaType?: MediaType, language?: string
   if (normalizedLanguage) {
     params.set("lang", normalizedLanguage);
   }
+  if (tvFilter && tvFilter !== "all") {
+    params.set("filter", tvFilter);
+  }
   return `#/search?${params.toString()}`;
 }
 
-function buildUnitHash(
-  kind: "watch" | "read",
-  provider: string,
-  mediaId: string,
-  unitId?: string,
-): string {
-  const base = `#/${kind}/${encodeURIComponent(provider)}/${encodeURIComponent(mediaId)}`;
+function buildWatchHash(provider: string, mediaId: string, unitId?: string): string {
+  const base = `#/watch/${encodeURIComponent(provider)}/${encodeURIComponent(mediaId)}`;
   return unitId ? `${base}?unit=${encodeURIComponent(unitId)}` : base;
+}
+
+function activeTabForRoute(route: Route): NavTab | null {
+  switch (route.name) {
+    case "home":
+    case "favorites":
+    case "plugins":
+    case "downloads":
+      return route.name;
+    case "watch":
+      return null;
+    case "search":
+      if (route.mediaType === "movie") return "movies";
+      if (route.mediaType === "series") return "series";
+      if (route.mediaType === "anime") return "anime";
+      return "search";
+  }
+}
+
+function tvSidebarKeyForRoute(route: Route): TvSidebarKey {
+  switch (route.name) {
+    case "home":
+      return "home";
+    case "favorites":
+      return "favorites";
+    case "plugins":
+      return "plugins";
+    case "search":
+      return "search";
+    case "downloads":
+    case "watch":
+      return null;
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -153,30 +196,58 @@ function buildUnitHash(
 /**
  * Shell da aplicação: Navbar, health check periódico, roteamento hash e
  * coordenação do flush de progresso.
- *
- * Antes de desmontar a tela Watch em qualquer navegação (links da Navbar,
- * botão Voltar, histórico do navegador), o listener de `hashchange` aguarda o
- * `flush()` registrado pelo Watch. Assim a Home já monta lendo o progresso
- * recém-salvo no backend, sem corrida entre POST e GET.
  */
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
+  const [introMounted, setIntroMounted] = useState(true);
+  const [bootResult, setBootResult] = useState<IntroResult | null>(null);
   const [apiStatus, setApiStatus] = useState<ApiStatus>("checking");
   const [apiVersion, setApiVersion] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
+  const [healthRetryToken, setHealthRetryToken] = useState(0);
+  const shellReady = bootResult !== null;
+  const { tvMode } = useTvMode();
+  const tvRouteKey =
+    route.name === "watch"
+      ? `watch:${route.provider}:${route.mediaId}`
+      : route.name;
+  useTvDpadNavigation(tvMode, tvRouteKey);
 
   const flushRef = useRef<(() => Promise<void>) | null>(null);
+  const lastTvReturnHashRef = useRef("#/");
+
+  useEffect(() => {
+    if (route.name !== "watch") {
+      const hash = window.location.hash || "#/";
+      lastTvReturnHashRef.current = hash;
+      try {
+        window.sessionStorage.setItem("mythra-tv-return-hash", hash);
+      } catch {
+        // sessionStorage indisponível: usa apenas a referência em memória.
+      }
+    }
+  }, [route]);
 
   const registerFlush = useCallback((flush: (() => Promise<void>) | null) => {
     flushRef.current = flush;
   }, []);
 
-  // Health check em `/api/health`: na montagem, a cada 5 s quando online e a
-  // cada 2 s quando offline (reconecta sozinho após queda/reinício rápido do
-  // backend), além de eventos online/offline/visibilidade da WebView e de
-  // falhas de conexão notificadas pelo cliente HTTP.
+  const handleIntroReady = useCallback((result: IntroResult) => {
+    setApiStatus(result.apiStatus);
+    setApiVersion(result.apiVersion);
+    setApiError(result.apiError);
+    setBootResult(result);
+  }, []);
+
+  const handleIntroFinished = useCallback(() => {
+    setIntroMounted(false);
+  }, []);
+
   useEffect(() => {
+    if (!shellReady) {
+      return;
+    }
     let cancelled = false;
     let timer: number | undefined;
     let generation = 0;
@@ -273,11 +344,18 @@ export default function App() {
       window.removeEventListener("mythra:connection-error", handleConnectionError);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
+    // O polling só começa quando a intro revela a interface; a intro faz o
+    // health-check inicial junto com o preload.
+  }, [shellReady, healthRetryToken]);
+
+  const handleRetryApi = useCallback(() => {
+    setApiStatus("checking");
+    setApiError(null);
+    setHealthRetryToken((token) => token + 1);
   }, []);
 
-  // Altura útil real da viewport (teclado virtual Android): expõe --app-height
-  // e reposiciona o campo focado para continuar visível acima do teclado.
   useEffect(() => {
+    let scrollTimer: number | undefined;
     const updateViewport = () => {
       const visualViewport = window.visualViewport;
       const height = Math.max(
@@ -296,7 +374,10 @@ export default function App() {
           (["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) ||
             active.isContentEditable)
         ) {
-          window.setTimeout(() => {
+          if (scrollTimer !== undefined) {
+            window.clearTimeout(scrollTimer);
+          }
+          scrollTimer = window.setTimeout(() => {
             active.scrollIntoView({ block: "center", inline: "nearest" });
           }, 50);
         }
@@ -308,13 +389,15 @@ export default function App() {
     window.visualViewport?.addEventListener("resize", updateViewport);
     window.visualViewport?.addEventListener("scroll", updateViewport);
     return () => {
+      if (scrollTimer !== undefined) {
+        window.clearTimeout(scrollTimer);
+      }
       window.removeEventListener("resize", updateViewport);
       window.visualViewport?.removeEventListener("resize", updateViewport);
       window.visualViewport?.removeEventListener("scroll", updateViewport);
     };
   }, []);
 
-  // Roteamento por hash: aguarda o flush do Watch antes de trocar de tela.
   useEffect(() => {
     const handleHashChange = () => {
       let applied = false;
@@ -324,6 +407,7 @@ export default function App() {
         }
         applied = true;
         setRoute(parseHash(window.location.hash));
+        window.scrollTo({ top: 0, behavior: "auto" });
       };
 
       const flush = flushRef.current;
@@ -332,9 +416,6 @@ export default function App() {
         return;
       }
 
-      // O Watch continua montado durante o flush; só então a rota muda e ele
-      // é desmontado. Se o flush falhar, o erro já foi registrado pelo hook e
-      // a navegação segue (o payload permanece pendente para a próxima chance).
       void flush()
         .catch(() => undefined)
         .finally(applyRoute);
@@ -345,17 +426,27 @@ export default function App() {
   }, []);
 
   const handleSearch = useCallback(
-    (query: string, mediaType?: MediaType, language?: string) => {
+    (
+      query: string,
+      mediaType?: MediaType,
+      language?: string,
+      tvFilter?: TvSearchFilter,
+    ) => {
       const trimmed = query.trim();
       if (!trimmed) {
-        // Na rota de busca, limpar o campo (ou digitar só espaços) volta ao
-        // estado vazio da busca em vez de manter resultados antigos na tela.
-        if (window.location.hash.startsWith("#/search")) {
-          window.location.hash = "#/search";
+        const params = new URLSearchParams();
+        if (mediaType) params.set("type", mediaType);
+        const normalizedLanguage = normalizeLanguage(language);
+        if (normalizedLanguage) params.set("lang", normalizedLanguage);
+        if (tvFilter && tvFilter !== "all") params.set("filter", tvFilter);
+        const suffix = params.toString();
+        const nextHash = suffix ? `#/search?${suffix}` : "#/search";
+        if (window.location.hash !== nextHash) {
+          window.location.hash = nextHash;
         }
         return;
       }
-      window.location.hash = buildSearchHash(trimmed, mediaType, language);
+      window.location.hash = buildSearchHash(trimmed, mediaType, language, tvFilter);
     },
     [],
   );
@@ -364,131 +455,148 @@ export default function App() {
     window.location.hash = "#/";
   }, []);
 
-  const handleOpenMedia = useCallback((item: MediaItem) => {
-    rememberMediaProvider(item.id, item.provider_id);
-    // Navegação unificada: Book/Manga/Manhwa abrem o leitor; o restante abre o player.
-    const routeKind = isReadingMediaType(item.media_type) ? "read" : "watch";
-    window.location.hash = buildUnitHash(routeKind, item.provider_id, item.id);
+  const handleTvWatchBack = useCallback(() => {
+    const target =
+      lastTvReturnHashRef.current ||
+      (() => {
+        try {
+          return window.sessionStorage.getItem("mythra-tv-return-hash") || "#/";
+        } catch {
+          return "#/";
+        }
+      })();
+    window.location.hash = target && target !== "#" ? target : "#/";
   }, []);
 
-  const handleOpenProgress = useCallback(
-    (progress: WatchProgress, providerId: string, kind: ContinueKind) => {
-      const provider = providerId || inferProviderId(progress.media_id) || "desconhecido";
-      rememberMediaProvider(progress.media_id, provider);
-      window.location.hash = buildUnitHash(
-        kind === "reading" ? "read" : "watch",
-        provider,
-        progress.media_id,
-        progress.unit_id,
-      );
-    },
-    [],
-  );
+  const handleOpenMedia = useCallback((item: MediaItem) => {
+    rememberMediaProvider(item.id, item.provider_id);
+    window.location.hash = buildWatchHash(item.provider_id, item.id);
+  }, []);
 
-  const activeTab: NavTab | null =
-    route.name === "watch" || route.name === "read" ? null : route.name;
+  const handleOpenProgress = useCallback((progress: WatchProgress, providerId: string) => {
+    const provider = providerId || inferProviderId(progress.media_id) || "desconhecido";
+    rememberMediaProvider(progress.media_id, provider);
+    window.location.hash = buildWatchHash(provider, progress.media_id, progress.unit_id);
+  }, []);
+
+  const activeTab = activeTabForRoute(route);
+  const tvSidebarKey = tvSidebarKeyForRoute(route);
+  const homePreload = reconnectEpoch === 0 ? (bootResult?.homeData ?? null) : null;
 
   return (
-    <div className="app-shell">
-      <StarsBackground />
-      <Navbar
-        activeTab={activeTab}
-        apiStatus={apiStatus}
-        apiVersion={apiVersion}
-        apiError={apiError}
-      />
-
-      <main className="app-main relative">
-        {apiStatus === "offline" && apiError && (
-          <div
-            role="alert"
-            className="mx-auto w-full max-w-[1600px] px-4 pt-2 sm:px-6 lg:px-10"
-          >
-            <p className="rounded-sm border border-white/60 bg-black/85 px-3 py-2 text-xs text-white/80 backdrop-blur-sm">
-              <span className="font-semibold uppercase tracking-wider text-white">
-                Backend offline:
-              </span>{" "}
-              {apiError}
-            </p>
-          </div>
-        )}
-
-        {route.name === "home" && (
-          <Home
-            key={`home:${reconnectEpoch}`}
-            mode="home"
-            query=""
-            onSearch={handleSearch}
-            onOpenMedia={handleOpenMedia}
-            onOpenProgress={handleOpenProgress}
-            onGoHome={handleGoHome}
-          />
-        )}
-
-        {route.name === "search" && (
-          <Home
-            key={`search:${reconnectEpoch}`}
-            mode="search"
-            query={route.query}
-            mediaType={route.mediaType}
-            language={route.language}
-            onSearch={handleSearch}
-            onOpenMedia={handleOpenMedia}
-            onOpenProgress={handleOpenProgress}
-            onGoHome={handleGoHome}
-          />
-        )}
-
-        {route.name === "favorites" && (
-          <Home
-            key={`favorites:${reconnectEpoch}`}
-            mode="favorites"
-            query=""
-            onSearch={handleSearch}
-            onOpenMedia={handleOpenMedia}
-            onOpenProgress={handleOpenProgress}
-            onGoHome={handleGoHome}
-          />
-        )}
-
-        {route.name === "watch" && (
-          <Suspense fallback={<RouteFallback label="Carregando player…" />}>
-            <Watch
-              key={`${route.provider}:${route.mediaId}:${route.unitId ?? ""}`}
-              provider={route.provider}
-              mediaId={route.mediaId}
-              initialUnitId={route.unitId}
-              onBack={handleGoHome}
-              onRegisterFlush={registerFlush}
+    <div className="app-shell relative isolate">
+      {bootResult && (
+        <>
+          <StarsBackground />
+          {tvMode ? (
+            route.name !== "watch" ? (
+              <TvSidebar
+                activeKey={tvSidebarKey}
+                apiStatus={apiStatus}
+                apiVersion={apiVersion}
+                apiError={apiError}
+                onRetryApi={handleRetryApi}
+              />
+            ) : null
+          ) : (
+            <Navbar
+              activeTab={activeTab}
+              apiStatus={apiStatus}
+              apiVersion={apiVersion}
+              apiError={apiError}
             />
-          </Suspense>
-        )}
+          )}
 
-        {route.name === "read" && (
-          <Suspense fallback={<RouteFallback label="Abrindo leitor…" />}>
-            <Read
-              key={`${route.provider}:${route.mediaId}:${route.unitId ?? ""}`}
-              provider={route.provider}
-              mediaId={route.mediaId}
-              initialUnitId={route.unitId}
-              onBack={handleGoHome}
-              onRegisterFlush={registerFlush}
-            />
-          </Suspense>
-        )}
+          <main className="app-main relative z-10">
+            {apiStatus === "offline" && apiError && (
+              <div
+                role="alert"
+                className="mx-auto w-full max-w-[1700px] px-4 pt-2 sm:px-6 lg:px-10"
+              >
+                <p className="rounded-full border border-white/40 bg-[#141414] px-4 py-2 text-xs text-white/85">
+                  <span className="font-semibold uppercase tracking-wider text-white">
+                    Backend offline:
+                  </span>{" "}
+                  {apiError}
+                </p>
+              </div>
+            )}
 
-        {route.name === "plugins" && (
-          <Suspense fallback={<RouteFallback label="Carregando extensões…" />}>
-            <Plugins key={`plugins:${reconnectEpoch}`} />
-          </Suspense>
-        )}
+            {route.name === "home" && (
+              <Home
+                key={`home:${reconnectEpoch}`}
+                mode="home"
+                query=""
+                preload={homePreload}
+                onSearch={handleSearch}
+                onOpenMedia={handleOpenMedia}
+                onOpenProgress={handleOpenProgress}
+                onGoHome={handleGoHome}
+              />
+            )}
 
-        {route.name === "downloads" && (
-          <Suspense fallback={<RouteFallback label="Carregando downloads…" />}>
-            <Downloads key={`downloads:${reconnectEpoch}`} />
-          </Suspense>
-        )}
-      </main>
+            {route.name === "search" && (
+              <Home
+                key={`search:${reconnectEpoch}`}
+                mode="search"
+                query={route.query}
+                mediaType={route.mediaType}
+                language={route.language}
+                tvFilter={route.tvFilter}
+                preload={homePreload}
+                onSearch={handleSearch}
+                onOpenMedia={handleOpenMedia}
+                onOpenProgress={handleOpenProgress}
+                onGoHome={handleGoHome}
+              />
+            )}
+
+            {route.name === "favorites" && (
+              <Home
+                key={`favorites:${reconnectEpoch}`}
+                mode="favorites"
+                query=""
+                preload={homePreload}
+                onSearch={handleSearch}
+                onOpenMedia={handleOpenMedia}
+                onOpenProgress={handleOpenProgress}
+                onGoHome={handleGoHome}
+              />
+            )}
+
+            {route.name === "watch" && (
+              <Suspense fallback={<RouteFallback label="Carregando player…" />}>
+                <Watch
+                  key={`${route.provider}:${route.mediaId}:${route.unitId ?? ""}`}
+                  provider={route.provider}
+                  mediaId={route.mediaId}
+                  initialUnitId={route.unitId}
+                  onBack={tvMode ? handleTvWatchBack : handleGoHome}
+                  onRegisterFlush={registerFlush}
+                />
+              </Suspense>
+            )}
+
+            {route.name === "plugins" && (
+              <Suspense fallback={<RouteFallback label="Carregando extensões…" />}>
+                <Plugins key={`plugins:${reconnectEpoch}`} />
+              </Suspense>
+            )}
+
+            {route.name === "downloads" && (
+              <Suspense fallback={<RouteFallback label="Carregando downloads…" />}>
+                <Downloads key={`downloads:${reconnectEpoch}`} />
+              </Suspense>
+            )}
+          </main>
+
+          {!tvMode && <Footer />}
+        </>
+      )}
+
+      {introMounted && (
+        <IntroSplash onReady={handleIntroReady} onFinished={handleIntroFinished} />
+      )}
     </div>
   );
 }

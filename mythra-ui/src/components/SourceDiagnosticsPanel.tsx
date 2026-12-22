@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -59,37 +59,37 @@ function visualFor(status: string): DiagnosticVisual {
       return {
         label: "Ignorado (OFF)",
         icon: EyeOff,
-        className: "border-white/40 bg-white/[0.02] text-white/55",
+        className: "border-white/40 bg-[#121212] text-white/55",
       };
     case "failed":
       return {
         label: "Falhou",
         icon: CircleAlert,
-        className: "border-white bg-white/[0.08] text-white",
+        className: "border-white bg-[#202020] text-white",
       };
     case "empty":
       return {
         label: "Vazio",
         icon: RefreshCw,
-        className: "border-white/70 bg-white/[0.04] text-white/80",
+        className: "border-white/70 bg-[#181818] text-white/80",
       };
     case "skipped":
       return {
         label: "Não consultado",
         icon: SkipForward,
-        className: "border-white/40 bg-white/[0.02] text-white/55",
+        className: "border-white/40 bg-[#121212] text-white/55",
       };
     case "cooldown":
       return {
         label: "Em cooldown",
         icon: SkipForward,
-        className: "border-white/40 bg-white/[0.02] text-white/55",
+        className: "border-white/40 bg-[#121212] text-white/55",
       };
     default:
       return {
         label: "Aguardando",
         icon: Clock3,
-        className: "border-white/60 bg-white/[0.03] text-white/70",
+        className: "border-white/60 bg-[#151515] text-white/70",
       };
   }
 }
@@ -143,10 +143,6 @@ function actionLabel(action: string): string {
   switch (action) {
     case "streams":
       return "streams";
-    case "pages":
-      return "páginas";
-    case "chapters":
-      return "capítulos";
     case "episodes":
       return "episódios";
     case "search":
@@ -157,7 +153,7 @@ function actionLabel(action: string): string {
 }
 
 /**
- * Painel colapsável "Diagnóstico de fontes" para as telas Watch/Read.
+ * Painel colapsável "Diagnóstico de fontes" para as telas de reprodução.
  *
  * Mostra, sem precisar conectar ao PC, cada espelho consultado (ou ignorado por
  * estar OFF), o tempo em milissegundos, o status de validação e o motivo exato
@@ -176,6 +172,17 @@ export default function SourceDiagnosticsPanel({
   const [testingAll, setTestingAll] = useState(false);
   const [testAllError, setTestAllError] = useState<string | null>(null);
   const [testAllDiagnostics, setTestAllDiagnostics] = useState<MirrorDiagnostic[] | null>(null);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== undefined) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setTestAllDiagnostics(null);
@@ -197,7 +204,7 @@ export default function SourceDiagnosticsPanel({
     setTestAllError(null);
     try {
       const result = await onTestAll();
-      if (Array.isArray(result)) {
+      if (Array.isArray(result) && mountedRef.current) {
         setTestAllDiagnostics(result);
       }
     } catch (reason) {
@@ -214,7 +221,7 @@ export default function SourceDiagnosticsPanel({
   return (
     <details
       className={cn(
-        "panel group overflow-hidden text-white [&_summary::-webkit-details-marker]:hidden",
+ "panel group overflow-hidden text-white [&_summary::-webkit-details-marker]:hidden",
         className,
       )}
     >
@@ -227,7 +234,7 @@ export default function SourceDiagnosticsPanel({
         </span>
         <span className="flex shrink-0 items-center gap-2">
           {activeLabel?.trim() && (
-            <span className="hidden max-w-[11rem] truncate rounded-sm border border-white bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-black sm:inline">
+            <span className="hidden max-w-[11rem] truncate rounded-full border border-white bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-black sm:inline">
               Ativo: {activeLabel.trim()}
             </span>
           )}
@@ -244,7 +251,7 @@ export default function SourceDiagnosticsPanel({
 
       <div className="border-t border-white/30 px-3 py-3 sm:px-4">
         {testAllError && (
-          <p className="mb-2 rounded border border-white/60 bg-black/60 px-2.5 py-2 text-[11px] text-white/85" role="alert">
+          <p className="mb-2 rounded border border-white/60 bg-[#111111] px-2.5 py-2 text-[11px] text-white/85" role="alert">
             {testAllError}
           </p>
         )}
@@ -266,16 +273,16 @@ export default function SourceDiagnosticsPanel({
                 <li
                   key={`${diagnostic.plugin_id}:${diagnostic.mirror_id}:${diagnostic.action}:${diagnostic.status}`}
                   className={cn(
-                    "rounded border px-2.5 py-2 text-[11px] leading-relaxed",
+ "rounded border px-2.5 py-2 text-[11px] leading-relaxed",
                     active
-                      ? "border-white bg-white/[0.08]"
-                      : "border-white/30 bg-white/[0.02]",
+                      ? "border-white bg-[#202020]"
+                      : "border-white/30 bg-[#121212]",
                   )}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
                       className={cn(
-                        "inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider",
+ "inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider",
                         visual.className,
                       )}
                     >
@@ -286,7 +293,7 @@ export default function SourceDiagnosticsPanel({
                       {mirrorLabel}
                     </span>
                     {active && (
-                      <span className="rounded-sm border border-white bg-white px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-black">
+                      <span className="rounded-full border border-white bg-white px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-black">
                         ativo
                       </span>
                     )}
@@ -347,7 +354,7 @@ export default function SourceDiagnosticsPanel({
             onClick={() => {
               void handleTestAll();
             }}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-sm border border-white bg-white px-3 text-[11px] font-bold text-black transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-white bg-white px-3 text-[11px] font-bold text-black transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {testingAll ? (
               <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
@@ -361,11 +368,14 @@ export default function SourceDiagnosticsPanel({
             disabled={shownDiagnostics.length === 0}
             onClick={() => {
               void copyTextToClipboard(buildDiagnosticLog(shownDiagnostics)).then((ok) => {
+                if (!mountedRef.current) {
+                  return;
+                }
                 setCopyState(ok ? "copied" : "error");
-                window.setTimeout(() => setCopyState("idle"), 2500);
+                copyTimerRef.current = window.setTimeout(() => setCopyState("idle"), 2500);
               });
             }}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-sm border border-white/70 bg-white/[0.04] px-3 text-[11px] font-semibold text-white/85 transition hover:border-white hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-white/70 bg-[#181818] px-3 text-[11px] font-semibold text-white/85 transition hover:border-white hover:bg-[#222222] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
           >
             {copyState === "copied" ? (
               <Check size={13} aria-hidden="true" />
@@ -376,7 +386,7 @@ export default function SourceDiagnosticsPanel({
           </button>
           <a
             href="#/plugins"
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-sm border border-white/70 bg-white/[0.04] px-3 text-[11px] font-semibold text-white/85 transition hover:border-white hover:bg-white/10 hover:text-white"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-white/70 bg-[#181818] px-3 text-[11px] font-semibold text-white/85 transition hover:border-white hover:bg-[#222222] hover:text-white"
           >
             <Puzzle size={13} aria-hidden="true" />
             Abrir Extensões

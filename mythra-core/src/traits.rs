@@ -1,27 +1,50 @@
 //! Contratos extensíveis de provedores do Mythra.
 //!
-//! Qualquer fonte legítima de metadados, vídeo ou leitura pode ser adicionada
+//! Qualquer fonte legítima de metadados ou vídeo pode ser adicionada
 //! implementando uma destas traits e registrando o adaptador no
 //! [`crate::ProviderRegistry`].
 
 use async_trait::async_trait;
 
 use crate::error::{MythraError, Result};
-use crate::models::{ContentUnit, MediaItem, MediaType, PageSource, StreamSource};
+use crate::models::{ContentUnit, MediaItem, MediaType, StreamSource};
 
-/// Opções opcionais de uma chamada de provedor: espelho preferido e idioma.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Opções opcionais de uma chamada de provedor: espelho preferido, idioma e
+/// paginação da busca/catálogo.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestOptions {
-    /// Espelho/sub-provedor escolhido manualmente (ex.: `vidlink`, `mangapill`).
+    /// Espelho/sub-provedor escolhido manualmente (ex.: `vidlink`, `kairou`).
     pub mirror: Option<String>,
     /// Idioma preferido (`pt-BR`, `en`, `es`, `ja`).
     pub language: Option<String>,
-    /// Força uma nova busca por título em outro espelho para capítulos de
-    /// livros (usado pelo botão "Buscar por título em outro espelho").
-    pub by_title: bool,
     /// Modo diagnóstico completo: consulta todos os espelhos habilitados até o
     /// fim, sem retorno antecipado/early-exit, cooldown ou cancelamento.
     pub include_all_mirrors: bool,
+    /// Página solicitada (base 1) para buscas/catálogos paginados.
+    pub page: usize,
+    /// Itens desejados por página (quando o provedor aceita tamanho custom).
+    pub per_page: Option<usize>,
+    /// Gênero normalizado (ex.: `Terror`, `Ação`) para catálogos paginados.
+    pub genre: Option<String>,
+    /// Modo TV: bloqueia Torrentio e streams torrent/magnet na resolução.
+    pub tv_mode: bool,
+    /// Identificador opcional da requisição para isolar diagnósticos concorrentes.
+    pub request_id: Option<String>,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            mirror: None,
+            language: None,
+            include_all_mirrors: false,
+            page: 1,
+            per_page: None,
+            genre: None,
+            tv_mode: false,
+            request_id: None,
+        }
+    }
 }
 
 impl RequestOptions {
@@ -35,14 +58,13 @@ impl RequestOptions {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
-            by_title: false,
             include_all_mirrors: false,
+            page: 1,
+            per_page: None,
+            genre: None,
+            tv_mode: false,
+            request_id: None,
         }
-    }
-
-    pub fn with_by_title(mut self, by_title: bool) -> Self {
-        self.by_title = by_title;
-        self
     }
 
     pub fn with_include_all_mirrors(mut self, include_all_mirrors: bool) -> Self {
@@ -50,8 +72,56 @@ impl RequestOptions {
         self
     }
 
+    pub fn with_page(mut self, page: usize) -> Self {
+        self.page = page.max(1);
+        self
+    }
+
+    pub fn with_per_page(mut self, per_page: Option<usize>) -> Self {
+        self.per_page = per_page.filter(|value| *value > 0);
+        self
+    }
+
+    pub fn with_genre(mut self, genre: &str) -> Self {
+        self.genre = Some(genre.trim().to_owned()).filter(|value| !value.is_empty());
+        self
+    }
+
+    pub fn genre(&self) -> Option<&str> {
+        self.genre.as_deref()
+    }
+
+    pub fn with_tv_mode(mut self, tv_mode: bool) -> Self {
+        self.tv_mode = tv_mode;
+        self
+    }
+
+    pub fn tv_mode(&self) -> bool {
+        self.tv_mode
+    }
+
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        let trimmed = request_id.into().trim().to_owned();
+        if !trimmed.is_empty() {
+            self.request_id = Some(trimmed);
+        }
+        self
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
     pub fn include_all_mirrors(&self) -> bool {
         self.include_all_mirrors
+    }
+
+    pub fn page(&self) -> usize {
+        self.page.max(1)
+    }
+
+    pub fn per_page(&self) -> Option<usize> {
+        self.per_page
     }
 
     pub fn mirror_id(&self) -> Option<&str> {
@@ -100,8 +170,9 @@ pub trait MetadataProvider: Send + Sync {
     /// [`MythraError::UnsupportedMediaType`].
     async fn search(&self, query: &str, media_type: Option<MediaType>) -> Result<Vec<MediaItem>>;
 
-    /// Busca com opções explícitas (espelho/idioma). Implementações dinâmicas
-    /// sobrescrevem; provedores nativos simplesmente ignoram as opções extras.
+    /// Busca com opções explícitas (espelho/idioma/paginação). Implementações
+    /// dinâmicas sobrescrevem; provedores nativos simplesmente ignoram as opções
+    /// extras.
     async fn search_with_options(
         &self,
         query: &str,
@@ -109,6 +180,36 @@ pub trait MetadataProvider: Send + Sync {
         _options: &RequestOptions,
     ) -> Result<Vec<MediaItem>> {
         self.search(query, media_type).await
+    }
+
+    /// Lista títulos populares/em alta no catálogo para o tipo informado.
+    ///
+    /// `page` é base 1. Provedores sem catálogo de destaque retornam
+    /// [`MythraError::UnsupportedMediaType`]; o registro ignora esses erros
+    /// quando agrega provedores.
+    async fn discover(&self, media_type: MediaType, page: usize) -> Result<Vec<MediaItem>> {
+        let _ = (media_type, page);
+        Err(MythraError::UnsupportedMediaType(format!(
+            "o provedor '{}' não oferece catálogo em destaque",
+            self.id()
+        )))
+    }
+
+    /// Informa se o provedor aplica filtro de gênero nativamente no catálogo
+    /// (`discover_with_options`). Provedores sem suporte são filtrados
+    /// localmente pelo registro após buscar a página do catálogo geral.
+    fn supports_genre_discover(&self) -> bool {
+        false
+    }
+
+    /// Lista itens do catálogo respeitando paginação e filtro de gênero.
+    async fn discover_with_options(
+        &self,
+        media_type: MediaType,
+        page: usize,
+        _options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.discover(media_type, page).await
     }
 
     /// Obtém os detalhes completos de um item pelo ID opaco do provedor.
@@ -215,109 +316,5 @@ pub trait VideoProvider: Send + Sync {
         _options: &RequestOptions,
     ) -> Result<Option<Vec<StreamSource>>> {
         self.get_direct_streams(catalog_item, unit).await
-    }
-}
-
-/// Fonte de leitura (mangás, manhwas, livros EPUB/PDF).
-#[async_trait]
-pub trait ReadingProvider: Send + Sync {
-    /// Identificador curto e estável usado em URLs.
-    fn id(&self) -> &str;
-
-    /// Nome legível para exibição.
-    fn name(&self) -> &str;
-
-    /// Informa se o provedor atende ao filtro de tipo solicitado.
-    fn supports(&self, _media_type: Option<MediaType>) -> bool {
-        true
-    }
-
-    /// Busca títulos disponíveis neste provedor de leitura.
-    async fn search(&self, query: &str) -> Result<Vec<MediaItem>>;
-
-    /// Busca com opções explícitas (espelho/idioma).
-    async fn search_with_options(
-        &self,
-        query: &str,
-        _options: &RequestOptions,
-    ) -> Result<Vec<MediaItem>> {
-        self.search(query).await
-    }
-
-    /// Lista capítulos/partes de uma mídia de leitura.
-    async fn get_chapters(&self, media_id: &str) -> Result<Vec<ContentUnit>>;
-
-    /// Lista capítulos usando um espelho/idioma preferidos.
-    async fn get_chapters_with_options(
-        &self,
-        media_id: &str,
-        _options: &RequestOptions,
-    ) -> Result<Vec<ContentUnit>> {
-        self.get_chapters(media_id).await
-    }
-
-    /// Lista as páginas/imagens de um capítulo na ordem de leitura.
-    async fn get_pages(&self, chapter_id: &str) -> Result<Vec<PageSource>>;
-
-    /// Lista páginas usando um espelho/idioma preferidos.
-    async fn get_pages_with_options(
-        &self,
-        chapter_id: &str,
-        _options: &RequestOptions,
-    ) -> Result<Vec<PageSource>> {
-        self.get_pages(chapter_id).await
-    }
-
-    /// Detalhes opcionais de um item que existe apenas neste provedor.
-    async fn get_details(&self, media_id: &str) -> Result<MediaItem> {
-        Err(MythraError::UnsupportedMediaType(format!(
-            "o provedor de leitura '{}' não expõe detalhes para '{media_id}'",
-            self.id()
-        )))
-    }
-
-    /// `true` quando o provedor de leitura resolve capítulos/páginas
-    /// diretamente por IDs canônicos, sem busca textual.
-    fn supports_direct_resolution(&self, _item: &MediaItem) -> bool {
-        false
-    }
-
-    /// Contexto de IDs canônicos do catálogo para um item próprio resolvido.
-    fn merge_catalog_context(&self, _plugin_media_id: &str, _catalog_item: &MediaItem) {}
-
-    /// Resolve capítulos diretamente por IDs canônicos, sem busca textual.
-    async fn get_direct_chapters(
-        &self,
-        _catalog_item: &MediaItem,
-    ) -> Result<Option<Vec<ContentUnit>>> {
-        Ok(None)
-    }
-
-    /// Resolve páginas diretamente por IDs canônicos, sem busca textual.
-    async fn get_direct_pages(
-        &self,
-        _catalog_item: &MediaItem,
-        _unit: &DirectUnitContext,
-    ) -> Result<Option<Vec<PageSource>>> {
-        Ok(None)
-    }
-
-    /// Resolve capítulos diretos usando um espelho/idioma preferidos.
-    async fn get_direct_chapters_with_options(
-        &self,
-        catalog_item: &MediaItem,
-        _options: &RequestOptions,
-    ) -> Result<Option<Vec<ContentUnit>>> {
-        self.get_direct_chapters(catalog_item).await
-    }
-
-    /// Resolve páginas diretas usando um espelho/idioma preferidos.
-    async fn get_direct_pages_with_options(
-        &self,
-        catalog_item: &MediaItem,
-        unit: &DirectUnitContext,
-        _options: &RequestOptions,
-    ) -> Result<Option<Vec<PageSource>>> {
-        self.get_direct_pages(catalog_item, unit).await
     }
 }

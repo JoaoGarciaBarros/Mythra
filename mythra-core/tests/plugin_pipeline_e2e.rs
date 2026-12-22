@@ -381,7 +381,9 @@ async fn plugin_pipeline_reaches_hls_proxy_with_embed_script_and_headers() {
 
     // Proxy HLS real: baixa o manifesto com os headers da fonte e reescreve
     // chave/segmento relativos preservando os headers.
-    let proxy_router = hls_proxy::router(ProxyState::new(build_proxy_client().unwrap()));
+    let proxy_router = hls_proxy::router(
+        ProxyState::new(build_proxy_client().unwrap()).with_private_targets_allowed(true),
+    );
     let (proxy_base, proxy_task) = spawn(proxy_router).await;
     let client = Client::builder().no_proxy().build().unwrap();
     let headers_json = serde_json::to_string(&stream.headers).unwrap();
@@ -432,7 +434,7 @@ async fn plugin_pipeline_reaches_hls_proxy_with_embed_script_and_headers() {
 
     // Diagnóstico ponta a ponta pelo manager: todas as etapas OK, incluindo proxy.
     let diagnosis = manager
-        .diagnose_plugin("e2e-html-stream", Some("hero"), Some(MediaType::Series))
+        .diagnose_plugin("e2e-html-stream", Some("hero"), Some(MediaType::Series), false)
         .await
         .unwrap();
     assert!(diagnosis.ok, "diagnóstico falhou: {:?}", diagnosis);

@@ -15,7 +15,7 @@ No modo empacotado, o Tauri inicia o servidor Axum **dentro do próprio processo
 
 ## Requisitos
 
-- **Rust** stable (`rustc 1.100.1` validado; mínimo declarado do shell Tauri `1.77.2`).
+- **Rust** stable (`rustc 1.100.1` validado; mínimo declarado do shell Tauri `1.92`).
 - **Node.js** `^20.19.0 || >=22.12.0` e npm (`26.15.0` / `11.21.3` validados).
 - **Tauri CLI v2** (apenas para os comandos `cargo tauri ...`):
 
@@ -226,3 +226,10 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 
 - `mythra-core/README.md`: modelos, provedores nativos, plugins declarativos, API REST, proxy HLS e variáveis de ambiente.
 - `mythra-ui/README.md`: telas, roteamento, player, leitor, extensões e integração com o backend.
+
+
+## Seguranca local (sessao e SSRF)
+
+- A API local exige X-Mythra-Token (ou 	oken em URLs de midia/proxy). No app Tauri o token e gerado por execucao e obtido via IPC (get_session_token); no servidor standalone use MYTHRA_SESSION_TOKEN e VITE_MYTHRA_TOKEN (ou MYTHRA_ALLOW_PRIVATE_TARGETS=1 apenas em desenvolvimento local).
+- CORS aceita somente origens Tauri e, em desenvolvimento, localhost/127.0.0.1.
+- A chave TMDB continua armazenada em texto claro no SQLite local (mythra.db); proteja o arquivo/backups ate haver integracao com keychain do sistema.

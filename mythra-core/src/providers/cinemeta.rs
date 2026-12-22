@@ -33,8 +33,8 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::error::{MythraError, Result};
-use crate::models::{ContentUnit, MediaItem, MediaType};
-use crate::traits::MetadataProvider;
+use crate::models::{title_match_rank, ContentUnit, MediaItem, MediaType};
+use crate::traits::{MetadataProvider, RequestOptions};
 
 /// Base pública do Cinemeta.
 pub const DEFAULT_BASE_URL: &str = "https://v3-cinemeta.strem.io";
@@ -102,6 +102,24 @@ impl CinemetaProvider {
     async fn search_kind(&self, query: &str, kind: &str) -> Result<Vec<MediaItem>> {
         let search_segment = format!("search={query}.json");
         let endpoint = self.endpoint(&["catalog", kind, "top", &search_segment])?;
+        let response: CatalogResponse = self.fetch_json(endpoint, None).await?;
+
+        Ok(response
+            .metas
+            .into_iter()
+            .filter_map(|meta| map_catalog_meta(meta, kind))
+            .collect())
+    }
+
+    /// Lista o catálogo `top` (populares/em alta) com paginação por `skip`.
+    async fn discover_kind(&self, kind: &str, page: usize) -> Result<Vec<MediaItem>> {
+        let skip = (page.max(1) - 1).saturating_mul(50);
+        let endpoint = if skip == 0 {
+            self.endpoint(&["catalog", kind, "top.json"])?
+        } else {
+            let skip_segment = format!("skip={skip}.json");
+            self.endpoint(&["catalog", kind, "top", &skip_segment])?
+        };
         let response: CatalogResponse = self.fetch_json(endpoint, None).await?;
 
         Ok(response
@@ -239,7 +257,33 @@ impl MetadataProvider for CinemetaProvider {
             }
         }
 
+        // Correspondências exatas/por prefixo primeiro; empates preservam a
+        // ordem de popularidade devolvida pelo catálogo.
+        items.sort_by_key(|item| title_match_rank(query, &item.title));
+
         Ok(items)
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &str,
+        media_type: Option<MediaType>,
+        _options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        self.search(query, media_type).await
+    }
+
+    async fn discover(&self, media_type: MediaType, page: usize) -> Result<Vec<MediaItem>> {
+        let kind = match media_type {
+            MediaType::Movie => "movie",
+            MediaType::Series => "series",
+            MediaType::Anime => {
+                return Err(MythraError::UnsupportedMediaType(
+                    "Cinemeta não fornece metadados para 'anime'".to_owned(),
+                ));
+            }
+        };
+        self.discover_kind(kind, page).await
     }
 
     async fn get_details(&self, id: &str) -> Result<MediaItem> {
@@ -324,31 +368,27 @@ impl MetadataProvider for CinemetaProvider {
                 })
             })
             .collect();
-        units.sort_by(|left, right| match (left, right) {
-            (
-                ContentUnit::Episode {
-                    season: left_season,
-                    number: left_number,
-                    ..
-                },
-                ContentUnit::Episode {
-                    season: right_season,
-                    number: right_number,
-                    ..
-                },
-            ) => {
-                // Temporada 0 (especiais) vai para o fim para que o primeiro
-                // episódio padrão de uma série seja sempre S01E01.
-                let season_key = |season: &u32| if *season == 0 { u32::MAX } else { *season };
-                season_key(left_season)
-                    .cmp(&season_key(right_season))
-                    .then_with(|| {
-                        left_number
-                            .partial_cmp(right_number)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-            }
-            _ => std::cmp::Ordering::Equal,
+        units.sort_by(|left, right| {
+            let ContentUnit::Episode {
+                season: left_season,
+                number: left_number,
+                ..
+            } = left;
+            let ContentUnit::Episode {
+                season: right_season,
+                number: right_number,
+                ..
+            } = right;
+            // Temporada 0 (especiais) vai para o fim para que o primeiro
+            // episódio padrão de uma série seja sempre S01E01.
+            let season_key = |season: &u32| if *season == 0 { u32::MAX } else { *season };
+            season_key(left_season)
+                .cmp(&season_key(right_season))
+                .then_with(|| {
+                    left_number
+                        .partial_cmp(right_number)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
         });
         if units.is_empty() {
             return Err(MythraError::InvalidResponse(format!(
@@ -436,6 +476,10 @@ struct CatalogMeta {
     background: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    #[serde(default)]
+    genre: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -458,6 +502,10 @@ struct MetaDetail {
     background: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    #[serde(default)]
+    genre: Vec<String>,
     /// ID TMDB numérico retornado pelo Cinemeta (ex.: 603 para The Matrix).
     #[serde(default)]
     moviedb_id: Option<serde_json::Value>,
@@ -512,6 +560,23 @@ fn clean_optional(value: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+fn merge_genres(primary: Vec<String>, secondary: Vec<String>) -> Vec<String> {
+    let mut genres = Vec::new();
+    for raw in primary.into_iter().chain(secondary) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !genres
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            genres.push(trimmed.to_owned());
+        }
+    }
+    genres
+}
+
 fn imdb_external_id(raw_id: &str) -> HashMap<String, String> {
     let mut external_ids = HashMap::new();
     if raw_id.to_ascii_lowercase().starts_with("tt") {
@@ -531,6 +596,7 @@ fn map_catalog_meta(meta: CatalogMeta, requested_kind: &str) -> Option<MediaItem
     }
 
     let kind = resolve_kind(&meta.kind, requested_kind).to_owned();
+    let genres = merge_genres(meta.genres, meta.genre);
 
     Some(MediaItem {
         id: format!("{kind}:{raw_id}"),
@@ -550,6 +616,15 @@ fn map_catalog_meta(meta: CatalogMeta, requested_kind: &str) -> Option<MediaItem
         rating: None,
         language: None,
         cache_warning: None,
+
+        romaji_title: None,
+
+        native_title: None,
+
+        episodes_count: None,
+
+        format: None,
+        genres,
         media_type: kind_to_media_type(&kind),
         provider_id: PROVIDER_ID.to_owned(),
     })
@@ -579,6 +654,7 @@ fn map_meta_detail(
         external_ids.insert("tmdb".to_owned(), tmdb.clone());
         external_ids.insert("tmdb_id".to_owned(), tmdb.clone());
     }
+    let genres = merge_genres(meta.genres, meta.genre);
 
     Ok(MediaItem {
         id: format!("{kind}:{raw_id}"),
@@ -598,6 +674,15 @@ fn map_meta_detail(
         rating: None,
         language: None,
         cache_warning: None,
+
+        romaji_title: None,
+
+        native_title: None,
+
+        episodes_count: None,
+
+        format: None,
+        genres,
         media_type: kind_to_media_type(&kind),
         provider_id: PROVIDER_ID.to_owned(),
     })
@@ -708,6 +793,23 @@ mod tests {
             "/catalog/series/top/search=big%20buck%20bunny.json" => {
                 Json(json!({"metas": [series_meta()]})).into_response()
             }
+            "/catalog/movie/top/search=matrix.json" => Json(json!({
+                "metas": [
+                    {"id": "tt2", "type": "movie", "name": "Matrix Reloaded"},
+                    {"id": "tt1", "type": "movie", "name": "The Matrix"}
+                ]
+            }))
+            .into_response(),
+            "/catalog/movie/top.json" => {
+                Json(json!({"metas": [movie_meta()]})).into_response()
+            }
+            "/catalog/movie/top/skip=50.json" => Json(json!({"metas": [{
+                "id": "tt1254208",
+                "type": "movie",
+                "name": "Second Popular Movie",
+                "poster": "https://images.example/second.jpg"
+            }]}))
+            .into_response(),
             "/meta/movie/tt1254207.json" => Json(json!({"meta": movie_meta()})).into_response(),
             "/meta/series/tt0944947.json" => Json(json!({"meta": series_meta()})).into_response(),
             "/meta/movie/tt0944947.json" => {
@@ -745,6 +847,36 @@ mod tests {
         );
         assert_eq!(item.synopsis.as_deref(), Some("Sinopse"));
         assert_eq!(item.banner_url.as_deref(), Some("https://img/b.jpg"));
+    }
+
+    #[tokio::test]
+    async fn search_ranks_exact_title_first_and_discovers_popular_pages() {
+        let (base_url, server) = spawn_mock().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let provider = CinemetaProvider::with_base_url(client, &base_url).unwrap();
+
+        let movies = provider
+            .search("matrix", Some(MediaType::Movie))
+            .await
+            .unwrap();
+        assert_eq!(movies.len(), 2);
+        assert_eq!(movies[0].title, "The Matrix");
+        assert_eq!(movies[1].title, "Matrix Reloaded");
+
+        let popular = provider.discover(MediaType::Movie, 1).await.unwrap();
+        assert_eq!(popular.len(), 1);
+        assert_eq!(popular[0].title, "Big Buck Bunny");
+        assert_eq!(popular[0].media_type, MediaType::Movie);
+
+        let second_page = provider.discover(MediaType::Movie, 2).await.unwrap();
+        assert_eq!(second_page.len(), 1);
+        assert_eq!(second_page[0].title, "Second Popular Movie");
+
+        assert!(matches!(
+            provider.discover(MediaType::Anime, 1).await,
+            Err(MythraError::UnsupportedMediaType(_))
+        ));
+        server.abort();
     }
 
     #[tokio::test]
@@ -799,14 +931,12 @@ mod tests {
                 assert_eq!(title, "Winter Is Coming");
                 assert_eq!(air_date.as_deref(), Some("2011-04-17"));
             }
-            other => panic!("esperava episódio, recebeu {other:?}"),
         }
         match episodes.last().unwrap() {
             ContentUnit::Episode { season, number, .. } => {
                 assert_eq!(*season, 0);
                 assert_eq!(*number, 1.0);
             }
-            other => panic!("esperava especial, recebeu {other:?}"),
         }
 
         assert!(matches!(
@@ -814,12 +944,12 @@ mod tests {
             Err(MythraError::NotFound(_))
         ));
         assert!(matches!(
-            provider.get_details("manga:123").await,
+            provider.get_details("invalid:123").await,
             Err(MythraError::InvalidInput(_))
         ));
         assert!(matches!(
             provider
-                .search("big buck bunny", Some(MediaType::Manga))
+                .search("big buck bunny", Some(MediaType::Anime))
                 .await,
             Err(MythraError::UnsupportedMediaType(_))
         ));

@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useMemo } from "react";
 import type { ReactNode } from "react";
 import {
   ArrowLeft,
-  BookOpen,
   CircleAlert,
   Clapperboard,
   Clock,
   Download,
   Film,
-  Library,
+  FolderOpen,
   List,
   LoaderCircle,
   Play,
@@ -24,19 +24,20 @@ import {
   ApiError,
   createDownload,
   getDownloadFileUrl,
-  getDownloads,
+  getDownloadsResponse,
   getEpisodesResponse,
   getMediaDetails,
   getProgressForMedia,
   getStreamsResponse,
+  getSubtitles,
   isAbortError,
   readPreferredSourceProvider,
   rememberMediaProvider,
   rememberPreferredSourceProvider,
   resolveSources,
-  searchMedia,
+  updateSettings,
 } from "../api/client";
-import { MythraEmblem, MythraMonogram } from "../components/MythraLogo";
+import MediaLoadingIndicator, { useLoadingStage } from "../components/MediaLoadingIndicator";
 import SourceDiagnosticsPanel from "../components/SourceDiagnosticsPanel";
 import SourceSelector, {
   buildMirrorOptions,
@@ -45,7 +46,16 @@ import SourceSelector, {
 import StatusPanel from "../components/StatusPanel";
 import VideoPlayer from "../components/VideoPlayer";
 import { useDebouncedProgress } from "../hooks/useDebouncedProgress";
+import { useTvMode } from "../hooks/useTvMode";
 import { cn } from "../lib/cn";
+import {
+  filterTvDiagnostics,
+  filterTvMirrorOptions,
+  filterTvSources,
+  filterTvStreams,
+  isTorrentioLabel,
+} from "../lib/tvProviderFilter";
+import { isDesktopTauriRuntime, pickDownloadFolder } from "../lib/tauriBridge";
 import {
   canonicalIdBadges,
   episodeCode,
@@ -54,13 +64,12 @@ import {
   formatPercent,
   formatSavedTime,
   isCanonicalExternalKey,
-  isReadingMediaType,
   mediaTypeLabel,
   progressRatio,
   streamKindOf,
+  userPreferredLanguage,
 } from "../lib/format";
 import {
-  isEpisodeUnit,
   type ContentUnit,
   type DownloadRecord,
   type MediaItem,
@@ -68,6 +77,7 @@ import {
   type MirrorDiagnostic,
   type SourceResolution,
   type StreamSource,
+  type SubtitleTrack,
   type WatchProgress,
 } from "../types/mythra";
 
@@ -98,6 +108,30 @@ function mentionsMirrorHint(text: string | null | undefined): boolean {
   return Boolean(text && /espelho|mirror|desativad|\bOFF\b/i.test(text));
 }
 
+/** Extrai o IMDb ID (`tt...`) dos campos canônicos/alternativos do item. */
+function resolveImdbId(item: MediaItem | null): string | null {
+  if (!item) {
+    return null;
+  }
+  const external = item.external_ids ?? {};
+  const candidates: string[] = [];
+  if (item.imdb_id) {
+    candidates.push(item.imdb_id);
+  }
+  for (const [key, value] of Object.entries(external)) {
+    if (typeof value === "string" && key.toLowerCase().includes("imdb")) {
+      candidates.push(value);
+    }
+  }
+  for (const candidate of candidates) {
+    const trimmed = candidate.trim();
+    if (/^tt\d{5,}$/i.test(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+  }
+  return null;
+}
+
 export interface WatchProps {
   provider: string;
   mediaId: string;
@@ -121,35 +155,64 @@ interface TypeVisual {
 const TYPE_VISUALS: Record<MediaType, TypeVisual> = {
   movie: {
     icon: Film,
-    badgeClass: "border-white/80 bg-white/15 text-white",
-    fallbackClass: "bg-black/80",
+    badgeClass: "border-white/80 bg-[#1F1F1F] text-white",
+    fallbackClass: "bg-[#0D0D0D]",
   },
   series: {
     icon: Tv,
-    badgeClass: "border-white/80 bg-white/15 text-white",
-    fallbackClass: "bg-black/80",
+    badgeClass: "border-white/80 bg-[#1F1F1F] text-white",
+    fallbackClass: "bg-[#0D0D0D]",
   },
   anime: {
     icon: Sparkles,
-    badgeClass: "border-white/80 bg-white/15 text-white",
-    fallbackClass: "bg-black/80",
-  },
-  manga: {
-    icon: BookOpen,
-    badgeClass: "border-white/80 bg-white/15 text-white",
-    fallbackClass: "bg-black/80",
-  },
-  manhwa: {
-    icon: Library,
-    badgeClass: "border-white/80 bg-white/15 text-white",
-    fallbackClass: "bg-black/80",
-  },
-  book: {
-    icon: BookOpen,
-    badgeClass: "border-white/80 bg-white/15 text-white",
-    fallbackClass: "bg-black/80",
+    badgeClass: "border-white/80 bg-[#1F1F1F] text-white",
+    fallbackClass: "bg-[#0D0D0D]",
   },
 };
+
+const DETAILS_LOADING_STAGES = [
+ "Carregando detalhes da mídia...",
+ "Consultando o catálogo...",
+ "Aguardando resposta do provedor...",
+] as const;
+
+const SOURCES_LOADING_STAGES = [
+ "Buscando fontes disponíveis...",
+ "Verificando espelhos e provedores...",
+ "Aguardando resposta do provedor...",
+] as const;
+
+const UNITS_LOADING_STAGES = [
+ "Carregando episódios disponíveis...",
+ "Preparando a reprodução...",
+ "Aguardando resposta do provedor...",
+] as const;
+
+const STREAMS_LOADING_STAGES = [
+ "Resolvendo stream...",
+ "Extraindo fontes de vídeo...",
+ "Aguardando resposta do provedor...",
+] as const;
+
+interface WatchLoadingPanelProps {
+  stageKey: string;
+  stages: readonly string[];
+  className?: string;
+}
+
+function WatchLoadingPanel({ stageKey, stages, className }: WatchLoadingPanelProps) {
+  const message = useLoadingStage(stageKey, stages);
+  return (
+    <div
+      className={cn(
+ "panel flex items-center justify-center overflow-hidden p-6",
+        className ?? "min-h-[18rem]",
+      )}
+    >
+      <MediaLoadingIndicator message={message} />
+    </div>
+  );
+}
 
 /** Mesma regra do backend (`COMPLETION_THRESHOLD` em `models.rs`). */
 const COMPLETION_THRESHOLD = 0.95;
@@ -159,28 +222,16 @@ function formatUnitNumber(value: number): string {
 }
 
 function unitBadge(unit: ContentUnit): string {
-  return isEpisodeUnit(unit)
-    ? `E${formatUnitNumber(unit.number)}`
-    : `C${formatUnitNumber(unit.number)}`;
+  return `E${formatUnitNumber(unit.number)}`;
 }
 
 function unitTitle(unit: ContentUnit): string {
   const title = unit.title.trim();
-  if (title) {
-    return title;
-  }
-  return isEpisodeUnit(unit) ? episodeCode(unit) : `Capítulo ${formatUnitNumber(unit.number)}`;
+  return title || episodeCode(unit);
 }
 
 function unitMeta(unit: ContentUnit): string {
-  if (isEpisodeUnit(unit)) {
-    return unit.air_date ? `${episodeCode(unit)} · ${unit.air_date}` : episodeCode(unit);
-  }
-  const parts = [`Capítulo ${formatUnitNumber(unit.number)}`];
-  if (unit.volume !== null && unit.volume !== undefined) {
-    parts.push(`Vol. ${unit.volume}`);
-  }
-  return parts.join(" · ");
+  return unit.air_date ? `${episodeCode(unit)} · ${unit.air_date}` : episodeCode(unit);
 }
 
 /** Unidade com progresso mais recente ainda não concluído. */
@@ -213,54 +264,16 @@ function savedUnitRatio(unitId: string, progressItems: WatchProgress[]): number 
   return ratio !== null && ratio > 0 ? ratio : null;
 }
 
-function PlayerSkeleton() {
-  return (
-    <div
-      className="overflow-hidden rounded-md border border-white/80 bg-black/80 backdrop-blur-sm"
-      aria-hidden="true"
-    >
-      <div className="flex aspect-video w-full animate-pulse items-center justify-center bg-white/[0.045]">
-        <MythraMonogram className="h-12 w-12 animate-pulse text-white/30" />
-      </div>
-      <div className="space-y-3 border-t border-white/40 px-4 py-3">
-        <div className="h-1.5 w-full animate-pulse rounded-sm bg-white/[0.06]" />
-        <div className="flex items-center gap-2">
-          <div className="h-10 w-10 animate-pulse rounded-sm bg-white/[0.07]" />
-          <div className="h-10 w-14 animate-pulse rounded-sm bg-white/[0.05]" />
-          <div className="h-10 w-14 animate-pulse rounded-sm bg-white/[0.05]" />
-          <div className="ml-auto h-9 w-36 animate-pulse rounded-sm bg-white/[0.05]" />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function WatchSkeleton() {
-  return (
-    <div className="animate-pulse" aria-hidden="true">
-      <div className="flex justify-center py-2">
-        <MythraEmblem className="h-12 w-12 animate-pulse text-white/50" />
-      </div>
-      <div className="mt-3 flex gap-2">
-        <div className="h-6 w-20 rounded-sm bg-white/[0.06]" />
-        <div className="h-6 w-32 rounded-sm bg-white/[0.04]" />
-      </div>
-      <div className="mt-3 h-9 w-2/3 max-w-xl rounded-sm bg-white/[0.07]" />
-      <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_380px]">
-        <div className="min-w-0">
-          <PlayerSkeleton />
-        </div>
-        <div className="panel min-w-0 p-3">
-          <div className="mb-3 h-5 w-40 rounded bg-white/[0.06]" />
-          <div className="space-y-2">
-            <div className="h-16 rounded bg-white/[0.04]" />
-            <div className="h-16 rounded bg-white/[0.04]" />
-            <div className="h-16 rounded bg-white/[0.04]" />
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+/** ID canônico usado para consultar/salvar progresso (evita divergência em fontes direct:*). */
+function canonicalProgressMediaId(
+  activeMediaId: string | null,
+  details: MediaItem | null,
+  mediaId: string,
+): string {
+  if (activeMediaId && !activeMediaId.startsWith("direct:")) {
+    return activeMediaId;
+  }
+  return details?.id ?? mediaId;
 }
 
 /**
@@ -282,6 +295,8 @@ export default function Watch({
   onBack,
   onRegisterFlush,
 }: WatchProps) {
+  const { tvMode } = useTvMode();
+  const preferredLanguage = userPreferredLanguage();
   const [catalogDetails, setCatalogDetails] = useState<MediaItem | null>(null);
   const [resolution, setResolution] = useState<SourceResolution | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(true);
@@ -304,29 +319,47 @@ export default function Watch({
   const [streams, setStreams] = useState<StreamSource[]>([]);
   const [streamsLoading, setStreamsLoading] = useState(false);
   const [streamsError, setStreamsError] = useState<string | null>(null);
+  const [autoSubtitles, setAutoSubtitles] = useState<SubtitleTrack[]>([]);
   const [activeStream, setActiveStream] = useState<StreamSource | null>(null);
   const [downloadRecords, setDownloadRecords] = useState<DownloadRecord[]>([]);
+  const [downloadsDir, setDownloadsDir] = useState("");
+  const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
+  const [downloadFolderBusy, setDownloadFolderBusy] = useState(false);
   const [downloadBusy, setDownloadBusy] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadsRefreshToken, setDownloadsRefreshToken] = useState(0);
+  const lastDownloadNotifiedRef = useRef<string>("");
   const [runtimeDiagnostics, setRuntimeDiagnostics] = useState<MirrorDiagnostic[]>([]);
-  const [readingVersion, setReadingVersion] = useState<MediaItem | null>(null);
 
   const [reloadToken, setReloadToken] = useState(0);
   const [streamsReloadToken, setStreamsReloadToken] = useState(0);
 
   const details: MediaItem | null = resolution?.item ?? catalogDetails;
+  const selectedUnit = units.find((unit) => unit.id === selectedUnitId) ?? null;
+  const selectedUnitIndex = units.findIndex((unit) => unit.id === selectedUnitId);
+  const nextUnit =
+    selectedUnitIndex >= 0 ? (units[selectedUnitIndex + 1] ?? null) : null;
+  const detailsImdbId = resolveImdbId(details);
+  const subtitleRequestKey = details && detailsImdbId
+    ? details.media_type === "movie"
+      ? `${detailsImdbId}::movie`
+      : selectedUnit
+        ? `${detailsImdbId}::${details.media_type}::${selectedUnit.season}:${selectedUnit.number}`
+        : ""
+    : "";
+  const effectiveSelectedMirrorId =
+    tvMode && isTorrentioLabel(selectedMirrorId) ? null : selectedMirrorId;
   const activeSource =
     resolution?.sources.find(
       (source) =>
         source.provider_id === selectedSourceProviderId &&
-        (!selectedMirrorId || source.mirror_id === selectedMirrorId),
+        (!effectiveSelectedMirrorId || source.mirror_id === effectiveSelectedMirrorId),
     ) ??
-    (selectedMirrorId
+    (effectiveSelectedMirrorId
       ? resolution?.sources.find(
           (source) =>
-            source.mirror_id === selectedMirrorId ||
-            source.provider_id === selectedMirrorId,
+            source.mirror_id === effectiveSelectedMirrorId ||
+            source.provider_id === effectiveSelectedMirrorId,
         )
       : undefined) ??
     resolution?.sources.find((source) => source.provider_id === selectedSourceProviderId) ??
@@ -335,12 +368,40 @@ export default function Watch({
   const activeMedia = activeSource?.media ?? null;
   const activeProviderId = activeSource?.provider_id ?? null;
   const activeMediaId = activeSource?.media.id ?? null;
-  const activeMirrorLabel = selectedMirrorId
-    ? (mirrorOptions.find((option) => option.id === selectedMirrorId)?.label ??
-      selectedMirrorId)
+  const visibleMirrorOptions = useMemo(
+    () => filterTvMirrorOptions(mirrorOptions, tvMode),
+    [mirrorOptions, tvMode],
+  );
+  const activeMirrorLabel = effectiveSelectedMirrorId
+    ? (visibleMirrorOptions.find((option) => option.id === effectiveSelectedMirrorId)?.label ??
+      effectiveSelectedMirrorId)
     : "Todos (Auto)";
 
   const savedProgressRef = useRef<WatchProgress[]>([]);
+  const sourceBusyRef = useRef(false);
+  const manualSourceRef = useRef<string | null>(null);
+  const pendingResumeTimeRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  // Deve permanecer ANTES de qualquer return condicional (Rules of Hooks).
+  const combinedDiagnostics = useMemo(
+    () =>
+      filterTvDiagnostics(
+        mergeDiagnostics(resolution?.diagnostics ?? [], runtimeDiagnostics),
+        tvMode,
+      ),
+    [resolution?.diagnostics, runtimeDiagnostics, tvMode],
+  );
+  useEffect(() => {
+    if (tvMode && isTorrentioLabel(selectedMirrorId)) {
+      setSelectedMirrorId(null);
+    }
+  }, [selectedMirrorId, tvMode]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleProgressSaved = useCallback((saved: WatchProgress) => {
     savedProgressRef.current = [
@@ -384,11 +445,13 @@ export default function Watch({
     setSourcesError(null);
     setSelectedSourceProviderId(null);
     setSelectedMirrorId(null);
+    manualSourceRef.current = null;
     setMirrorOptions([]);
     setUnits([]);
     setUnitsLoading(false);
     setUnitsError(null);
     setStreams([]);
+      setActiveStream(null);
     setStreamsLoading(false);
     setStreamsError(null);
     setRuntimeDiagnostics([]);
@@ -442,39 +505,59 @@ export default function Watch({
     setUnitsLoading(false);
     setUnitsError(null);
     setStreams([]);
+      setActiveStream(null);
     setStreamsLoading(false);
     setStreamsError(null);
     setRuntimeDiagnostics([]);
     setSelectedUnitId(null);
     setInitialTime(0);
 
-    const preferred = readPreferredSourceProvider();
+    const rawPreferred = readPreferredSourceProvider();
+    const preferred = tvMode && isTorrentioLabel(rawPreferred) ? null : rawPreferred;
+    const requestedMirror = tvMode && isTorrentioLabel(selectedMirrorId) ? null : selectedMirrorId;
     resolveSources(provider, mediaId, preferred, controller.signal, {
-      mirror: selectedMirrorId,
+      mirror: requestedMirror,
+      language: preferredLanguage,
     })
       .then((resolved) => {
         if (cancelled || controller.signal.aborted) {
           return;
         }
-        setResolution(resolved);
+        const safeResolved = tvMode
+          ? {
+              ...resolved,
+              sources: filterTvSources(resolved.sources, true),
+              diagnostics: filterTvDiagnostics(resolved.diagnostics ?? [], true),
+            }
+          : resolved;
+        setResolution(safeResolved);
         setSourcesLoading(false);
-        setMirrorOptions((previous) =>
-          buildMirrorOptions(resolved.diagnostics ?? [], resolved.sources, previous),
-        );
-        const mirrorSource = selectedMirrorId
-          ? resolved.sources.find(
+        setMirrorOptions((previous) => {
+          const seeded = tvMode ? filterTvMirrorOptions(previous, true) : previous;
+          return filterTvMirrorOptions(
+            buildMirrorOptions(safeResolved.diagnostics ?? [], safeResolved.sources, seeded),
+            tvMode,
+          );
+        });
+        const mirrorSource = requestedMirror
+          ? safeResolved.sources.find(
               (source) =>
-                source.mirror_id === selectedMirrorId ||
-                source.provider_id === selectedMirrorId,
+                source.mirror_id === requestedMirror ||
+                source.provider_id === requestedMirror,
             )
           : null;
         const preferredAvailable =
-          preferred !== null && resolved.sources.some((source) => source.provider_id === preferred);
+          preferred !== null &&
+          safeResolved.sources.some((source) => source.provider_id === preferred);
+        const manualAvailable =
+          manualSourceRef.current !== null &&
+          safeResolved.sources.some((source) => source.provider_id === manualSourceRef.current);
         setSelectedSourceProviderId(
-          mirrorSource?.provider_id ??
-            (preferredAvailable ? preferred : (resolved.sources[0]?.provider_id ?? null)),
+          (manualAvailable ? manualSourceRef.current : null) ??
+            mirrorSource?.provider_id ??
+            (preferredAvailable ? preferred : (safeResolved.sources[0]?.provider_id ?? null)),
         );
-        setUnitsLoading(resolved.sources.length > 0);
+        setUnitsLoading(safeResolved.sources.length > 0);
       })
       .catch((error: unknown) => {
         if (cancelled || controller.signal.aborted || isAbortError(error)) {
@@ -498,6 +581,7 @@ export default function Watch({
     sourcesReloadToken,
     reloadToken,
     selectedMirrorId,
+    tvMode,
   ]);
 
   // Carrega episódios e progresso do provedor de reprodução selecionado.
@@ -508,6 +592,7 @@ export default function Watch({
       setUnitsError(null);
       setSelectedUnitId(null);
       setStreams([]);
+      setActiveStream(null);
       setStreamsLoading(false);
       setStreamsError(null);
       savedProgressRef.current = [];
@@ -521,6 +606,7 @@ export default function Watch({
     setUnitsError(null);
     setSelectedUnitId(null);
     setStreams([]);
+      setActiveStream(null);
     setStreamsLoading(false);
     setStreamsError(null);
     setRuntimeDiagnostics([]);
@@ -528,9 +614,14 @@ export default function Watch({
     savedProgressRef.current = [];
 
     void (async () => {
+      const progressMediaId = canonicalProgressMediaId(
+        activeMediaId,
+        catalogDetails ?? resolution?.item ?? null,
+        mediaId,
+      );
       const [unitsResult, progressResult] = await Promise.allSettled([
         getEpisodesResponse(activeProviderId, activeMediaId, controller.signal),
-        getProgressForMedia(activeMediaId, controller.signal),
+        getProgressForMedia(progressMediaId, controller.signal),
       ]);
 
       if (cancelled || controller.signal.aborted) {
@@ -561,7 +652,12 @@ export default function Watch({
 
           setStreamsLoading(true);
           setSelectedUnitId(chosenUnitId);
-          setInitialTime(resumeTimeFor(chosenUnitId, savedProgressRef.current));
+          setInitialTime(
+            pendingResumeTimeRef.current !== null
+              ? pendingResumeTimeRef.current
+              : resumeTimeFor(chosenUnitId, savedProgressRef.current),
+          );
+          pendingResumeTimeRef.current = null;
         }
       } else {
         const reason = unitsResult.reason;
@@ -574,7 +670,7 @@ export default function Watch({
         setUnitsError(
           errorMessage(
             reason,
-            "Não foi possível carregar os episódios/fontes desta mídia.",
+ "Não foi possível carregar os episódios/fontes desta mídia.",
           ),
         );
       }
@@ -586,7 +682,7 @@ export default function Watch({
       cancelled = true;
       controller.abort();
     };
-  }, [activeProviderId, activeMediaId, initialUnitId]);
+  }, [activeProviderId, activeMediaId, initialUnitId, catalogDetails?.id, resolution?.item?.id, mediaId]);
 
   // Busca as fontes da unidade selecionada no provedor de reprodução ativo.
   useEffect(() => {
@@ -600,15 +696,21 @@ export default function Watch({
     setStreamsLoading(true);
     setStreamsError(null);
     setStreams([]);
+      setActiveStream(null);
 
+    const requestedMirror = tvMode && isTorrentioLabel(selectedMirrorId) ? null : selectedMirrorId;
     getStreamsResponse(activeProviderId, selectedUnitId, controller.signal, {
-      mirror: selectedMirrorId,
+      mirror: requestedMirror,
+      language: preferredLanguage,
     })
       .then((response) => {
         if (!cancelled && !controller.signal.aborted) {
-          setStreams(response.streams);
+          setStreams(filterTvStreams(response.streams, tvMode));
           setRuntimeDiagnostics((previous) =>
-            mergeDiagnostics(previous, response.diagnostics ?? []),
+            mergeDiagnostics(
+              previous,
+              filterTvDiagnostics(response.diagnostics ?? [], tvMode),
+            ),
           );
           setStreamsLoading(false);
         }
@@ -618,9 +720,10 @@ export default function Watch({
           return;
         }
         setStreams([]);
+      setActiveStream(null);
         if (error instanceof ApiError && error.diagnostics.length > 0) {
           setRuntimeDiagnostics((previous) =>
-            mergeDiagnostics(previous, error.diagnostics),
+            mergeDiagnostics(previous, filterTvDiagnostics(error.diagnostics, tvMode)),
           );
         }
         setStreamsError(
@@ -633,7 +736,47 @@ export default function Watch({
       cancelled = true;
       controller.abort();
     };
-  }, [activeProviderId, selectedUnitId, streamsReloadToken, selectedMirrorId]);
+  }, [activeProviderId, selectedUnitId, streamsReloadToken, selectedMirrorId, tvMode]);
+
+  // Busca automática de legendas por IMDb ID (+ temporada/episódio) via backend.
+  useEffect(() => {
+    const currentDetails = resolution?.item ?? catalogDetails;
+    const unit = units.find((item) => item.id === selectedUnitId) ?? null;
+    if (
+      !currentDetails ||
+      !subtitleRequestKey ||
+      !detailsImdbId ||
+      (currentDetails.media_type !== "movie" && !unit)
+    ) {
+      setAutoSubtitles((previous) => (previous.length === 0 ? previous : []));
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    void getSubtitles({
+      imdbId: detailsImdbId,
+      mediaType: currentDetails.media_type,
+      season: currentDetails.media_type !== "movie" ? unit?.season : undefined,
+      episode: currentDetails.media_type !== "movie" ? unit?.number : undefined,
+      signal: controller.signal,
+    })
+      .then((tracks) => {
+        if (!cancelled) {
+          setAutoSubtitles(tracks);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled && !isAbortError(error)) {
+          setAutoSubtitles((previous) => (previous.length === 0 ? previous : []));
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+    // A chave resume IMDb ID + tipo + temporada/episódio e evita refetch redundante.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subtitleRequestKey]);
 
   // Acompanha downloads da unidade atual para exibir progresso/conclusão.
   useEffect(() => {
@@ -645,11 +788,15 @@ export default function Watch({
     const itemId = details.id;
     const load = async () => {
       try {
-        const list = await getDownloads();
+        const response = await getDownloadsResponse();
         if (cancelled) {
           return;
         }
+        const list = response.downloads;
         setDownloadRecords(list);
+        if (response.downloads_dir?.trim()) {
+          setDownloadsDir(response.downloads_dir.trim());
+        }
         const hasActive = list.some(
           (record) =>
             record.metadata?.item_id === itemId &&
@@ -663,7 +810,12 @@ export default function Watch({
           }, 1500);
         }
       } catch {
-        // Não bloqueia o player se a fila falhar temporariamente.
+        // Falha transitória: continua tentando enquanto houver download ativo.
+        if (!cancelled) {
+          timer = window.setTimeout(() => {
+            void load();
+          }, 3000);
+        }
       }
     };
     void load();
@@ -674,80 +826,6 @@ export default function Watch({
       }
     };
   }, [details, downloadsRefreshToken]);
-
-  // Mangá/manhwa/livro nunca deve exigir plugin de stream: se uma rota legada
-  // abrir um item de leitura no Watch, redireciona para o leitor.
-  useEffect(() => {
-    if (catalogDetails && isReadingMediaType(catalogDetails.media_type)) {
-      window.location.hash = `#/read/${encodeURIComponent(provider)}/${encodeURIComponent(mediaId)}`;
-    }
-  }, [catalogDetails, provider, mediaId]);
-
-  // Anime sem provedor de stream: procura a versão em mangá no catálogo para
-  // oferecer atalho direto de leitura, diferenciando anime de mangá.
-  useEffect(() => {
-    setReadingVersion(null);
-    if (
-      !details ||
-      details.media_type !== "anime" ||
-      !resolution ||
-      resolution.sources.length > 0
-    ) {
-      return;
-    }
-    let cancelled = false;
-    const controller = new AbortController();
-    const providerIds =
-      details.provider_id === "anilist" ? ["anilist"] : undefined;
-    searchMedia(details.title, "manga", {
-      providerIds,
-      signal: controller.signal,
-    })
-      .then((items) => {
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-        const targets = [details.title, ...(details.alternative_titles ?? [])]
-          .map((value) => value.trim().toLowerCase())
-          .filter(Boolean);
-        const matchesTitle = (candidate: MediaItem) => {
-          const title = candidate.title.trim().toLowerCase();
-          if (!title) {
-            return false;
-          }
-          if (
-            targets.some(
-              (target) =>
-                title === target || title.includes(target) || target.includes(title),
-            )
-          ) {
-            return true;
-          }
-          return (candidate.alternative_titles ?? []).some((alternative) =>
-            targets.includes(alternative.trim().toLowerCase()),
-          );
-        };
-        const match =
-          items.find((item) => matchesTitle(item)) ??
-          items.find(
-            (item) => item.media_type === "manga" || item.media_type === "manhwa",
-          ) ??
-          null;
-        setReadingVersion(match);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setReadingVersion(null);
-        }
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [
-    details,
-    resolution,
-  ]);
 
   const handlePlayerProgress = useCallback(
     (currentTime: number, duration: number) => {
@@ -761,10 +839,7 @@ export default function Watch({
       const safeTime = Math.min(Math.max(currentTime, 0), duration);
       // Em fontes com resolução direta o id da mídia é sintético (`direct:...`);
       // o histórico usa o id do catálogo para reabrir/continuar corretamente.
-      const progressMediaId =
-        activeMediaId && !activeMediaId.startsWith("direct:")
-          ? activeMediaId
-          : (details?.id ?? mediaId);
+      const progressMediaId = canonicalProgressMediaId(activeMediaId, details, mediaId);
       queueProgress({
         media_id: progressMediaId,
         unit_id: selectedUnitId,
@@ -776,9 +851,16 @@ export default function Watch({
   );
 
   const handleSelectSource = async (nextProviderId: string) => {
-    if (nextProviderId === selectedSourceProviderId && !selectedMirrorId) {
+    if (sourceBusyRef.current) {
       return;
     }
+    if (tvMode && isTorrentioLabel(nextProviderId)) {
+      return;
+    }
+    if (nextProviderId === selectedSourceProviderId && !effectiveSelectedMirrorId) {
+      return;
+    }
+    sourceBusyRef.current = true;
     setSourceBusy(true);
     try {
       await flush();
@@ -788,21 +870,35 @@ export default function Watch({
       setUnitsLoading(true);
       setSelectedUnitId(null);
       setStreams([]);
+      setActiveStream(null);
       setStreamsError(null);
       setStreamsLoading(false);
       setInitialTime(0);
+      pendingResumeTimeRef.current = null;
+      manualSourceRef.current = nextProviderId;
       setSelectedMirrorId(null);
       setSelectedSourceProviderId(nextProviderId);
     } finally {
+      sourceBusyRef.current = false;
       setSourceBusy(false);
     }
   };
 
-  const handleSelectMirror = async (option: ProviderMirrorOption | null) => {
-    const nextMirrorId = option?.id ?? null;
-    if (nextMirrorId === selectedMirrorId) {
+  const handleSelectMirror = async (
+    option: ProviderMirrorOption | null,
+    resumeTime = 0,
+  ) => {
+    if (tvMode && option && isTorrentioLabel(`${option.id} ${option.label} ${option.pluginName}`)) {
       return;
     }
+    const nextMirrorId = option?.id ?? null;
+    if (sourceBusyRef.current) {
+      return;
+    }
+    if (nextMirrorId === effectiveSelectedMirrorId) {
+      return;
+    }
+    sourceBusyRef.current = true;
     setSourceBusy(true);
     try {
       await flush();
@@ -810,6 +906,7 @@ export default function Watch({
         rememberPreferredSourceProvider(option.providerId);
       }
       setResolution(null);
+      manualSourceRef.current = option?.providerId ?? null;
       setSelectedSourceProviderId(option?.providerId ?? null);
       setSelectedMirrorId(nextMirrorId);
       setUnits([]);
@@ -817,13 +914,16 @@ export default function Watch({
       setUnitsLoading(false);
       setSelectedUnitId(null);
       setStreams([]);
+      setActiveStream(null);
       setStreamsError(null);
       setStreamsLoading(false);
       setRuntimeDiagnostics([]);
-      setInitialTime(0);
+      pendingResumeTimeRef.current = resumeTime > 0 ? resumeTime : null;
+      setInitialTime(Math.max(0, resumeTime));
       setSourcesLoading(true);
       setSourcesError(null);
     } finally {
+      sourceBusyRef.current = false;
       setSourceBusy(false);
     }
   };
@@ -839,6 +939,7 @@ export default function Watch({
     setStreamsLoading(true);
     setStreamsError(null);
     setSelectedUnitId(unitId);
+    pendingResumeTimeRef.current = null;
     setInitialTime(resumeTimeFor(unitId, savedProgressRef.current));
   };
 
@@ -847,8 +948,14 @@ export default function Watch({
     onBack();
   };
 
-  const selectedUnit = units.find((unit) => unit.id === selectedUnitId) ?? null;
-  const activeStreamKind = activeStream ? streamKindOf(activeStream) : null;
+  const effectiveActiveStream =
+    activeStream &&
+    streams.some(
+      (stream) => stream.url === activeStream.url && stream.quality === activeStream.quality,
+    )
+      ? activeStream
+      : null;
+  const activeStreamKind = effectiveActiveStream ? streamKindOf(effectiveActiveStream) : null;
   const canDownloadStream =
     activeStreamKind === "hls" || activeStreamKind === "mp4";
   const currentUnitDownload =
@@ -870,12 +977,64 @@ export default function Watch({
         )
       : 0;
 
+  useEffect(() => {
+    if (!downloadNotice) {
+      return;
+    }
+    const timer = window.setTimeout(() => setDownloadNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [downloadNotice]);
+
+  useEffect(() => {
+    if (!currentUnitDownload) {
+      return;
+    }
+    const key = `${currentUnitDownload.id}:${currentUnitDownload.status}`;
+    if (lastDownloadNotifiedRef.current === key) {
+      return;
+    }
+    if (currentUnitDownload.status === "completed") {
+      lastDownloadNotifiedRef.current = key;
+      const savedPath =
+        currentUnitDownload.file_path?.trim() || downloadsDir || "pasta padrão de downloads";
+      setDownloadNotice(
+        `Download concluído: “${currentUnitDownload.title}” salvo em ${savedPath}.`,
+      );
+    } else if (currentUnitDownload.status === "failed") {
+      lastDownloadNotifiedRef.current = key;
+    }
+  }, [currentUnitDownload, downloadsDir]);
+
+  const handlePickDownloadFolder = async () => {
+    if (downloadFolderBusy) {
+      return;
+    }
+    setDownloadFolderBusy(true);
+    setDownloadError(null);
+    try {
+      const selected = await pickDownloadFolder();
+      if (!selected) {
+        return;
+      }
+      const updated = await updateSettings({ downloads_dir: selected });
+      const nextDir = updated.downloads_dir?.trim() || selected;
+      setDownloadsDir(nextDir);
+      setDownloadNotice(`Pasta de downloads alterada para ${nextDir}.`);
+    } catch (reason) {
+      setDownloadError(
+        errorMessage(reason, "Não foi possível alterar a pasta de downloads."),
+      );
+    } finally {
+      setDownloadFolderBusy(false);
+    }
+  };
+
   const handleDownloadStream = async () => {
     if (
       !details ||
       !selectedUnit ||
       !selectedUnitId ||
-      !activeStream ||
+      !effectiveActiveStream ||
       !canDownloadStream ||
       downloadBusy
     ) {
@@ -887,15 +1046,30 @@ export default function Watch({
       const record = await createDownload({
         title: `${details.title} · ${unitMeta(selectedUnit)}`,
         media_type: details.media_type,
-        source_url: activeStream.url,
-        headers: activeStream.headers ?? {},
+        source_url: effectiveActiveStream.url,
+        headers: effectiveActiveStream.headers ?? {},
         provider: activeProviderId,
         item_id: details.id,
         unit_id: selectedUnitId,
         source_kind: activeStreamKind === "hls" ? "hls" : "file",
         engine: activeStreamKind === "hls" ? "hls" : "http",
-        format: activeStreamKind === "hls" ? "m3u8" : activeStream.format || "mp4",
+        format: activeStreamKind === "hls" ? "m3u8" : effectiveActiveStream.format || "mp4",
       });
+      let targetDir = downloadsDir.trim();
+      if (!targetDir) {
+        try {
+          const info = await getDownloadsResponse();
+          targetDir = info.downloads_dir?.trim() ?? "";
+          if (targetDir) {
+            setDownloadsDir(targetDir);
+          }
+        } catch {
+          // Mantém a mensagem com o texto padrão se não for possível consultar.
+        }
+      }
+      setDownloadNotice(
+        `Download iniciado: “${record.title}” → ${targetDir || "pasta padrão de downloads"}.`,
+      );
       setDownloadRecords((previous) => [
         record,
         ...previous.filter((item) => item.id !== record.id),
@@ -921,26 +1095,30 @@ export default function Watch({
       onClick={() => {
         void handleBack();
       }}
-      className="-ml-2 inline-flex min-h-11 items-center gap-2 rounded-sm px-3 text-sm font-medium text-white/65 transition hover:bg-white/[0.05] hover:text-white"
+      className="-ml-2 inline-flex min-h-11 items-center gap-2 rounded-full px-3 text-sm font-medium text-white/65 transition hover:bg-[#1A1A1A] hover:text-white"
     >
       <ArrowLeft size={18} aria-hidden="true" />
       Voltar
     </button>
   );
 
-  // Enquanto os detalhes não chegam, mostra esqueleto ou erro crítico.
+  // Enquanto os detalhes não chegam, exibe a logo + mensagem dinâmica.
   if (detailsLoading && !details) {
     return (
-      <div className="mx-auto w-full max-w-[1600px] px-4 pb-14 pt-4 sm:px-6 sm:pt-6 lg:px-10">
+      <div className="mx-auto w-full max-w-[1700px] px-4 pb-14 pt-6 sm:px-6 lg:px-10">
         {backButton}
-        <WatchSkeleton />
+        <WatchLoadingPanel
+          className="mt-4 min-h-[55dvh]"
+          stageKey="details"
+          stages={DETAILS_LOADING_STAGES}
+        />
       </div>
     );
   }
 
   if (!details) {
     return (
-      <div className="mx-auto w-full max-w-[1600px] px-4 pb-14 pt-4 sm:px-6 sm:pt-6 lg:px-10">
+      <div className="mx-auto w-full max-w-[1700px] px-4 pb-14 pt-6 sm:px-6 lg:px-10">
         {backButton}
         <div className="mt-5">
           <StatusPanel
@@ -979,27 +1157,9 @@ export default function Watch({
     );
   }
 
-  if (isReadingMediaType(details.media_type)) {
-    return (
-      <div className="mx-auto w-full max-w-[1600px] px-4 pb-14 pt-4 sm:px-6 sm:pt-6 lg:px-10">
-        {backButton}
-        <div className="mt-5">
-          <StatusPanel
-            icon={BookOpen}
-            title="Abrindo versão de leitura"
-            description="Este título é um mangá, manhwa ou livro e será aberto no leitor."
-          />
-        </div>
-      </div>
-    );
-  }
-
   /* ----------------------------- Área do player ----------------------------- */
 
-  const combinedDiagnostics = mergeDiagnostics(
-    resolution?.diagnostics ?? [],
-    runtimeDiagnostics,
-  );
+  const isMovie = details.media_type === "movie";
   const hasIgnoredOff = combinedDiagnostics.some(
     (diagnostic) => diagnostic.status === "ignored_off",
   );
@@ -1043,10 +1203,9 @@ export default function Watch({
     );
   } else if (!resolution) {
     playerArea = (
-      <StatusPanel
-        icon={Clapperboard}
-        title={sourcesLoading ? "Procurando extensões compatíveis" : "Carregando extensões"}
-        description="Os detalhes do catálogo já estão disponíveis. As extensões de vídeo compatíveis com este nicho são consultadas sob demanda, sem busca global."
+      <WatchLoadingPanel
+        stageKey={sourcesLoading ? "sources-loading" : "sources-idle"}
+        stages={SOURCES_LOADING_STAGES}
       />
     );
   } else if (resolution.sources.length === 0) {
@@ -1066,15 +1225,6 @@ export default function Watch({
         }
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
-            {readingVersion && (
-              <a
-                href={`#/read/${encodeURIComponent(readingVersion.provider_id)}/${encodeURIComponent(readingVersion.id)}`}
-                className="btn-primary"
-              >
-                <BookOpen size={15} aria-hidden="true" />
-                Abrir versão de leitura ({mediaTypeLabel(readingVersion.media_type)})
-              </a>
-            )}
             {(allMirrorsOff || animeWithoutSources) && extensionsShortcut}
             <button
               type="button"
@@ -1089,7 +1239,7 @@ export default function Watch({
       />
     );
   } else if (unitsLoading) {
-    playerArea = <PlayerSkeleton />;
+    playerArea = <WatchLoadingPanel stageKey="units" stages={UNITS_LOADING_STAGES} />;
   } else if (unitsError) {
     playerArea = (
       <StatusPanel
@@ -1129,7 +1279,7 @@ export default function Watch({
       />
     );
   } else if (!selectedUnitId || streamsLoading) {
-    playerArea = <PlayerSkeleton />;
+    playerArea = <WatchLoadingPanel stageKey="streams" stages={STREAMS_LOADING_STAGES} />;
   } else if (streamsError) {
     playerArea = (
       <StatusPanel
@@ -1175,14 +1325,51 @@ export default function Watch({
       <VideoPlayer
         key={selectedUnitId}
         streams={streams}
+        subtitles={autoSubtitles}
         initialTime={initialTime}
         onProgress={handlePlayerProgress}
         onSourceChange={setActiveStream}
+        onExit={() => {
+          void handleBack();
+        }}
         title={
-          selectedUnit
-            ? `${activeMedia?.title ?? details.title} - ${unitMeta(selectedUnit)}`
-            : (activeMedia?.title ?? details.title)
+          tvMode
+            ? (activeMedia?.title ?? details.title)
+            : selectedUnit && !isMovie
+              ? `${activeMedia?.title ?? details.title} - ${unitMeta(selectedUnit)}`
+              : (activeMedia?.title ?? details.title)
         }
+        tvEpisodeLabel={
+          selectedUnit && !isMovie
+            ? `T${selectedUnit.season} • E${formatUnitNumber(selectedUnit.number)}`
+            : undefined
+        }
+        tvEpisodes={!isMovie ? units : undefined}
+        tvSelectedUnitId={selectedUnitId}
+        tvOnSelectUnit={(unitId) => {
+          void handleSelectUnit(unitId);
+        }}
+        tvNextUnitId={nextUnit?.id ?? null}
+        tvOnNextUnit={
+          nextUnit
+            ? () => {
+                void handleSelectUnit(nextUnit.id);
+              }
+            : undefined
+        }
+        tvMirrorOptions={visibleMirrorOptions}
+        tvSelectedMirrorId={effectiveSelectedMirrorId}
+        tvDiagnostics={combinedDiagnostics}
+        tvActiveSourceLabel={
+          effectiveSelectedMirrorId
+            ? activeMirrorLabel
+            : activeSource?.mirror_name?.trim() ||
+              activeSource?.provider_name?.trim() ||
+              activeMirrorLabel
+        }
+        tvOnSelectMirror={(option, resumeTime) => {
+          void handleSelectMirror(option, resumeTime);
+        }}
       />
     );
   }
@@ -1191,7 +1378,7 @@ export default function Watch({
 
   /* ------------------------------ Episódios ------------------------------- */
 
-  const episodesPanel = (
+  const episodesPanel = isMovie ? null : (
     <section className="panel overflow-hidden" aria-label="Episódios e fontes">
       <div className="flex items-center justify-between gap-3 border-b border-white/40 px-4 py-3.5 sm:px-5">
         <div className="flex items-center gap-2">
@@ -1201,7 +1388,7 @@ export default function Watch({
           </h2>
         </div>
         {!unitsLoading && !unitsError && (
-          <span className="rounded-sm border border-white/80 bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-white/65">
+          <span className="rounded-full border border-white/80 bg-[#151515] px-2.5 py-1 text-[11px] font-medium text-white/65">
             {units.length}
           </span>
         )}
@@ -1210,7 +1397,7 @@ export default function Watch({
       {unitsLoading ? (
         <div className="space-y-2 p-3" aria-hidden="true">
           {Array.from({ length: 3 }, (_, index) => (
-            <div key={index} className="h-16 animate-pulse rounded bg-white/[0.04]" />
+            <div key={index} className="h-16 animate-pulse rounded bg-[#181818]" />
           ))}
         </div>
       ) : unitsError ? (
@@ -1231,18 +1418,18 @@ export default function Watch({
                 }}
                 aria-current={selected ? "true" : undefined}
                 className={cn(
-                  "group flex min-h-[3.5rem] w-full items-center gap-3 rounded border px-3 py-2.5 text-left transition",
+ "group flex min-h-[3.5rem] w-full items-center gap-3 rounded border px-3 py-2.5 text-left transition",
                   selected
-                    ? "border-white/80 bg-white/[0.12]"
-                    : "border-transparent bg-white/[0.02] hover:border-white hover:bg-white/[0.05]",
+                    ? "border-white/80 bg-[#262626]"
+                    : "border-transparent bg-[#121212] hover:border-white hover:bg-[#1A1A1A]",
                 )}
               >
                 <span
                   className={cn(
-                    "flex h-10 w-10 shrink-0 items-center justify-center rounded-sm text-xs font-bold tabular-nums",
+ "flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold tabular-nums",
                     selected
                       ? "bg-white text-black"
-                      : "bg-white/[0.05] text-white/65 group-hover:text-white/85",
+                      : "bg-[#1A1A1A] text-white/65 group-hover:text-white/85",
                   )}
                   aria-hidden="true"
                 >
@@ -1264,9 +1451,9 @@ export default function Watch({
                     )}
                   </span>
                   {ratio !== null && (
-                    <span className="mt-2 block h-1 overflow-hidden rounded-sm bg-white/10">
+                    <span className="mt-2 block h-1 overflow-hidden rounded-full bg-[#222222]">
                       <span
-                        className="block h-full rounded-sm bg-white"
+                        className="block h-full rounded-full bg-white"
                         style={{ width: `${ratio * 100}%` }}
                       />
                     </span>
@@ -1275,7 +1462,7 @@ export default function Watch({
 
                 {selected && (
                   <span
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm bg-white text-black"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white text-black"
                     aria-hidden="true"
                   >
                     <Play size={13} fill="currentColor" />
@@ -1300,7 +1487,7 @@ export default function Watch({
       <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
         <div
           className={cn(
-            "relative hidden aspect-[2/3] w-32 shrink-0 overflow-hidden rounded border border-white/80 bg-black/80 backdrop-blur-sm sm:block lg:w-36",
+ "relative hidden aspect-[2/3] w-32 shrink-0 overflow-hidden rounded border border-white/80 bg-[#1A1A1A] sm:block lg:w-36",
             typeVisual.fallbackClass,
           )}
         >
@@ -1330,25 +1517,25 @@ export default function Watch({
           </p>
 
           <div className="mt-4 flex flex-wrap gap-2 text-[11px]">
-            <span className="rounded-sm border border-white/80 bg-white/[0.03] px-2.5 py-1 text-white/65">
+            <span className="rounded-full border border-white/80 bg-[#151515] px-2.5 py-1 text-white/65">
               Tipo: <span className="font-semibold text-white/85">{typeLabel}</span>
             </span>
-            <span className="rounded-sm border border-white/80 bg-white/[0.03] px-2.5 py-1 text-white/65">
+            <span className="rounded-full border border-white/80 bg-[#151515] px-2.5 py-1 text-white/65">
               Catálogo: <span className="font-semibold text-white/85">{details.provider_id}</span>
             </span>
             {activeSource && (
-              <span className="rounded-sm border border-white/80 bg-white/[0.03] px-2.5 py-1 text-white/65">
+              <span className="rounded-full border border-white/80 bg-[#151515] px-2.5 py-1 text-white/65">
                 Fonte:{" "}
                 <span className="font-semibold text-white/85">{activeSource.provider_name}</span>
               </span>
             )}
-            <span className="max-w-full rounded-sm border border-white/80 bg-white/[0.03] px-2.5 py-1 text-white/65">
+            <span className="max-w-full rounded-full border border-white/80 bg-[#151515] px-2.5 py-1 text-white/65">
               ID: <span className="break-all font-mono text-white/75">{details.id}</span>
             </span>
             {canonicalIdBadges(details).map((badge) => (
               <span
                 key={badge}
-                className="max-w-full rounded-sm border border-white/50 bg-white/[0.02] px-2.5 py-1 font-mono text-[10px] text-white/55"
+                className="max-w-full rounded-full border border-white/50 bg-[#121212] px-2.5 py-1 font-mono text-[10px] text-white/55"
               >
                 {badge}
               </span>
@@ -1358,7 +1545,7 @@ export default function Watch({
               .map(([key, value]) => (
                 <span
                   key={key}
-                  className="max-w-full rounded-sm border border-white/80 bg-white/[0.03] px-2.5 py-1 text-white/65"
+                  className="max-w-full rounded-full border border-white/80 bg-[#151515] px-2.5 py-1 text-white/65"
                 >
                   {key.toUpperCase()}:{" "}
                   <span className="break-all font-mono text-white/75">{value}</span>
@@ -1371,7 +1558,8 @@ export default function Watch({
   );
 
   const sourceSelector =
-    resolution && (resolution.sources.length > 0 || mirrorOptions.length > 0) ? (
+    resolution &&
+    (resolution.sources.length > 0 || visibleMirrorOptions.length > 0) ? (
       <SourceSelector
         label="Fonte de reprodução"
         description={
@@ -1384,8 +1572,8 @@ export default function Watch({
         onSelect={(nextProviderId) => {
           void handleSelectSource(nextProviderId);
         }}
-        mirrorOptions={mirrorOptions}
-        selectedMirrorId={selectedMirrorId}
+        mirrorOptions={visibleMirrorOptions}
+        selectedMirrorId={effectiveSelectedMirrorId}
         onSelectMirror={(option) => {
           void handleSelectMirror(option);
         }}
@@ -1401,6 +1589,7 @@ export default function Watch({
         const response = await getStreamsResponse(activeProviderId, selectedUnitId, undefined, {
           mirror: null,
           includeAllMirrors: true,
+          language: preferredLanguage,
         });
         streamDiagnostics = response.diagnostics ?? [];
       } catch (error) {
@@ -1419,7 +1608,7 @@ export default function Watch({
           mediaId,
           readPreferredSourceProvider(),
           undefined,
-          { mirror: null, includeAllMirrors: true },
+          { mirror: null, includeAllMirrors: true, language: preferredLanguage },
         );
         resolutionDiagnostics = resolved.diagnostics ?? resolutionDiagnostics;
       } catch (error) {
@@ -1429,6 +1618,9 @@ export default function Watch({
           throw error;
         }
       }
+    }
+    if (!mountedRef.current) {
+      return streamDiagnostics;
     }
     setRuntimeDiagnostics((previous) =>
       mergeDiagnostics(
@@ -1444,7 +1636,7 @@ export default function Watch({
     <SourceDiagnosticsPanel
       diagnostics={combinedDiagnostics}
       activeLabel={activeMirrorLabel}
-      activeMirrorId={selectedMirrorId}
+      activeMirrorId={effectiveSelectedMirrorId}
       emptyMessage="Os espelhos das extensões compatíveis aparecerão aqui durante a busca por fontes."
       onTestAll={handleTestAllDiagnostics}
     />
@@ -1452,39 +1644,56 @@ export default function Watch({
 
   /* --------------------------------- Render -------------------------------- */
 
+  if (tvMode) {
+    return (
+      <div className="fixed inset-0 z-[85] flex h-screen w-screen flex-col overflow-hidden bg-black text-white">
+        {playerIsActive ? (
+          <div className="relative h-full w-full">{playerArea}</div>
+        ) : (
+          <div className="flex h-full w-full items-center justify-center overflow-hidden p-6">
+            <div className="w-full max-w-xl space-y-4">
+              {backButton}
+              <div className="no-scrollbar max-h-[72vh] overflow-y-auto">{playerArea}</div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div className="mx-auto w-full max-w-[1600px] px-4 pb-14 pt-4 sm:px-6 sm:pt-6 lg:px-10">
+    <div className="mx-auto w-full max-w-[1700px] px-4 pb-14 pt-6 sm:px-6 lg:px-10">
       {backButton}
 
       <header className="mb-5 mt-2 sm:mb-6">
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-sm border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider",
+ "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider",
               typeVisual.badgeClass,
             )}
           >
             <TypeIcon size={12} aria-hidden="true" />
             {typeLabel}
           </span>
-          <span className="rounded-sm border border-white/80 bg-white/[0.04] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/65">
+          <span className="rounded-full border border-white/80 bg-[#181818] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/65">
             Catálogo: {details.provider_id}
           </span>
           {canonicalIdBadges(details).map((badge) => (
             <span
               key={badge}
-              className="rounded-sm border border-white/40 px-2 py-1 font-mono text-[10px] font-medium text-white/55"
+              className="rounded-full border border-white/40 px-2 py-1 font-mono text-[10px] font-medium text-white/55"
             >
               {badge}
             </span>
           ))}
           {activeSource && activeSource.provider_id !== details.provider_id && (
-            <span className="rounded-sm border border-white/80 bg-white/[0.08] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white">
+            <span className="rounded-full border border-white/80 bg-[#202020] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white">
               Fonte: {activeSource.provider_name}
             </span>
           )}
-          {selectedUnit && (
-            <span className="rounded-sm border border-white/80 bg-white/10 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white">
+          {!isMovie && selectedUnit && (
+            <span className="rounded-full border border-white/80 bg-[#222222] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white">
               {unitMeta(selectedUnit)}
             </span>
           )}
@@ -1495,7 +1704,7 @@ export default function Watch({
         {details.cache_warning?.trim() && (
           <p
             role="status"
-            className="mt-2.5 inline-flex max-w-2xl items-start gap-2 rounded-sm border border-white/50 bg-white/[0.04] px-3 py-2 text-xs leading-relaxed text-white/75"
+            className="mt-2.5 inline-flex max-w-2xl items-start gap-2 rounded-full border border-white/50 bg-[#181818] px-3 py-2 text-xs leading-relaxed text-white/75"
           >
             <CircleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
             {details.cache_warning}
@@ -1503,8 +1712,18 @@ export default function Watch({
         )}
       </header>
 
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_380px]">
-        <div className="order-1 min-w-0 space-y-3 lg:order-none lg:col-start-1 lg:row-start-1">
+      <div
+        className={cn(
+          "grid gap-6",
+          !isMovie && "lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_380px]",
+        )}
+      >
+        <div
+          className={cn(
+            "order-1 min-w-0 space-y-3 lg:order-none lg:col-start-1",
+            !isMovie && "lg:row-start-1",
+          )}
+        >
           {sourceSelector}
           {playerArea}
           {units.length > 0 &&
@@ -1513,12 +1732,12 @@ export default function Watch({
             !streamsError &&
             selectedUnit && (
               <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/60 bg-white/[0.03] px-3 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/60 bg-[#151515] px-3 py-2.5 text-xs">
                   <div className="min-w-0">
                     <p className="font-semibold text-white/85">Download offline</p>
                     {canDownloadStream ? (
                       <p className="mt-0.5 text-[11px] text-white/50">
-                        Fonte atual: {activeStream?.quality || "auto"} ·{" "}
+                        Fonte atual: {effectiveActiveStream?.quality || "auto"} ·{" "}
                         {activeStreamKind === "hls" ? "HLS direto (segmentos .ts)" : "MP4 direto"}
                       </p>
                     ) : (
@@ -1527,8 +1746,29 @@ export default function Watch({
                         embed ou magnet exigem player/cliente externo.
                       </p>
                     )}
+                    <p className="mt-1 break-all font-mono text-[10px] text-white/55">
+                      Pasta: {currentUnitDownload?.file_path?.trim() || downloadsDir || "pasta padrão de downloads"}
+                    </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {!tvMode && isDesktopTauriRuntime() && (
+                      <button
+                        type="button"
+                        data-tv-hide="true"
+                        className="btn-secondary min-h-10 px-3 text-[11px]"
+                        disabled={downloadFolderBusy}
+                        onClick={() => {
+                          void handlePickDownloadFolder();
+                        }}
+                      >
+                        {downloadFolderBusy ? (
+                          <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+                        ) : (
+                          <FolderOpen size={13} aria-hidden="true" />
+                        )}
+                        Alterar pasta
+                      </button>
+                    )}
                     {currentUnitDownload?.status === "completed" ? (
                       <button
                         type="button"
@@ -1588,7 +1828,7 @@ export default function Watch({
                     (currentUnitDownload.status === "queued" ||
                       currentUnitDownload.status === "downloading") && (
                       <div className="basis-full">
-                        <div className="h-1.5 w-full overflow-hidden rounded-sm border border-white/40 bg-white/[0.04]">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full border border-white/40 bg-[#181818]">
                           <div
                             className="h-full bg-white transition-[width] duration-300"
                             style={{ width: `${currentUnitDownloadProgress}%` }}
@@ -1602,6 +1842,15 @@ export default function Watch({
                     <CircleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
                     {downloadError}
                   </p>
+                )}
+                {downloadNotice && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="fixed bottom-[calc(5.5rem+var(--safe-bottom))] right-[max(var(--safe-right),1rem)] z-[70] max-w-sm rounded-2xl border border-white/50 bg-[#141414] px-4 py-3 text-xs text-white shadow-card md:bottom-6 md:right-6"
+                  >
+                    {downloadNotice}
+                  </div>
                 )}
               </div>
             )}
@@ -1634,7 +1883,7 @@ export default function Watch({
               </div>
 
               {initialTime > 0 && (
-                <span className="rounded-sm border border-white/80 bg-white/[0.08] px-2.5 py-1 text-[11px] font-medium text-white">
+                <span className="rounded-full border border-white/80 bg-[#202020] px-2.5 py-1 text-[11px] font-medium text-white">
                   Retomado de {formatClock(initialTime)}
                 </span>
               )}
@@ -1642,11 +1891,18 @@ export default function Watch({
           )}
         </div>
 
-        <aside className="order-2 min-w-0 lg:order-none lg:col-start-2 lg:row-span-2 lg:row-start-1">
-          {episodesPanel}
-        </aside>
+        {!isMovie && episodesPanel && (
+          <aside className="order-2 min-w-0 lg:order-none lg:col-start-2 lg:row-span-2 lg:row-start-1">
+            {episodesPanel}
+          </aside>
+        )}
 
-        <div className="order-3 min-w-0 lg:order-none lg:col-start-1 lg:row-start-2">
+        <div
+          className={cn(
+            "min-w-0 lg:order-none lg:col-start-1",
+            isMovie ? "order-2" : "order-3 lg:row-start-2",
+          )}
+        >
           {detailsPanel}
         </div>
       </div>

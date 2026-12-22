@@ -3,7 +3,7 @@
 //! * [`manifest`] — modelo declarativo JSON (`PluginManifest`, endpoints,
 //!   extratores `json_path`/`html_css`) e validação de schema.
 //! * [`runtime`] — [`DynamicPluginProvider`], que interpreta o manifesto e
-//!   implementa `MetadataProvider`, `VideoProvider` e `ReadingProvider`.
+//!   implementa `MetadataProvider` e `VideoProvider`.
 //! * [`manager`] — [`PluginManager`], persistência em `./plugins/*.json`,
 //!   ativação/desativação e registro dinâmico no `ProviderRegistry`.
 

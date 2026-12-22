@@ -327,7 +327,6 @@ async fn catalog_first_search_enriches_tmdb_and_resolves_direct_plugin_without_s
         mythra_core::models::ContentUnit::Episode { title, .. } => {
             assert_eq!(title, "Clube da Luta");
         }
-        other => panic!("esperava episódio, recebeu {other:?}"),
     }
     let streams = snapshot
         .get_streams("direct-movies", episodes[0].id())
@@ -372,7 +371,6 @@ async fn catalog_first_search_enriches_tmdb_and_resolves_direct_plugin_without_s
                 Some("https://image.tmdb.org/t/p/w300/still1.jpg")
             );
         }
-        other => panic!("esperava episódio, recebeu {other:?}"),
     }
     let series_streams = snapshot
         .get_streams("direct-movies", series_episodes[0].id())

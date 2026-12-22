@@ -2,7 +2,7 @@
 //!
 //! * [`CinemetaProvider`] - metadados públicos de filmes e séries (fallback).
 //! * [`TmdbProvider`] - catálogo oficial TMDB de filmes e séries.
-//! * [`AniListProvider`] - metadados de animes, mangás e novels via GraphQL.
+//! * [`AniListProvider`] - metadados de animes via GraphQL.
 
 pub mod anilist;
 pub mod cinemeta;

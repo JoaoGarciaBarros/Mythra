@@ -3,13 +3,14 @@ export default {
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
-      borderRadius: {
-        // Cantos suavemente arredondados, sem pílulas exageradas:
-        // rounded-md = 6px, rounded = 4px, rounded-sm = 2px (padrão do Tailwind).
-        "3xl": "6px",
-        "2xl": "6px",
-        xl: "4px",
-        lg: "2px",
+      colors: {
+        background: "#000000",
+        surface: {
+          DEFAULT: "#141414",
+          soft: "#1A1A1A",
+          card: "#181818",
+        },
+        muted: "#A3A3A3",
       },
       fontFamily: {
         sans: [
@@ -25,7 +26,6 @@ export default {
         ],
       },
       boxShadow: {
-        // Brilho monocromático sutil (sem roxo/índigo).
         glow: "0 0 32px -12px rgba(255, 255, 255, 0.22)",
         "glow-sm": "0 0 18px -8px rgba(255, 255, 255, 0.18)",
         card: "0 18px 40px -24px rgba(0, 0, 0, 0.95)",

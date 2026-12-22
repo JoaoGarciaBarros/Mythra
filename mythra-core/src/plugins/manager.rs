@@ -27,11 +27,11 @@ use super::manifest::{
 };
 use super::runtime::DynamicPluginProvider;
 use crate::error::{MythraError, Result};
-use crate::models::{now_rfc3339, MediaItem, MediaType};
+use crate::models::{is_torrentio_label, now_rfc3339, MediaItem, MediaType};
 use crate::proxy::hls_proxy::{proxy_handler, ProxyQuery, ProxyState};
 use crate::registry::ProviderRegistry;
 use crate::storage::{StorageRepository, StoredPluginMirror};
-use crate::traits::{DirectUnitContext, MetadataProvider, ReadingProvider, VideoProvider};
+use crate::traits::{DirectUnitContext, MetadataProvider, RequestOptions, VideoProvider};
 
 const STATE_FILE_NAME: &str = ".state.json";
 const MAX_REMOTE_MANIFEST_BYTES: usize = 256 * 1024;
@@ -40,7 +40,10 @@ const INSTALLER_TIMEOUT_SECS: u64 = 20;
 /// manifestos oficiais (`niche-*`). Ao carregar uma revisão antiga, o estado
 /// do SQLite/JSON dos espelhos oficiais é resetado para os valores canônicos
 /// do manifesto (ex.: provedores `enabled: false` não ficam presos em ON).
-const CURRENT_MIRROR_STATE_REVISION: u32 = 6;
+const CURRENT_MIRROR_STATE_REVISION: u32 = 7;
+/// Plugins oficiais de leitura removidos do produto (livros/quadrinhos e
+/// mangás/manhwas). Instalações antigas têm os arquivos/manifestos limpos.
+const RETIRED_PLUGIN_IDS: [&str; 2] = ["niche-books-comics", "niche-manga-manhwa"];
 const VALIDATION_TIMEOUT_SECS: u64 = 15;
 const VALIDATION_RETRY_DELAY_MS: u64 = 500;
 
@@ -79,8 +82,6 @@ pub struct MirrorValidationReport {
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streams_found: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pages_found: Option<usize>,
 }
 
 /// Entrada para adicionar um espelho customizado (`POST /mirrors`).
@@ -131,7 +132,7 @@ pub struct UpdateMirrorInput {
 /// Resultado de uma etapa do diagnóstico de um plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginDiagnosticStep {
-    /// `search`, `details`, `episodes`, `streams`, `chapters`, `pages` ou `proxy`.
+    /// `search`, `details`, `episodes`, `streams` ou `proxy`.
     pub stage: String,
     pub ok: bool,
     pub message: String,
@@ -236,12 +237,6 @@ pub struct PluginManager {
 fn official_manifest_json(plugin_id: &str) -> Option<&'static str> {
     match plugin_id {
         "niche-anime" => Some(include_str!("../../plugins-catalog/niche-anime.json")),
-        "niche-books-comics" => Some(include_str!(
-            "../../plugins-catalog/niche-books-comics.json"
-        )),
-        "niche-manga-manhwa" => Some(include_str!(
-            "../../plugins-catalog/niche-manga-manhwa.json"
-        )),
         "niche-movies-series-br" => Some(include_str!(
             "../../plugins-catalog/niche-movies-series-br.json"
         )),
@@ -288,7 +283,7 @@ impl PluginManager {
             })?;
 
         let state_file = read_plugin_state(&directory).await;
-        let disabled = state_file.disabled;
+        let mut disabled = state_file.disabled;
         let reset_official_mirror_state =
             state_file.mirror_state_revision < CURRENT_MIRROR_STATE_REVISION;
         let deleted_mirrors = state_file.deleted_mirrors;
@@ -314,6 +309,25 @@ impl PluginManager {
                 .and_then(|name| name.to_str())
                 .unwrap_or("<arquivo>")
                 .to_owned();
+
+            let file_stem = file_name.strip_suffix(".json").unwrap_or(&file_name);
+            if RETIRED_PLUGIN_IDS.contains(&file_stem) {
+                if let Some(storage) = &manager.storage {
+                    if let Ok(stored) = storage.list_plugin_mirrors(file_stem).await {
+                        for record in stored {
+                            let _ = storage
+                                .delete_plugin_mirror(file_stem, &record.mirror_id)
+                                .await;
+                        }
+                    }
+                }
+                if let Err(error) = tokio::fs::remove_file(&path).await {
+                    tracing::warn!(plugin = %file_stem, %error, "não foi possível remover plugin de leitura descontinuado");
+                }
+                disabled.remove(file_stem);
+                tracing::info!(plugin = %file_stem, "plugin de leitura descontinuado ignorado/removido");
+                continue;
+            }
 
             let raw = match tokio::fs::read_to_string(&path).await {
                 Ok(raw) => raw,
@@ -343,6 +357,23 @@ impl PluginManager {
             let materialized = manifest.materialize_legacy_mirrors();
             let mut persist_manifest = materialized;
             let plugin_id = manifest.id.clone();
+            if RETIRED_PLUGIN_IDS.contains(&plugin_id.as_str()) {
+                if let Some(storage) = &manager.storage {
+                    if let Ok(stored) = storage.list_plugin_mirrors(&plugin_id).await {
+                        for record in stored {
+                            let _ = storage
+                                .delete_plugin_mirror(&plugin_id, &record.mirror_id)
+                                .await;
+                        }
+                    }
+                }
+                if let Err(error) = tokio::fs::remove_file(&path).await {
+                    tracing::warn!(plugin = %plugin_id, %error, "não foi possível remover plugin de leitura descontinuado");
+                }
+                disabled.remove(&plugin_id);
+                tracing::info!(plugin = %plugin_id, "plugin de leitura descontinuado ignorado/removido");
+                continue;
+            }
             let migrate_official_mirrors =
                 reset_official_mirror_state && plugin_id.starts_with("niche-");
             let deleted_for_plugin = manager
@@ -634,6 +665,7 @@ impl PluginManager {
         id: &str,
         query: Option<&str>,
         media_type: Option<MediaType>,
+        tv_mode: bool,
     ) -> Result<PluginDiagnosis> {
         validate_plugin_id(id)?;
         let (manifest, enabled) = {
@@ -646,8 +678,7 @@ impl PluginManager {
             (entry.manifest.clone(), entry.enabled)
         };
 
-        let provider = DynamicPluginProvider::new(manifest.clone(), self.client.clone())?
-            .with_storage(self.storage.clone());
+        let provider = DynamicPluginProvider::new(manifest.clone(), self.client.clone())?;
         let query_text = query
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -672,21 +703,19 @@ impl PluginManager {
         };
 
         let mut steps: Vec<PluginDiagnosticStep> = Vec::new();
+        let request_options = RequestOptions::default().with_tv_mode(tv_mode);
 
         // 1. Busca
         let search_result = if manifest.has_capability(PluginCapability::Metadata) {
-            MetadataProvider::search(&provider, &query_text, media_type).await
-        } else if manifest.has_capability(PluginCapability::Video) {
-            VideoProvider::search(&provider, &query_text)
-                .await
-                .map(|items| {
-                    items
-                        .into_iter()
-                        .filter(|item| media_type.is_none_or(|kind| item.media_type == kind))
-                        .collect()
-                })
+            MetadataProvider::search_with_options(
+                &provider,
+                &query_text,
+                media_type,
+                &request_options,
+            )
+            .await
         } else {
-            ReadingProvider::search(&provider, &query_text)
+            VideoProvider::search_with_options(&provider, &query_text, &request_options)
                 .await
                 .map(|items| {
                     items
@@ -801,7 +830,10 @@ impl PluginManager {
 
             // 4. Streams
             let first_episode_id = episodes[0].id().to_owned();
-            let streams = match VideoProvider::get_streams(&provider, &first_episode_id).await {
+            let streams =
+                match VideoProvider::get_streams_with_options(&provider, &first_episode_id, &request_options)
+                    .await
+                {
                 Ok(streams) if streams.is_empty() => {
                     let message = format!(
                         "Plugin '{}': endpoint 'streams' retornou lista vazia (seletor vazio).",
@@ -847,8 +879,20 @@ impl PluginManager {
             // 5. Proxy
             let first_stream = &streams[0];
             let headers_json = serde_json::to_string(&first_stream.headers).ok();
+            let allow_private_targets = serde_json::to_string(&manifest)
+                .map(|json| {
+                    let lower = json.to_ascii_lowercase();
+                    lower.contains("127.0.0.1")
+                        || lower.contains("localhost")
+                        || lower.contains("[::1]")
+                })
+                .unwrap_or(false);
             let proxy_result = self
-                .run_proxy_check(first_stream.url.clone(), headers_json)
+                .run_proxy_check(
+                    first_stream.url.clone(),
+                    headers_json,
+                    allow_private_targets,
+                )
                 .await;
             match proxy_result {
                 Ok(status) if status.is_success() => {
@@ -888,145 +932,6 @@ impl PluginManager {
                     return Ok(finish(steps, Some("proxy".to_owned()), Some(message)));
                 }
             }
-        } else if manifest.has_capability(PluginCapability::Reading) {
-            // 3. Capítulos
-            let chapters = match ReadingProvider::get_chapters(&provider, &details.id).await {
-                Ok(chapters) if chapters.is_empty() => {
-                    let message = format!(
-                        "Plugin '{}': endpoint 'chapters' retornou lista vazia (seletor vazio).",
-                        manifest.id
-                    );
-                    steps.push(diagnostic_step(
-                        "chapters",
-                        false,
-                        message.clone(),
-                        None,
-                        Some(0),
-                    ));
-                    return Ok(finish(steps, Some("chapters".to_owned()), Some(message)));
-                }
-                Ok(chapters) => {
-                    steps.push(diagnostic_step(
-                        "chapters",
-                        true,
-                        format!("{} capítulo(s)/unidade(s) encontrado(s).", chapters.len()),
-                        None,
-                        Some(chapters.len()),
-                    ));
-                    chapters
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    steps.push(diagnostic_step(
-                        "chapters",
-                        false,
-                        message.clone(),
-                        error_http_status(&error),
-                        None,
-                    ));
-                    return Ok(finish(steps, Some("chapters".to_owned()), Some(message)));
-                }
-            };
-
-            // 4. Páginas
-            let first_chapter_id = chapters[0].id().to_owned();
-            let pages = match ReadingProvider::get_pages(&provider, &first_chapter_id).await {
-                Ok(pages) if pages.is_empty() => {
-                    let message = format!(
-                        "Plugin '{}': endpoint 'pages' retornou lista vazia (seletor vazio).",
-                        manifest.id
-                    );
-                    steps.push(diagnostic_step(
-                        "pages",
-                        false,
-                        message.clone(),
-                        None,
-                        Some(0),
-                    ));
-                    return Ok(finish(steps, Some("pages".to_owned()), Some(message)));
-                }
-                Ok(pages) => {
-                    steps.push(diagnostic_step(
-                        "pages",
-                        true,
-                        format!("{} página(s) encontrada(s).", pages.len()),
-                        None,
-                        Some(pages.len()),
-                    ));
-                    pages
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    steps.push(diagnostic_step(
-                        "pages",
-                        false,
-                        message.clone(),
-                        error_http_status(&error),
-                        None,
-                    ));
-                    return Ok(finish(steps, Some("pages".to_owned()), Some(message)));
-                }
-            };
-
-            // 5. Proxy apenas quando a primeira página é uma imagem remota;
-            // páginas textuais (content) não passam pelo proxy.
-            let first_page = &pages[0];
-            let first_image = first_page.image_url.trim();
-            if first_image.starts_with("http://") || first_image.starts_with("https://") {
-                let headers_json = serde_json::to_string(&first_page.headers).ok();
-                let proxy_result = self
-                    .run_proxy_check(first_image.to_owned(), headers_json)
-                    .await;
-                match proxy_result {
-                    Ok(status) if status.is_success() => {
-                        steps.push(diagnostic_step(
-                            "proxy",
-                            true,
-                            format!(
-                                "Página de imagem entregue pelo /proxy com HTTP {}.",
-                                status.as_u16()
-                            ),
-                            Some(status.as_u16()),
-                            None,
-                        ));
-                    }
-                    Ok(status) => {
-                        let message = format!(
-                            "Plugin '{}': /proxy retornou HTTP {} para a imagem '{}'.",
-                            manifest.id,
-                            status.as_u16(),
-                            first_image
-                        );
-                        steps.push(diagnostic_step(
-                            "proxy",
-                            false,
-                            message.clone(),
-                            Some(status.as_u16()),
-                            None,
-                        ));
-                        return Ok(finish(steps, Some("proxy".to_owned()), Some(message)));
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
-                        steps.push(diagnostic_step(
-                            "proxy",
-                            false,
-                            message.clone(),
-                            error_http_status(&error),
-                            None,
-                        ));
-                        return Ok(finish(steps, Some("proxy".to_owned()), Some(message)));
-                    }
-                }
-            } else {
-                steps.push(diagnostic_step(
-                    "proxy",
-                    true,
-                    "Páginas textuais (content) não exigem download pelo /proxy.",
-                    None,
-                    None,
-                ));
-            }
         }
 
         Ok(finish(steps, None, None))
@@ -1036,9 +941,11 @@ impl PluginManager {
         &self,
         url: String,
         headers: Option<String>,
+        allow_private_targets: bool,
     ) -> Result<axum::http::StatusCode> {
         let proxy_client = crate::build_proxy_client()?;
-        let proxy_state = ProxyState::new(proxy_client);
+        let proxy_state =
+            ProxyState::new(proxy_client).with_private_targets_allowed(allow_private_targets);
         let response = proxy_handler(
             AxumState(proxy_state),
             Query(ProxyQuery { url, headers }),
@@ -1134,7 +1041,7 @@ impl PluginManager {
                 .user_agent(crate::BROWSER_USER_AGENT)
                 .connect_timeout(Duration::from_secs(8))
                 .timeout(Duration::from_secs(INSTALLER_TIMEOUT_SECS))
-                .redirect(reqwest::redirect::Policy::limited(5)),
+                .redirect(crate::security::safe_redirect_policy(5)),
         )?
         .build()
         .map_err(|error| {
@@ -1256,6 +1163,7 @@ impl PluginManager {
 
         installed.remove(id);
         self.clear_plugin_mirror_state(id);
+        super::runtime::forget_plugin(id);
 
         if let Some(storage) = &self.storage {
             if let Ok(stored) = storage.list_plugin_mirrors(id).await {
@@ -1357,8 +1265,6 @@ impl PluginManager {
         let action = input.action.unwrap_or_else(|| {
             if plugin.manifest.has_capability(PluginCapability::Video) {
                 PluginAction::Streams
-            } else if plugin.manifest.has_capability(PluginCapability::Reading) {
-                PluginAction::Pages
             } else {
                 PluginAction::Search
             }
@@ -1459,6 +1365,28 @@ impl PluginManager {
         input: UpdateMirrorInput,
     ) -> Result<InstalledPluginInfo> {
         validate_plugin_id(plugin_id)?;
+        if input
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(MythraError::InvalidInput(
+                "o campo 'name' do espelho não pode ser vazio".to_owned(),
+            ));
+        }
+        if input
+            .url_template
+            .as_deref()
+            .is_some_and(|template| template.trim().is_empty())
+            || input
+                .stream_url_template
+                .as_deref()
+                .is_some_and(|template| template.trim().is_empty())
+        {
+            return Err(MythraError::InvalidInput(
+                "o template de URL do espelho não pode ser vazio".to_owned(),
+            ));
+        }
         let mut installed = self.installed.write().await;
         let plugin = installed.get_mut(plugin_id).ok_or_else(|| {
             MythraError::NotFound(format!("plugin '{plugin_id}' não está instalado"))
@@ -1684,56 +1612,69 @@ impl PluginManager {
             .run_mirror_validation_with_retry(&manifest, &mirror)
             .await;
         let now = now_rfc3339();
-        let (validation_status, last_error, ok, message, http_status, streams_found, pages_found) =
-            match outcome {
-                Ok(outcome) => (
-                    ValidationStatus::Validated,
-                    None,
-                    true,
-                    outcome.message,
-                    outcome.http_status,
-                    outcome.streams_found,
-                    outcome.pages_found,
-                ),
-                Err(error) => (
-                    ValidationStatus::Failed,
-                    Some(short_error_message(&error)),
-                    false,
-                    error.to_string(),
-                    error_http_status(&error),
-                    None,
-                    None,
-                ),
-            };
-
-        let mut installed = self.installed.write().await;
-        let plugin = installed.get_mut(plugin_id).ok_or_else(|| {
-            MythraError::NotFound(format!("plugin '{plugin_id}' não está instalado"))
-        })?;
-        let Some(target) = plugin
-            .manifest
-            .mirrors
-            .iter_mut()
-            .find(|mirror| mirror.id == mirror_id)
-        else {
-            return Err(MythraError::NotFound(format!(
-                "espelho '{mirror_id}' não encontrado no plugin '{plugin_id}'"
-            )));
+        let (validation_status, last_error, ok, message, http_status, streams_found) = match outcome
+        {
+            Ok(outcome) => (
+                ValidationStatus::Validated,
+                None,
+                true,
+                outcome.message,
+                outcome.http_status,
+                outcome.streams_found,
+            ),
+            Err(error) => (
+                ValidationStatus::Failed,
+                Some(short_error_message(&error)),
+                false,
+                error.to_string(),
+                error_http_status(&error),
+                None,
+            ),
         };
-        target.validation_status = validation_status;
-        target.last_validated_at = Some(now.clone());
-        target.last_error = last_error.clone();
-        let updated_mirror = target.clone();
-        let manifest_clone = plugin.manifest.clone();
+
+        let (manifest_clone, enabled, updated_mirror, mirror_name) = {
+            let mut installed = self.installed.write().await;
+            let plugin = installed.get_mut(plugin_id).ok_or_else(|| {
+                MythraError::NotFound(format!("plugin '{plugin_id}' não está instalado"))
+            })?;
+            let (updated_mirror, mirror_name) = {
+                let Some(target) = plugin
+                    .manifest
+                    .mirrors
+                    .iter_mut()
+                    .find(|mirror| mirror.id == mirror_id)
+                else {
+                    return Err(MythraError::NotFound(format!(
+                        "espelho '{mirror_id}' não encontrado no plugin '{plugin_id}'"
+                    )));
+                };
+                target.validation_status = validation_status;
+                target.last_validated_at = Some(now.clone());
+                target.last_error = last_error.clone();
+                (target.clone(), target.name.clone())
+            };
+            (
+                plugin.manifest.clone(),
+                plugin.enabled,
+                updated_mirror,
+                mirror_name,
+            )
+        };
+        // Persistência e re-registro fora do lock de escrita para não bloquear
+        // listagens/outras operações durante I/O.
         self.write_manifest(plugin_id, &manifest_clone).await?;
         self.persist_mirror_storage(plugin_id, &updated_mirror)
             .await?;
+        self.register_if_enabled(&manifest_clone, enabled).await?;
         super::runtime::remember_manifest(&manifest_clone);
+        if let Some(storage) = &self.storage {
+            let _ = storage.invalidate_cached_media_provider(plugin_id).await;
+        }
 
         Ok(MirrorValidationReport {
             plugin_id: plugin_id.to_owned(),
             mirror_id: mirror_id.to_owned(),
-            name: mirror.name,
+            name: mirror_name,
             validation_status,
             last_validated_at: Some(now),
             last_error,
@@ -1741,7 +1682,6 @@ impl PluginManager {
             message,
             http_status,
             streams_found,
-            pages_found,
         })
     }
 
@@ -1749,6 +1689,7 @@ impl PluginManager {
     pub async fn validate_all_mirrors(
         &self,
         plugin_id: &str,
+        tv_mode: bool,
     ) -> Result<Vec<MirrorValidationReport>> {
         validate_plugin_id(plugin_id)?;
         let mirror_ids: Vec<String> = {
@@ -1760,6 +1701,11 @@ impl PluginManager {
                 .manifest
                 .mirrors
                 .iter()
+                .filter(|mirror| {
+                    !(tv_mode
+                        && (is_torrentio_label(&mirror.id)
+                            || is_torrentio_label(&mirror.name)))
+                })
                 .map(|mirror| mirror.id.clone())
                 .collect()
         };
@@ -1840,7 +1786,6 @@ impl PluginManager {
             effective_types.push(manifest.fallback_media_type());
         }
         let has_video = manifest.has_capability(PluginCapability::Video);
-        let has_reading = manifest.has_capability(PluginCapability::Reading);
 
         // 1) Espelhos de stream/embed (vídeo).
         if mirror.declares_action(PluginAction::Streams) {
@@ -1862,54 +1807,10 @@ impl PluginManager {
                 ),
                 http_status: Some(200),
                 streams_found: Some(streams.len()),
-                pages_found: None,
             });
         }
 
-        // 2) Espelhos de leitura com páginas (fluxo completo quando há busca,
-        // detalhes e capítulos; senão teste direto de páginas).
-        if has_reading && mirror.declares_action(PluginAction::Pages) {
-            let test_type = effective_types
-                .iter()
-                .copied()
-                .find(|kind| kind.is_reading())
-                .unwrap_or(MediaType::Book);
-            let full_flow = mirror.declares_action(PluginAction::Search)
-                && mirror.declares_action(PluginAction::Details)
-                && mirror.declares_action(PluginAction::Chapters);
-            if full_flow {
-                return self.validate_reading_flow(&provider, test_type, true).await;
-            }
-            let (item, unit) = canonical_reading_test(test_type);
-            let pages = provider.validate_catalog_pages(&item, &unit).await?;
-            return Ok(MirrorValidationOutcome {
-                message: format!(
-                    "Páginas de leitura extraídas com sucesso ({} página(s)).",
-                    pages.len()
-                ),
-                http_status: Some(200),
-                streams_found: None,
-                pages_found: Some(pages.len()),
-            });
-        }
-
-        // 3) Espelhos de capítulos (ex.: comick sem páginas próprias).
-        if has_reading
-            && mirror.declares_action(PluginAction::Chapters)
-            && mirror.declares_action(PluginAction::Search)
-            && mirror.declares_action(PluginAction::Details)
-        {
-            let test_type = effective_types
-                .iter()
-                .copied()
-                .find(|kind| kind.is_reading())
-                .unwrap_or(MediaType::Book);
-            return self
-                .validate_reading_flow(&provider, test_type, false)
-                .await;
-        }
-
-        // 4) Espelhos de metadados/catálogo (ex.: OpenLibrary, TVMaze).
+        // 2) Espelhos de metadados/catálogo.
         if mirror.declares_action(PluginAction::Search) {
             let (query, test_type) = if has_video
                 && !mirror.declares_action(PluginAction::Streams)
@@ -1941,79 +1842,13 @@ impl PluginManager {
                 ),
                 http_status: Some(200),
                 streams_found: None,
-                pages_found: None,
             });
         }
 
         Err(MythraError::InvalidInput(format!(
-            "espelho '{}' não possui ação testável (streams, pages, chapters ou search)",
+            "espelho '{}' não possui ação testável (streams ou search)",
             mirror.id
         )))
-    }
-
-    async fn validate_reading_flow(
-        &self,
-        provider: &DynamicPluginProvider,
-        test_type: MediaType,
-        check_pages: bool,
-    ) -> Result<MirrorValidationOutcome> {
-        let query = canonical_reading_query(test_type);
-        let items = MetadataProvider::search(provider, query, Some(test_type)).await?;
-        let first = items.first().ok_or_else(|| {
-            MythraError::InvalidResponse(format!(
-                "Seletor vazio: busca de teste '{}' não retornou itens",
-                query
-            ))
-        })?;
-        let details = MetadataProvider::get_details(provider, &first.id).await?;
-        let chapters = ReadingProvider::get_chapters(provider, &details.id).await?;
-        let first_chapter = chapters.first().ok_or_else(|| {
-            MythraError::InvalidResponse("Seletor vazio: nenhum capítulo extraído".to_owned())
-        })?;
-        // Unidades com `download_url` são formatos de download direto (PDF/EPUB)
-        // no leitor; não precisam de endpoint `pages` para serem validadas.
-        let download_only = matches!(
-            first_chapter,
-            crate::models::ContentUnit::Chapter {
-                download_url: Some(url),
-                ..
-            } if !url.trim().is_empty()
-        );
-        if check_pages && !download_only {
-            let pages = ReadingProvider::get_pages(provider, first_chapter.id()).await?;
-            if pages.is_empty() {
-                return Err(MythraError::InvalidResponse(
-                    "Seletor vazio: nenhuma página extraída".to_owned(),
-                ));
-            }
-            return Ok(MirrorValidationOutcome {
-                message: format!(
-                    "Leitura validada: {} capítulo(s), {} página(s) no primeiro capítulo.",
-                    chapters.len(),
-                    pages.len()
-                ),
-                http_status: Some(200),
-                streams_found: None,
-                pages_found: Some(pages.len()),
-            });
-        }
-        if check_pages && download_only {
-            return Ok(MirrorValidationOutcome {
-                message: format!(
-                    "Leitura validada: {} capítulo(s) com download direto no primeiro capítulo.",
-                    chapters.len()
-                ),
-                http_status: Some(200),
-                streams_found: None,
-                pages_found: None,
-            });
-        }
-        Ok(MirrorValidationOutcome {
-            message: format!("Capítulos validados ({} capítulo(s)).", chapters.len()),
-            http_status: Some(200),
-            streams_found: None,
-            pages_found: None,
-        })
     }
 
     fn plugin_path(&self, id: &str) -> PathBuf {
@@ -2219,7 +2054,6 @@ struct MirrorValidationOutcome {
     message: String,
     http_status: Option<u16>,
     streams_found: Option<usize>,
-    pages_found: Option<usize>,
 }
 
 fn endpoint_specs_mut(endpoint: &mut EndpointSpec) -> Vec<&mut SingleEndpointSpec> {
@@ -2351,6 +2185,11 @@ fn test_media_item(
         rating: None,
         language: None,
         cache_warning: None,
+        romaji_title: None,
+        native_title: None,
+        episodes_count: None,
+        format: None,
+        genres: Vec::new(),
         media_type,
         provider_id: "test-catalog".to_owned(),
     }
@@ -2486,61 +2325,6 @@ fn canonical_video_test(media_types: &[MediaType]) -> (MediaItem, DirectUnitCont
     }
 }
 
-fn canonical_reading_test(media_type: MediaType) -> (MediaItem, DirectUnitContext) {
-    match media_type {
-        MediaType::Manga | MediaType::Manhwa => (
-            test_media_item(
-                "anilist:1",
-                "Frieren",
-                media_type,
-                None,
-                None,
-                Some("1"),
-                &["Sousou no Frieren"],
-                2023,
-            ),
-            DirectUnitContext {
-                unit_id: Some("1".to_owned()),
-                season: None,
-                episode: None,
-                title: Some("Frieren".to_owned()),
-            },
-        ),
-        _ => {
-            let mut item = test_media_item(
-                "book:84",
-                "Frankenstein",
-                MediaType::Book,
-                None,
-                None,
-                None,
-                &["Frankenstein; or, The Modern Prometheus"],
-                1818,
-            );
-            item.external_ids
-                .insert("ia".to_owned(), "frankenstein".to_owned());
-            item.external_ids
-                .insert("ia_id".to_owned(), "frankenstein".to_owned());
-            (
-                item,
-                DirectUnitContext {
-                    unit_id: Some("frankenstein".to_owned()),
-                    season: None,
-                    episode: None,
-                    title: Some("Frankenstein".to_owned()),
-                },
-            )
-        }
-    }
-}
-
-fn canonical_reading_query(media_type: MediaType) -> &'static str {
-    match media_type {
-        MediaType::Manga | MediaType::Manhwa => "frieren",
-        _ => "frankenstein",
-    }
-}
-
 fn canonical_catalog_test(media_types: &[MediaType], has_video: bool) -> (&'static str, MediaType) {
     if has_video {
         let (item, _) = canonical_video_test(media_types);
@@ -2549,17 +2333,17 @@ fn canonical_catalog_test(media_types: &[MediaType], has_video: bool) -> (&'stat
                 MediaType::Movie => "Clube da Luta",
                 MediaType::Series => "Game of Thrones",
                 MediaType::Anime => "Cowboy Bebop",
-                _ => "Clube da Luta",
             },
             item.media_type,
         );
     }
-    let media_type = media_types
-        .iter()
-        .copied()
-        .find(|kind| kind.is_reading())
-        .unwrap_or(MediaType::Book);
-    (canonical_reading_query(media_type), media_type)
+    let media_type = media_types.first().copied().unwrap_or(MediaType::Movie);
+    let query = match media_type {
+        MediaType::Movie => "Matrix",
+        MediaType::Series => "Game of Thrones",
+        MediaType::Anime => "Cowboy Bebop",
+    };
+    (query, media_type)
 }
 
 async fn register_provider(
@@ -2568,8 +2352,8 @@ async fn register_provider(
     client: Client,
     storage: Option<Arc<dyn StorageRepository>>,
 ) -> Result<()> {
-    let provider =
-        Arc::new(DynamicPluginProvider::new(manifest.clone(), client)?.with_storage(storage));
+    let _ = storage;
+    let provider = Arc::new(DynamicPluginProvider::new(manifest.clone(), client)?);
     let mut guard = registry.write().await;
 
     if manifest.has_capability(PluginCapability::Metadata) {
@@ -2577,9 +2361,6 @@ async fn register_provider(
     }
     if manifest.has_capability(PluginCapability::Video) {
         guard.register_video_external(provider.clone());
-    }
-    if manifest.has_capability(PluginCapability::Reading) {
-        guard.register_reading_external(provider);
     }
 
     Ok(())
@@ -2707,14 +2488,14 @@ mod tests {
         match uri.path() {
             "/catalog" => Json(json!({
                 "items": [
-                    {"id": "p1", "title": "Plugin Result", "type": "book"}
+                    {"id": "p1", "title": "Plugin Result", "type": "movie"}
                 ]
             }))
             .into_response(),
             "/item/p1" => Json(json!({
                 "id": "p1",
                 "title": "Plugin Result",
-                "type": "book",
+                "type": "movie",
                 "description": "Detalhes vindos do plugin"
             }))
             .into_response(),
@@ -2737,7 +2518,7 @@ mod tests {
             "author": "Mythra Tests",
             "description": "Plugin instalado via JSON",
             "capabilities": ["metadata"],
-            "default_media_type": "book",
+            "default_media_type": "movie",
             "endpoints": {
                 "search": {
                     "url_template": format!("{base}/catalog?q={{query}}"),
@@ -2799,25 +2580,17 @@ mod tests {
         assert_eq!(catalog.metadata[0].name, "Local Plugin");
 
         let registry_snapshot = registry.read().await.clone();
-        // Busca Catalog-First global: extensões externas de vídeo/mangá ficam
-        // fora, mas o catálogo externo de livros participa de `type=book` para
-        // que Open Library/Archive/Gutendex/Google Books participem de `type=book`.
-        let global_books = registry_snapshot
-            .search("qualquer", Some(crate::models::MediaType::Book))
-            .await
-            .unwrap();
-        assert_eq!(global_books.len(), 1);
-        assert_eq!(global_books[0].provider_id, "local-plugin");
+        // Busca Catalog-First global ignora extensões externas por padrão.
         assert!(registry_snapshot
             .search("qualquer", Some(crate::models::MediaType::Movie))
             .await
             .unwrap()
             .is_empty());
-        // Também pode ser consultada explicitamente por filtro de provedor.
+        // Pode ser consultada explicitamente por filtro de provedor.
         let results = registry_snapshot
             .search_filtered(
                 "qualquer",
-                Some(crate::models::MediaType::Book),
+                Some(crate::models::MediaType::Movie),
                 Some(&["local-plugin".to_owned()]),
             )
             .await
@@ -2827,7 +2600,7 @@ mod tests {
         assert_eq!(plugin_item.provider_id, "local-plugin");
         assert_eq!(plugin_item.id, "p1");
         assert_eq!(plugin_item.title, "Plugin Result");
-        assert_eq!(plugin_item.media_type, crate::models::MediaType::Book);
+        assert_eq!(plugin_item.media_type, crate::models::MediaType::Movie);
 
         let details = registry_snapshot
             .get_details("local-plugin", "p1")
@@ -2841,10 +2614,9 @@ mod tests {
         let catalog = registry.read().await.clone().catalog();
         assert!(catalog.metadata.is_empty());
         assert!(catalog.video.is_empty());
-        assert!(catalog.reading.is_empty());
         let snapshot = registry.read().await.clone();
         assert!(snapshot
-            .search("qualquer", Some(crate::models::MediaType::Book))
+            .search("qualquer", Some(crate::models::MediaType::Movie))
             .await
             .unwrap()
             .is_empty());
@@ -2891,7 +2663,6 @@ mod tests {
         let catalog = registry2.read().await.clone().catalog();
         assert!(catalog.metadata.is_empty());
         assert!(catalog.video.is_empty());
-        assert!(catalog.reading.is_empty());
         assert!(matches!(
             manager2.uninstall_plugin("local-plugin").await,
             Err(MythraError::NotFound(_))
@@ -3621,6 +3392,71 @@ mod tests {
                 || state_after["deleted_mirrors"]["niche-anime"]
                     .as_array()
                     .is_some_and(|items| items.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_reading_plugins_are_removed_on_existing_installations() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageRepository> = Arc::new(
+            crate::storage::SqliteStorage::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        for plugin_id in RETIRED_PLUGIN_IDS {
+            tokio::fs::write(
+                directory.path().join(format!("{plugin_id}.json")),
+                r#"{"id":"niche-books-comics","capabilities":["metadata","reading"]}"#,
+            )
+            .await
+            .unwrap();
+            storage
+                .upsert_plugin_mirror(&StoredPluginMirror {
+                    plugin_id: plugin_id.to_owned(),
+                    mirror_id: "legacy".to_owned(),
+                    name: "legacy".to_owned(),
+                    enabled: true,
+                    validation_status: "validated".to_owned(),
+                    last_validated_at: None,
+                    last_error: None,
+                    config_json: "{}".to_owned(),
+                    updated_at: now_rfc3339(),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(
+            directory.path().join(".state.json"),
+            r#"{"disabled":["niche-books-comics"],"mirror_state_revision":6}"#,
+        )
+        .await
+        .unwrap();
+
+        let registry = Arc::new(RwLock::new(ProviderRegistry::new()));
+        let manager = PluginManager::load_with_storage(
+            directory.path(),
+            registry,
+            test_client(),
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap();
+        assert!(manager.list_plugins().await.is_empty());
+        for plugin_id in RETIRED_PLUGIN_IDS {
+            assert!(!directory.path().join(format!("{plugin_id}.json")).exists());
+            assert!(storage
+                .list_plugin_mirrors(plugin_id)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let state_raw = tokio::fs::read_to_string(directory.path().join(".state.json"))
+            .await
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        assert_eq!(
+            state["mirror_state_revision"],
+            json!(CURRENT_MIRROR_STATE_REVISION)
         );
     }
 }

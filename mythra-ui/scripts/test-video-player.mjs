@@ -37,15 +37,55 @@ try {
   assert.match(embedHtml, /<iframe/);
   assert.match(
     embedHtml,
-    /sandbox="allow-scripts allow-same-origin allow-forms allow-presentation allow-top-navigation-by-user-activation"/,
+    /sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"/,
   );
   assert.doesNotMatch(embedHtml, /allow-popups/);
-  assert.doesNotMatch(embedHtml, /allow-top-navigation(?!-by-user-activation)/);
+  assert.doesNotMatch(embedHtml, /allow-top-navigation/);
   assert.match(embedHtml, /allowfullscreen/i);
   assert.match(embedHtml, /referrerpolicy="origin"/i);
   assert.match(embedHtml, /h-full w-full border-0/);
   assert.match(embedHtml, /Trocar espelho/);
   assert.doesNotMatch(embedHtml, /<video/);
+
+  const embedWithCloseHtml = renderToStaticMarkup(
+    React.createElement(VideoPlayer, {
+      title: "Teste embed com fechar",
+      onExit: () => {},
+      streams: [
+        {
+          url: "https://player.example/embed/serie/1399/1/1",
+          quality: "embed",
+          format: "hls",
+          kind: "embed",
+        },
+      ],
+    }),
+  );
+  assert.match(embedWithCloseHtml, /Fechar player/);
+  assert.match(embedWithCloseHtml, /aria-label="Fechar player"/);
+
+  const kairouStreamsHtml = renderToStaticMarkup(
+    React.createElement(VideoPlayer, {
+      title: "Chainsaw Man EP1",
+      streams: [
+        {
+          url: "https://www.kairou.space/api/proxy?url=https%3A%2F%2Fcdn.example%2Fdub%2Findex.m3u8&referer=https%3A%2F%2Fapi.anivideo.net%2F&mediaToken=dub",
+          quality: "Dublado PT-BR · 1080p · sakura",
+          format: "hls",
+          kind: "hls",
+        },
+        {
+          url: "https://www.kairou.space/api/proxy?url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fid%3Dsub&referer=https%3A%2F%2Fwww.blogger.com%2F&mediaToken=sub",
+          quality: "Legendado PT-BR · 720p · kaze",
+          format: "mp4",
+          kind: "mp4",
+        },
+      ],
+    }),
+  );
+  assert.match(kairouStreamsHtml, /Dublado PT-BR/);
+  assert.match(kairouStreamsHtml, /Legendado PT-BR/);
+  assert.match(kairouStreamsHtml, /<option/);
 
   const unsandboxedEmbedHtml = renderToStaticMarkup(
     React.createElement(VideoPlayer, {

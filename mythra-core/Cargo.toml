@@ -1,8 +1,8 @@
 [package]
 name = "mythra-core"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "Núcleo extensível do Mythra: agregador local-first de mídia para vídeo e leitura."
+description = "Núcleo extensível do Mythra: agregador local-first de filmes, séries e animes."
 publish = false
 
 [lib]
@@ -30,14 +30,14 @@ thiserror = "2"
 
 # Utilidades
 regex = "1"
+getrandom = "0.2"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 
-# Leitura: sanitização de HTML de livros e extração de blocos para paginação.
-ego-tree = "0.11"
+# Extração declarativa HTML/CSS de páginas de plugins.
 scraper = "0.29"
 
 # Persistência local: SQLite embutido (zero-config em Desktop e Android).

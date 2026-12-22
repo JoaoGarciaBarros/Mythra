@@ -9,20 +9,23 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  /* Safe areas (Android edge-to-edge / iOS notch). Em WebViews Android sem
-     suporte a env(safe-area-inset-*), MainActivity aplica padding nativo
-     equivalente; aqui o fallback 0px mantém tudo consistente. */
+  /* Safe areas (Android edge-to-edge / iOS notch). */
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --header-safe-top: max(var(--safe-top), 12px);
-  /* 4rem (linha do header) + 1px (border-b) para o conteúdo começar exatamente
-     abaixo do cabeçalho fixo. */
-  --header-offset: calc(var(--header-safe-top) + 4rem + 1px);
-  /* Altura útil da viewport (atualizada via visualViewport em App.tsx para
-     acompanhar o teclado virtual Android). */
+  --header-height: 4.5rem;
+  /* cabeçalho fixo (safe-top + altura + borda) */
+  --header-offset: calc(var(--header-safe-top) + var(--header-height) + 1px);
+  /* Altura útil da viewport (atualizada via visualViewport em App.tsx). */
   --app-height: 100dvh;
+}
+
+@media (min-width: 768px) {
+  :root {
+    --header-height: 6rem;
+  }
 }
 
 html {
@@ -36,6 +39,7 @@ html,
 body {
   width: 100%;
   max-width: 100%;
+  touch-action: pan-x pan-y;
 }
 
 body {
@@ -44,8 +48,6 @@ body {
   background-color: #000000;
   margin: 0;
   @apply bg-black font-sans text-white antialiased;
-  /* `clip` evita barra horizontal sem criar um scroll container - preservando
-     `position: sticky` (barra do leitor e sidebar) em navegadores modernos. */
   overflow-x: hidden;
   overflow-x: clip;
 }
@@ -54,15 +56,20 @@ body {
   width: 100%;
   min-height: 100vh;
   min-height: 100dvh;
+  background-color: #000000;
   overflow-x: hidden;
   overflow-x: clip;
 }
 
 .app-shell {
   position: relative;
+  isolation: isolate;
+  display: flex;
   width: 100%;
   min-height: 100vh;
   min-height: 100dvh;
+  flex-direction: column;
+  background-color: #000000;
   overflow-x: hidden;
   overflow-x: clip;
 }
@@ -74,21 +81,19 @@ body {
   padding-right: var(--safe-right);
 }
 
-/* Área principal: compensa o header (safe-top + 4rem) e a navegação inferior
-   mobile (4rem + safe-bottom) sem nunca cortar conteúdo. */
 .app-main {
   width: 100%;
-  min-height: 100vh;
-  min-height: 100dvh;
+  min-height: calc(100dvh - var(--header-offset));
+  flex: 1 1 auto;
   padding-top: var(--header-offset);
-  padding-bottom: calc(4rem + var(--safe-bottom) + 1rem);
+  padding-bottom: calc(5.25rem + var(--safe-bottom));
   padding-left: var(--safe-left);
   padding-right: var(--safe-right);
 }
 
-@media (min-width: 768px) {
+@media (min-width: 1150px) {
   .app-main {
-    padding-bottom: calc(var(--safe-bottom) + 1rem);
+    padding-bottom: 0;
   }
 }
 
@@ -113,7 +118,7 @@ body {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.45) transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.35) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -122,12 +127,26 @@ body {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.45);
-  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.35);
+  border-radius: 999px;
 }
 
 *::-webkit-scrollbar-track {
   background: transparent;
+}
+
+select {
+  color-scheme: dark;
+}
+
+select option {
+  background-color: #000000;
+  color: #ffffff;
+}
+
+select optgroup {
+  background-color: #000000;
+  color: #ffffff;
 }
 
 :focus-visible {
@@ -144,8 +163,7 @@ textarea {
   touch-action: manipulation;
 }
 
-/* Teclado virtual aberto no Android: a navegação inferior não deve cobrir o
-   campo focado/formulário; o conteúdo ganha o espaço inferior de volta. */
+/* Teclado virtual aberto no Android: a navegação inferior não cobre o campo. */
 html.keyboard-open .app-bottom-nav {
   display: none;
 }
@@ -154,13 +172,11 @@ html.keyboard-open .app-main {
   padding-bottom: calc(var(--safe-bottom) + 1rem);
 }
 
-/* Overlay de modal preso à altura útil real (acompanha o teclado virtual). */
 .modal-viewport {
   height: 100dvh;
   height: var(--app-height, 100dvh);
 }
 
-/* Esconde a barra de rolagem em carrosséis horizontais, mantendo o scroll. */
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
@@ -168,6 +184,74 @@ html.keyboard-open .app-main {
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Intro e estados de carregamento de mídia: logo.png com pulse/brilho sutil. */
+@keyframes mythra-logo-breathe {
+  0%,
+  100% {
+    opacity: 0.82;
+    transform: scale(0.985);
+    filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.14));
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.015);
+    filter: drop-shadow(0 0 24px rgba(255, 255, 255, 0.32));
+  }
+}
+
+@keyframes mythra-glow-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 0.8;
+    transform: scale(1.08);
+  }
+}
+
+@keyframes mythra-loading-slide {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.intro-logo,
+.mythra-logo-loading {
+  animation: mythra-logo-breathe 2.6s ease-in-out infinite;
+  will-change: transform, opacity, filter;
+}
+
+.mythra-logo-glow {
+  animation: mythra-glow-pulse 2.6s ease-in-out infinite;
+}
+
+.mythra-loading-bar {
+  display: block;
+  width: 6rem;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.mythra-loading-bar > span {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: 999px;
+  background: #ffffff;
+  animation: mythra-loading-slide 1.35s ease-in-out infinite;
+}
+
+.stars-background {
+  background-color: #000000;
 }
 
 /* -------------------------------------------------------------------------
@@ -190,8 +274,8 @@ input[type="range"].mythra-range:focus-visible {
 }
 
 input[type="range"].mythra-range::-webkit-slider-runnable-track {
-  height: 5px;
-  border-radius: 2px;
+  height: 4px;
+  border-radius: 999px;
   background: linear-gradient(
     to right,
     #ffffff 0%,
@@ -206,7 +290,7 @@ input[type="range"].mythra-range::-webkit-slider-thumb {
   appearance: none;
   width: 14px;
   height: 14px;
-  margin-top: -4.5px;
+  margin-top: -5px;
   border: 0;
   border-radius: 999px;
   background: #ffffff;
@@ -220,14 +304,14 @@ input[type="range"].mythra-range:active::-webkit-slider-thumb {
 }
 
 input[type="range"].mythra-range::-moz-range-track {
-  height: 5px;
-  border-radius: 2px;
+  height: 4px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.22);
 }
 
 input[type="range"].mythra-range::-moz-range-progress {
-  height: 5px;
-  border-radius: 2px;
+  height: 4px;
+  border-radius: 999px;
   background: #ffffff;
 }
 
@@ -248,244 +332,230 @@ input[type="range"].mythra-range:focus-visible::-webkit-slider-thumb {
 
 @layer components {
   .btn-primary {
-    @apply inline-flex h-11 items-center justify-center gap-2 rounded bg-white px-4 text-sm font-semibold text-black shadow-glow-sm transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex h-11 items-center justify-center gap-2 rounded-full bg-white px-5 text-sm font-semibold text-black transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-secondary {
-    @apply inline-flex h-11 items-center justify-center gap-2 rounded border border-white/80 bg-black px-4 text-sm font-semibold text-white transition hover:border-white hover:bg-white hover:text-black disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex h-11 items-center justify-center gap-2 rounded-full border border-white/70 bg-black px-5 text-sm font-semibold text-white transition hover:border-white hover:bg-white hover:text-black disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .icon-button {
-    @apply inline-flex h-11 w-11 shrink-0 items-center justify-center rounded border border-white/80 bg-black/80 text-white/80 backdrop-blur-sm transition hover:border-white hover:bg-white hover:text-black disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/70 bg-black text-white/85 transition hover:border-white hover:bg-white hover:text-black disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .panel {
-    @apply rounded-md border border-white/80 bg-black/80 backdrop-blur-sm;
+    @apply rounded-2xl border border-white/25 bg-[#141414];
   }
 
   .eyebrow {
-    @apply text-[11px] font-bold uppercase tracking-[0.22em] text-white/60;
+    @apply text-[11px] font-bold uppercase tracking-[0.18em] text-muted;
+  }
+
+  .pill {
+    @apply inline-flex min-h-10 items-center justify-center gap-1.5 rounded-full border border-white/70 bg-black px-4 text-[11px] font-medium uppercase tracking-wide text-white transition hover:border-white hover:bg-white/10;
+  }
+
+  .pill-active {
+    @apply border-white bg-white text-black;
+  }
+
+  .carousel-track {
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
   }
 }
 
 /* Player em tela cheia: ocupa toda a viewport dinâmica, respeitando notch e
    barras do sistema; o deck de controles fica dentro da área segura. */
+.player-shell-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 9999 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: #000 !important;
+  box-shadow: none !important;
+}
+
+.player-shell-fullscreen .player-surface,
+.player-shell:fullscreen .player-surface {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  flex: none;
+  min-height: 0;
+}
+
+.player-shell-fullscreen .player-surface video,
+.player-shell-fullscreen .player-surface iframe,
+.player-shell:fullscreen .player-surface video,
+.player-shell:fullscreen .player-surface iframe {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: contain;
+}
+
+.player-shell-fullscreen .player-controls,
+.player-shell:fullscreen .player-controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  background: rgba(10, 10, 10, 0.94);
+  border-top-color: rgba(255, 255, 255, 0.3);
+  padding-bottom: max(0.625rem, env(safe-area-inset-bottom, 0px));
+}
+
+/* Enquanto o player está em fullscreen nativo/HTML5: chrome do app oculto. */
+html.player-fullscreen-active,
+body.player-fullscreen-active {
+  overflow: hidden !important;
+}
+
+body.player-fullscreen-active .app-shell {
+  overflow: visible !important;
+}
+
+body.player-fullscreen-active .app-header,
+body.player-fullscreen-active .app-bottom-nav,
+body.player-fullscreen-active footer {
+  display: none !important;
+}
+
+body.player-fullscreen-active .app-main {
+  min-height: 100dvh;
+  padding: 0 !important;
+}
+
+/* Picture-in-Picture Android: apenas o vídeo deve aparecer na janela flutuante. */
+html.mythra-pip-active,
+body.mythra-pip-active {
+  overflow: hidden !important;
+  background: #000 !important;
+}
+
+body.mythra-pip-active .app-shell {
+  overflow: visible !important;
+}
+
+body.mythra-pip-active .app-shell > :not(.app-main),
+body.mythra-pip-active .app-header,
+body.mythra-pip-active .app-bottom-nav,
+body.mythra-pip-active footer,
+body.mythra-pip-active .stars-background,
+body.mythra-pip-active aside,
+body.mythra-pip-active .panel,
+body.mythra-pip-active .app-main > div > header,
+body.mythra-pip-active [role="alert"],
+body.mythra-pip-active [role="status"],
+body.mythra-pip-active .btn-primary,
+body.mythra-pip-active .btn-secondary {
+  display: none !important;
+}
+
+body.mythra-pip-active .app-shell *:not(.mythra-pip-mode):not(.mythra-pip-mode *) {
+  visibility: hidden !important;
+}
+
+body.mythra-pip-active .mythra-pip-mode,
+body.mythra-pip-active .mythra-pip-mode * {
+  visibility: visible !important;
+}
+
+body.mythra-pip-active .app-main {
+  min-height: 100dvh;
+  padding: 0 !important;
+}
+
+body.mythra-pip-active .mythra-pip-mode,
+.mythra-pip-mode {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 999999 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: #000 !important;
+  box-shadow: none !important;
+}
+
+body.mythra-pip-active .mythra-pip-mode > :not(.player-surface),
+.mythra-pip-mode > :not(.player-surface) {
+  display: none !important;
+}
+
+body.mythra-pip-active .mythra-pip-mode .player-surface,
+.mythra-pip-mode .player-surface {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  min-height: 0;
+  flex: none;
+}
+
+body.mythra-pip-active .mythra-pip-mode .player-surface > :not(video),
+.mythra-pip-mode .player-surface > :not(video) {
+  display: none !important;
+}
+
+body.mythra-pip-active .mythra-pip-mode .player-surface video,
+.mythra-pip-mode .player-surface video {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  z-index: 999999 !important;
+  background: #000 !important;
+  object-fit: contain !important;
+}
+
+/* Fallback para browsers que usam a pseudo-classe :fullscreen sem a classe. */
 .player-shell:fullscreen {
   width: 100vw;
   height: 100vh;
   height: 100dvh;
   max-width: none;
+  max-height: none;
+  margin: 0;
   box-sizing: border-box;
-  padding-top: var(--safe-top);
-  padding-bottom: var(--safe-bottom);
-  padding-left: var(--safe-left);
-  padding-right: var(--safe-right);
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: 0;
+  padding-right: 0;
   background: #000;
 }
 
-.player-shell:fullscreen .player-surface {
-  aspect-ratio: auto;
-  height: auto;
-  min-height: 0;
-  flex: 1 1 0;
-}
-
-/* Celular em paisagem (ex.: 915x412): o player não pode estourar a altura da
-   viewport nem empurrar os controles para fora da tela. Limita a largura pela
-   altura útil e reduz a superfície de vídeo/embed mantendo o deck visível. */
 @media (orientation: landscape) and (max-height: 540px) {
-  .player-shell:not(:fullscreen) {
+  .player-shell:not(:fullscreen):not(.player-shell-fullscreen) {
     width: 100%;
     max-width: min(100%, calc((var(--app-height, 100dvh) - 9.5rem) * 16 / 9));
     margin-left: auto;
     margin-right: auto;
   }
 
-  .player-shell:not(:fullscreen) .player-surface {
+  .player-shell:not(:fullscreen):not(.player-shell-fullscreen) .player-surface {
     aspect-ratio: auto;
     height: max(180px, calc(var(--app-height, 100dvh) - 12rem));
   }
-}
-
-/* -------------------------------------------------------------------------
- * Tipografia do leitor (HTML sanitizado dos livros)
- * O tamanho base vem inline via `style={{ fontSize }}` no contêiner; os
- * elementos abaixo usam unidades relativas para acompanhar o A−/A+.
- * ------------------------------------------------------------------------- */
-
-.reader-prose {
-  color: #ffffff;
-  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Book Antiqua", "Times New Roman", serif;
-  line-height: 1.82;
-  overflow-wrap: anywhere;
-  text-rendering: optimizeLegibility;
-}
-
-.reader-prose > :first-child {
-  margin-top: 0;
-}
-
-.reader-prose > :last-child {
-  margin-bottom: 0;
-}
-
-.reader-prose p {
-  margin: 0 0 1.05em;
-}
-
-.reader-prose h1,
-.reader-prose h2,
-.reader-prose h3,
-.reader-prose h4,
-.reader-prose h5,
-.reader-prose h6 {
-  color: #ffffff;
-  font-family: Inter, "Segoe UI", system-ui, sans-serif;
-  font-weight: 700;
-  line-height: 1.22;
-  letter-spacing: -0.02em;
-  margin: 1.45em 0 0.7em;
-}
-
-.reader-prose h1 {
-  font-size: 1.8em;
-}
-
-.reader-prose h2 {
-  font-size: 1.45em;
-}
-
-.reader-prose h3 {
-  font-size: 1.22em;
-}
-
-.reader-prose h4,
-.reader-prose h5,
-.reader-prose h6 {
-  font-size: 1.05em;
-}
-
-.reader-prose a {
-  color: #ffffff;
-  text-decoration: underline;
-  text-decoration-color: rgba(255, 255, 255, 0.55);
-  text-underline-offset: 3px;
-  transition: color 120ms ease;
-}
-
-.reader-prose a:hover {
-  color: rgba(255, 255, 255, 0.75);
-}
-
-.reader-prose strong,
-.reader-prose b {
-  color: #ffffff;
-  font-weight: 700;
-}
-
-.reader-prose em,
-.reader-prose i {
-  font-style: italic;
-}
-
-.reader-prose blockquote {
-  margin: 1.3em 0;
-  border-left: 3px solid rgba(255, 255, 255, 0.6);
-  padding: 0.15em 0 0.15em 1.1em;
-  color: rgba(255, 255, 255, 0.8);
-  font-style: italic;
-}
-
-.reader-prose pre {
-  margin: 1.25em 0;
-  overflow-x: auto;
-  border: 1px solid rgba(255, 255, 255, 0.4);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.04);
-  padding: 1em 1.1em;
-  font-size: 0.82em;
-  line-height: 1.65;
-}
-
-.reader-prose code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.88em;
-}
-
-.reader-prose ul,
-.reader-prose ol {
-  margin: 1em 0;
-  padding-left: 1.6em;
-}
-
-.reader-prose ul {
-  list-style: disc;
-}
-
-.reader-prose ol {
-  list-style: decimal;
-}
-
-.reader-prose li {
-  margin: 0.3em 0;
-}
-
-.reader-prose hr {
-  width: 38%;
-  margin: 2.2em auto;
-  border: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.4);
-}
-
-.reader-prose table {
-  display: block;
-  width: 100%;
-  max-width: 100%;
-  margin: 1.3em 0;
-  overflow-x: auto;
-  border-collapse: collapse;
-  font-family: Inter, "Segoe UI", system-ui, sans-serif;
-  font-size: 0.8em;
-  line-height: 1.5;
-}
-
-.reader-prose th,
-.reader-prose td {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.4);
-  padding: 0.5em 0.7em;
-  text-align: left;
-  vertical-align: top;
-}
-
-.reader-prose th {
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.reader-prose img {
-  display: block;
-  max-width: 100%;
-  height: auto;
-  margin: 1.2em auto;
-  border-radius: 4px;
-}
-
-.reader-prose caption {
-  margin-bottom: 0.6em;
-  color: rgba(255, 255, 255, 0.55);
-  font-size: 0.85em;
-  text-align: left;
-}
-
-/* Leitor de livros integrado (foliate-js + pdf.js) */
-foliate-view {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.book-reader iframe {
-  border: 0;
 }
 
 /* Área segura para a navegação inferior em WebViews/Android. */
@@ -503,22 +573,124 @@ foliate-view {
   padding-right: var(--safe-right);
 }
 
-/* Fundo com grade sutil para heros e estados vazios. */
-.bg-grid-fade {
-  background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
-  background-size: 56px 56px;
-  -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, #000 30%, transparent 78%);
-  mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, #000 30%, transparent 78%);
-}
-
 /* Alvos de toque confortáveis (mínimo 44x44px) em controles compactos. */
 .touch-target {
   min-height: 44px;
   min-width: 44px;
 }
 
+/* -------------------------------------------------------------------------
+ * Modo TV (Android TV / Google TV / Fire TV) — monocromático e leve
+ * Ativo apenas sob html.tv-mode; Mobile e Desktop não são afetados.
+ * ------------------------------------------------------------------------- */
+
+.tv-mode [data-tv-hide="true"] {
+  display: none !important;
+}
+
+.tv-mode [data-focusable="true"] {
+  scroll-margin: 5.5rem 1.5rem;
+}
+
+.tv-mode .app-bottom-nav,
+.tv-mode .app-header,
+.tv-mode footer {
+  display: none !important;
+}
+
+.tv-mode .app-main {
+  padding-top: calc(1rem + var(--safe-top));
+  padding-bottom: calc(2rem + var(--safe-bottom));
+  padding-left: calc(76px + var(--safe-left));
+  padding-right: calc(1.25rem + var(--safe-right));
+}
+
+.tv-sidebar {
+  box-sizing: border-box;
+  will-change: width;
+}
+
+/* Foco D-Pad monocromático: contorno branco de alto contraste, sem brilho. */
+.tv-mode :focus-visible,
+.tv-mode [data-focusable="true"]:focus {
+  outline: 2px solid #ffffff !important;
+  outline-offset: 2px !important;
+  box-shadow: none !important;
+  transform: scale(1.04);
+  z-index: 5;
+}
+
+.tv-mode .tv-sidebar-item:focus,
+.tv-mode .tv-sidebar-item:focus-visible {
+  background: #ffffff !important;
+  color: #000000 !important;
+  outline: 2px solid #ffffff !important;
+  outline-offset: 2px !important;
+  box-shadow: none !important;
+  transform: translateX(2px) scale(1.02);
+}
+
+.tv-mode .tv-sidebar-item:focus svg {
+  color: #000000 !important;
+}
+
+.tv-mode .tv-key:focus,
+.tv-mode .tv-key:focus-visible {
+  background: #ffffff !important;
+  border-color: #ffffff !important;
+  color: #000000 !important;
+  outline: 2px solid #ffffff !important;
+  outline-offset: 1px !important;
+  box-shadow: none !important;
+  transform: scale(1.04);
+}
+
+.tv-mode .tv-key:active {
+  transform: scale(0.97);
+}
+
+.tv-mode [data-tv-card="true"]:focus,
+.tv-mode [data-tv-card="true"]:focus-visible {
+  border-color: #ffffff !important;
+  box-shadow: none !important;
+}
+
+.tv-mode .player-shell:focus,
+.tv-mode .player-shell:focus-visible {
+  outline: 2px solid #ffffff !important;
+  outline-offset: -2px !important;
+  box-shadow: none !important;
+  transform: none;
+}
+
+.tv-mode input[type="range"]:focus,
+.tv-mode input[type="range"]:focus-visible {
+  transform: none;
+}
+
+/* Player fixo em tela cheia na TV. */
+.tv-mode .tv-player-shell,
+.tv-player-shell {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-width: none !important;
+  max-height: none !important;
+  z-index: 90 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: #000000 !important;
+}
+
+.tv-player-osd {
+  background: rgba(0, 0, 0, 0.78);
+}
+
+.tv-player-panel {
+  background: #0f0f0f;
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

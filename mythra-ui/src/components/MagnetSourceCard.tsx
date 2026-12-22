@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Download } from "lucide-react";
 
 import type { StreamSource } from "../types/mythra";
@@ -11,6 +11,12 @@ export interface MagnetSourceCardProps {
 export default function MagnetSourceCard({ source }: MagnetSourceCardProps) {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const timerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+    }
+  }, []);
 
   const handleCopy = async () => {
     setCopyError(null);
@@ -23,12 +29,18 @@ export default function MagnetSourceCard({ source }: MagnetSourceCardProps) {
         textarea.style.position = "fixed";
         textarea.style.opacity = "0";
         document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand("copy");
-        document.body.removeChild(textarea);
+        try {
+          textarea.select();
+          document.execCommand("copy");
+        } finally {
+          textarea.remove();
+        }
       }
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2500);
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => setCopied(false), 2500);
     } catch (error) {
       setCopyError(
         error instanceof Error && error.message
@@ -39,8 +51,8 @@ export default function MagnetSourceCard({ source }: MagnetSourceCardProps) {
   };
 
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-black/85 px-5 py-7 text-center">
-      <span className="flex h-12 w-12 items-center justify-center rounded-md border border-white/80 bg-white/[0.06] text-white">
+    <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[#0D0D0D] px-5 py-7 text-center">
+      <span className="flex h-12 w-12 items-center justify-center rounded-md border border-white/80 bg-[#1C1C1C] text-white">
         <Download size={22} aria-hidden="true" />
       </span>
       <div className="min-w-0 max-w-lg">
@@ -49,7 +61,7 @@ export default function MagnetSourceCard({ source }: MagnetSourceCardProps) {
           Este espelho entrega um link magnet (Stremio/Torrentio). Copie o link ou abra em um
           cliente Torrent externo.
         </p>
-        <p className="mt-2 break-all rounded border border-white/40 bg-white/[0.03] px-2.5 py-2 font-mono text-[10px] leading-relaxed text-white/65 line-clamp-3">
+        <p className="mt-2 break-all rounded border border-white/40 bg-[#151515] px-2.5 py-2 font-mono text-[10px] leading-relaxed text-white/65 line-clamp-3">
           {source.url}
         </p>
       </div>
@@ -72,7 +84,7 @@ export default function MagnetSourceCard({ source }: MagnetSourceCardProps) {
           href={source.url}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex min-h-11 items-center gap-2 rounded-sm border border-white/80 bg-white/[0.06] px-4 text-xs font-semibold text-white transition hover:border-white hover:bg-white/[0.12]"
+          className="inline-flex min-h-11 items-center gap-2 rounded-sm border border-white/80 bg-[#1C1C1C] px-4 text-xs font-semibold text-white transition hover:border-white hover:bg-[#262626]"
         >
           <Download size={15} aria-hidden="true" />
           Abrir em cliente Torrent externo

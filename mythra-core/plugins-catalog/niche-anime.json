@@ -3,7 +3,7 @@
   "name": "Animes",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Nicho Animes (AniList keyed): AniFlow (JSON/HLS + fallback embed), MegaPlay (embed) e Kairou (PoW nativo SHA-256; fontes reais HLS/MP4 de Sakura/Kaze/Hikari) ativos; MegaPlay.su verificado pela documentação oficial e Goyabu configurado com bypass Cloudflare via WebviewWindow/cache de cf_clearance. AniBD, AniNeko e HiAnime foram removidos.",
+  "description": "Nicho Animes (AniList keyed) com prioridade PT-BR: Kairou (Dublado e Legendado PT-BR), MegaPlay (Legendado PT-BR), AniFlow (Legendado EN/Sub), Goyabu (Dublado/Legendado PT-BR, OFF até template real) e Kairou PoW nativo com opções Dublado PT-BR e Legendado PT-BR.",
   "capabilities": [
     "video"
   ],
@@ -20,8 +20,100 @@
   },
   "mirrors": [
     {
+      "id": "kairou",
+      "name": "Kairou (Dublado e Legendado PT-BR)",
+      "enabled": true,
+      "mode": "auto",
+      "validation_status": "validated",
+      "note": "PT-BR dublado e legendado (animeLang=dub e animeLang=sub). Agregador Kairou com PoW nativo SHA-256 no mythra-core (challenge/session/cookie kairou_playback em cache, renovação automática em 403): /api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=dub|sub&episodesCount={episodesCount}&format={format}; o runtime expõe Dublado PT-BR e Legendado PT-BR como fontes distintas. /api/proxy devolve HLS index.m3u8 com segmentos .webp (MPEG-TS) e MP4 direto googlevideo/Blogger; o proxy local preserva referer, mediaToken e absOrigin. Validação real do runtime em Frieren EP1 (AniList 154587) retornou 2 fontes HLS/MP4 reais via /api/proxy (Sakura Anime 1080p HLS + Kaze Anime 720p MP4). Testes ao vivo adicionais: Solo Leveling (151807) passou a retornar fontes (Sakura/Kaze/Ronin/Jade/Zephyr); One Piece (21) também. Sub-provedores: Kitsune/Shiro/Akira (empty), Hikari varia entre ativo/not_found, Ronin/Sora/Kuro (http_404/http_0/timeout).",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=sub",
+      "stream_url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=sub",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=sub",
+              "method": "GET",
+              "min_timeout_ms": 20000,
+              "extractor": {
+                "type": "json_path",
+                "root_path": "/sources",
+                "fields": {
+                  "url": "url",
+                  "quality": "resolution",
+                  "format": "kind"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "headers": {
+        "Referer": "https://www.kairou.space/"
+      },
+      "allow_unsandboxed": true
+    },
+    {
+      "id": "megaplay",
+      "name": "MegaPlay (Legendado PT-BR)",
+      "enabled": true,
+      "mode": "embed",
+      "validation_status": "validated",
+      "last_validated_at": "2026-12-17T14:45:34.376Z",
+      "media_types": [
+        "anime"
+      ],
+      "url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
+      "stream_url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
+      "headers": {
+        "Referer": "https://megaplay.buzz/"
+      },
+      "note": "Legendado/sub em PT-BR quando disponível; fallback /dub para dublado. Teste real: HTTP 200 HTML do player MegaPlay para AniList ID/episódio; fallback mode embed.",
+      "endpoints": {
+        "streams": {
+          "fallbacks": [
+            {
+              "url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
+              "method": "GET",
+              "min_timeout_ms": 9000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            },
+            {
+              "url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/dub",
+              "method": "GET",
+              "min_timeout_ms": 9000,
+              "extractor": {
+                "type": "html_css",
+                "item_selector": "iframe, video, source",
+                "fields": {
+                  "url": {
+                    "selector": "iframe, video, source",
+                    "attribute": "src"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "allow_unsandboxed": true
+    },
+    {
       "id": "aniflow",
-      "name": "aniflow",
+      "name": "AniFlow (Legendado EN/Sub)",
       "enabled": true,
       "mode": "auto",
       "validation_status": "validated",
@@ -31,7 +123,7 @@
       ],
       "url_template": "https://api.aniflow.cc/api/anime/play?anilistId={anilist_id}&episode={episode}&audio=jp",
       "stream_url_template": "https://api.aniflow.cc/api/anime/play?anilistId={anilist_id}&episode={episode}&audio=jp",
-      "note": "Teste real: JSON retorna HLS válido via /api/m3u8/ani/{anilist_id}/{episode}/sub (HTTP 200 application/vnd.apple.mpegurl). Fallback de áudio: jp -> sub.",
+      "note": "Legendado/sub (idioma pode variar; prioridade secundária após PT-BR). Teste real: JSON retorna HLS válido via /api/m3u8/ani/{anilist_id}/{episode}/sub (HTTP 200 application/vnd.apple.mpegurl). Fallback de áudio: jp -> sub.",
       "endpoints": {
         "streams": {
           "fallbacks": [
@@ -63,11 +155,12 @@
             }
           ]
         }
-      }
+      },
+      "allow_unsandboxed": true
     },
     {
       "id": "aniflow-embed",
-      "name": "aniflow-embed",
+      "name": "AniFlow Embed (Legendado EN/Sub)",
       "enabled": true,
       "mode": "embed",
       "validation_status": "validated",
@@ -98,49 +191,12 @@
             }
           ]
         }
-      }
-    },
-    {
-      "id": "megaplay",
-      "name": "megaplay",
-      "enabled": true,
-      "mode": "embed",
-      "validation_status": "validated",
-      "last_validated_at": "2026-12-17T14:45:34.376Z",
-      "media_types": [
-        "anime"
-      ],
-      "url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
-      "stream_url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
-      "headers": {
-        "Referer": "https://megaplay.buzz/"
       },
-      "note": "Teste real: HTTP 200 HTML do player MegaPlay para AniList ID/episódio; fallback mode embed.",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://megaplay.buzz/stream/ani/{anilist_id}/{episode}/sub",
-              "method": "GET",
-              "min_timeout_ms": 9000,
-              "extractor": {
-                "type": "html_css",
-                "item_selector": "iframe, video, source",
-                "fields": {
-                  "url": {
-                    "selector": "iframe, video, source",
-                    "attribute": "src"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      }
+      "allow_unsandboxed": true
     },
     {
       "id": "megaplay-su",
-      "name": "megaplay-su",
+      "name": "MegaPlay.su (Legendado PT-BR — OFF)",
       "enabled": false,
       "mode": "embed",
       "validation_status": "failed",
@@ -184,52 +240,16 @@
             }
           ]
         }
-      }
-    },
-    {
-      "id": "kairou",
-      "name": "kairou",
-      "enabled": true,
-      "mode": "auto",
-      "validation_status": "validated",
-      "note": "Agregador Kairou com PoW nativo SHA-256 no mythra-core (challenge/session/cookie kairou_playback em cache, renovação automática em 403): /api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado. Validação real do runtime em Frieren EP1 (AniList 154587) retornou 2 fontes HLS/MP4 reais via /api/proxy (Sakura Anime 1080p HLS + Kaze Anime 720p MP4). Testes ao vivo adicionais: Solo Leveling (151807) passou a retornar fontes (Sakura/Kaze/Ronin/Jade/Zephyr); One Piece (21) também. Sub-provedores: Kitsune/Shiro/Akira (empty), Hikari varia entre ativo/not_found, Ronin/Sora/Kuro (http_404/http_0/timeout).",
-      "media_types": [
-        "anime"
-      ],
-      "url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado",
-      "stream_url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado",
-      "endpoints": {
-        "streams": {
-          "fallbacks": [
-            {
-              "url_template": "https://www.kairou.space/api/extract?type=anime&anilistId={anilist_id}&title={title}&episode={episode}&animeLang=legendado",
-              "method": "GET",
-              "min_timeout_ms": 20000,
-              "extractor": {
-                "type": "json_path",
-                "root_path": "/sources",
-                "fields": {
-                  "url": "url",
-                  "quality": "resolution",
-                  "format": "kind"
-                }
-              }
-            }
-          ]
-        }
       },
-      "last_validated_at": "2026-12-17T14:45:34.376Z",
-      "headers": {
-        "Referer": "https://www.kairou.space/"
-      }
+      "allow_unsandboxed": true
     },
     {
       "id": "goyabu",
-      "name": "goyabu",
-      "enabled": true,
+      "name": "Goyabu (Dublado/Legendado PT-BR — OFF)",
+      "enabled": false,
       "mode": "embed",
       "validation_status": "pending",
-      "note": "Goyabu (anime PT-BR legendado/dublado) entrega embeds Blogger (googlevideo) e ativa desafio Cloudflare/Turnstile em requisições diretas. O mythra-core resolve o desafio automaticamente via WebviewWindow oculta + cache de cf_clearance/User-Agent por domínio e reutiliza os cookies no reqwest; falhas 403/Cloudflare ficam isoladas por espelho e entram em cooldown sem derrubar os demais. Mantido ON/pending para o fluxo de bypass.",
+      "note": "Desativado até existir template real por episódio/AniList (não usar a home page como fonte).",
       "media_types": [
         "anime"
       ],
@@ -259,7 +279,9 @@
       "headers": {
         "Referer": "https://goyabu.io/",
         "Origin": "https://goyabu.io"
-      }
+      },
+      "allow_unsandboxed": true,
+      "last_error": "Desativado temporariamente: template aponta para a home page sem {anilist_id}/{episode}."
     }
   ]
 }

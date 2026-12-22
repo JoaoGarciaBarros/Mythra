@@ -1,4 +1,5 @@
 *.iml
+*.jks
 .gradle
 /local.properties
 /.idea/caches
@@ -17,4 +18,4 @@ key.properties
 keystore.properties
 
 /.tauri
-/tauri.settings.gradle
+/tauri.settings.gradlew

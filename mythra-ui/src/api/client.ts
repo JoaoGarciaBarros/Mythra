@@ -12,19 +12,20 @@
  * - No navegador puro, usa `VITE_API_URL` ou o padrão `http://127.0.0.1:8787`.
  *   Em nenhuma hipótese o modo Tauri cai nesse fallback antes de tentar o IPC.
  *
- * Todas as chamadas `fetch`, `buildProxyUrl()` e `resolvePageAsset()` aguardam
- * a resolução da base URL antes de disparar requisições. Nenhuma API exclusiva
+ * Todas as chamadas `fetch` e `buildProxyUrl()` aguardam a resolução da base URL
+ * antes de disparar requisições. Nenhuma API exclusiva
  * de Node é usada no runtime, funcionando no navegador e em WebViews do Tauri
  * v2 (Desktop/Android).
  */
 
 import { invoke } from "@tauri-apps/api/core";
 
+import { isTvModeActive } from "../lib/tvModeStorage";
+
 import type {
-  BookProgress,
-  ChaptersResponse,
   ContentUnit,
   CreateDownloadPayload,
+  DiscoverResponse,
   DownloadRecord,
   DownloadsResponse,
   EpisodesResponse,
@@ -35,8 +36,6 @@ import type {
   MediaType,
   MirrorDiagnostic,
   MirrorValidationReport,
-  PagesResponse,
-  PageSource,
   PluginDiagnosis,
   PluginListResponse,
   ProgressDraft,
@@ -47,6 +46,8 @@ import type {
   SourceResolution,
   StreamsResponse,
   StreamSource,
+  SubtitleTrack,
+  SubtitlesResponse,
   TmdbTestResponse,
   WatchProgress,
 } from "../types/mythra";
@@ -198,6 +199,58 @@ async function resolveTauriApiBaseUrl(): Promise<string> {
 
 let resolvedApiBaseUrl: string | null = null;
 let pendingApiBaseUrl: Promise<string> | null = null;
+let resolvedSessionToken: string | null = null;
+let pendingSessionToken: Promise<string> | null = null;
+
+function staticSessionToken(): string {
+  const configured = import.meta.env.VITE_MYTHRA_TOKEN;
+  return typeof configured === "string" ? configured.trim() : "";
+}
+
+function normalizeSessionToken(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("Resposta inválida de get_session_token");
+  }
+  return value.trim();
+}
+
+/**
+ * Resolve o token de sessão da API local.
+ *
+ * No Tauri consulta o IPC (o backend gera um token aleatório por execução). No
+ * navegador puro usa VITE_MYTHRA_TOKEN (necessário para o servidor standalone).
+ */
+export async function resolveSessionToken(): Promise<string> {
+  if (resolvedSessionToken !== null) {
+    return resolvedSessionToken;
+  }
+  if (!pendingSessionToken) {
+    pendingSessionToken = (async () => {
+      if (!hasTauriRuntime()) {
+        return staticSessionToken();
+      }
+      await resolveApiBaseUrl();
+      const raw = await invoke<string>("get_session_token");
+      return normalizeSessionToken(raw);
+    })()
+      .then((token) => {
+        resolvedSessionToken = token;
+        return token;
+      })
+      .finally(() => {
+        pendingSessionToken = null;
+      });
+  }
+  return pendingSessionToken;
+}
+
+function withSessionTokenParam(url: string, token: string): string {
+  if (!token) {
+    return url;
+  }
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}token=${encodeURIComponent(token)}`;
+}
 
 function startResolvingApiBaseUrl(): Promise<string> {
   if (!pendingApiBaseUrl) {
@@ -321,6 +374,8 @@ async function fetchWithConnectionRetry(
   }
 
   const isTauri = hasTauriRuntime();
+  const method = (init.method ?? "GET").toUpperCase();
+  const retryable = method === "GET" || method === "HEAD";
   const deadline =
     Date.now() + (isTauri ? TAURI_CONNECT_TIMEOUT_MS : WEB_CONNECT_TIMEOUT_MS);
 
@@ -331,6 +386,9 @@ async function fetchWithConnectionRetry(
     } catch (error) {
       if (isAbortError(error) || init.signal?.aborted) {
         throw error;
+      }
+      if (!retryable) {
+        throw networkError(baseUrl);
       }
 
       const remaining = deadline - Date.now();
@@ -370,6 +428,19 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (init.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
+  }
+  if (isTvModeActive()) {
+    // O backend usa este header para bloquear Torrentio/magnet no Modo TV.
+    headers.set("X-Mythra-Tv-Mode", "1");
+  }
+  try {
+    const sessionToken = await resolveSessionToken();
+    if (sessionToken) {
+      headers.set("X-Mythra-Token", sessionToken);
+    }
+  } catch (error) {
+    const detail = error instanceof Error && error.message ? error.message : "falha ao obter token";
+    throw new ApiError(`Não foi possível autenticar a sessão local do Mythra (${detail}).`, 0, "auth_error");
   }
 
   const response = await fetchWithConnectionRetry(path, init, headers);
@@ -444,7 +515,29 @@ export interface SearchMediaOptions {
   providerIds?: string[];
   /** Idioma preferido (`pt-BR`, `en`, `es`, `ja`). */
   language?: string | null;
+  /** Página da busca (base 1). */
+  page?: number;
+  /** Limite de itens da página. */
+  limit?: number;
   signal?: AbortSignal;
+}
+
+export interface DiscoverMediaOptions {
+  providerIds?: string[];
+  language?: string | null;
+  /** Página do catálogo de destaques (base 1). */
+  page?: number;
+  /** Limite de itens da página. */
+  limit?: number;
+  /** Gênero normalizado para filtrar o catálogo (ex.: `Terror`). */
+  genre?: string;
+  signal?: AbortSignal;
+}
+
+export interface DiscoverMediaPageResult {
+  items: MediaItem[];
+  hasMore: boolean;
+  page: number;
 }
 
 export interface ActionRequestOptions {
@@ -452,8 +545,6 @@ export interface ActionRequestOptions {
   mirror?: string | null;
   /** Idioma preferido (`?lang=`). */
   language?: string | null;
-  /** Força busca por título em outro espelho (capítulos de livros). */
-  byTitle?: boolean;
   /** Diagnóstico completo: testa todos os espelhos sem early-exit/cooldown. */
   includeAllMirrors?: boolean;
 }
@@ -466,9 +557,6 @@ function appendActionOptions(search: URLSearchParams, options?: ActionRequestOpt
   const language = options?.language?.trim();
   if (language) {
     search.set("lang", language);
-  }
-  if (options?.byTitle) {
-    search.set("by_title", "true");
   }
   if (options?.includeAllMirrors) {
     search.set("all", "true");
@@ -491,10 +579,58 @@ export async function searchMedia(
   if (options.language && options.language.trim()) {
     search.set("lang", options.language.trim());
   }
+  if (options.page && options.page > 0) {
+    search.set("page", String(options.page));
+  }
+  if (options.limit && options.limit > 0) {
+    search.set("limit", String(options.limit));
+  }
   const response = await request<SearchResponse>(`/api/search?${search.toString()}`, {
     signal: options.signal,
   });
   return response.items;
+}
+
+/** Lista uma página de títulos populares/em alta, opcionalmente por gênero. */
+export async function discoverMediaPage(
+  mediaType: MediaType,
+  options: DiscoverMediaOptions = {},
+): Promise<DiscoverMediaPageResult> {
+  const search = new URLSearchParams();
+  search.set("type", mediaType);
+  if (options.providerIds && options.providerIds.length > 0) {
+    search.set("provider", options.providerIds.join(","));
+  }
+  if (options.language && options.language.trim()) {
+    search.set("lang", options.language.trim());
+  }
+  if (options.page && options.page > 0) {
+    search.set("page", String(options.page));
+  }
+  if (options.limit && options.limit > 0) {
+    search.set("limit", String(options.limit));
+  }
+  const genre = options.genre?.trim();
+  if (genre) {
+    search.set("genre", genre);
+  }
+  const response = await request<DiscoverResponse>(`/api/discover?${search.toString()}`, {
+    signal: options.signal,
+  });
+  return {
+    items: response.items,
+    hasMore: response.has_more ?? response.items.length > 0,
+    page: response.page ?? options.page ?? 1,
+  };
+}
+
+/** Lista títulos populares/em alta do catálogo oficial para o tipo informado. */
+export async function discoverMedia(
+  mediaType: MediaType,
+  options: DiscoverMediaOptions = {},
+): Promise<MediaItem[]> {
+  const page = await discoverMediaPage(mediaType, options);
+  return page.items;
 }
 
 export function getMediaDetails(
@@ -509,8 +645,8 @@ export function getMediaDetails(
 }
 
 /**
- * Ponte Catálogo → Stream/Reader: detalhes do item + provedores reais de
- * reprodução/leitura encontrados para o título/ano.
+ * Ponte Catálogo → Stream: detalhes do item + provedores reais de reprodução
+ * encontrados para o título/ano.
  */
 export function resolveSources(
   provider: string,
@@ -579,58 +715,49 @@ export async function getStreams(
 }
 
 /* ------------------------------------------------------------------------- */
-/* Leitura: capítulos e páginas                                              */
+/* Legendas automáticas (OpenSubtitles v3 via backend)                       */
 /* ------------------------------------------------------------------------- */
 
-export async function getChapters(
-  provider: string,
-  id: string,
-  signal?: AbortSignal,
-): Promise<ContentUnit[]> {
-  const response = await request<ChaptersResponse>(
-    `/api/chapters/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
-    { signal },
-  );
-  return response.units;
+export interface SubtitleSearchOptions {
+  imdbId: string;
+  mediaType: MediaType;
+  season?: number;
+  episode?: number;
+  signal?: AbortSignal;
 }
 
-export function getChaptersResponse(
-  provider: string,
-  id: string,
-  signal?: AbortSignal,
-  options: ActionRequestOptions = {},
-): Promise<ChaptersResponse> {
+/**
+ * Busca legendas por IMDb ID (+ temporada/episódio) e devolve URLs locais
+ * absolutas do backend, já preparadas para conversão automática em WebVTT.
+ */
+export async function getSubtitles(
+  options: SubtitleSearchOptions,
+): Promise<SubtitleTrack[]> {
   const query = new URLSearchParams();
-  appendActionOptions(query, options);
-  const suffix = query.toString() ? `?${query.toString()}` : "";
-  return request<ChaptersResponse>(
-    `/api/chapters/${encodeURIComponent(provider)}/${encodeURIComponent(id)}${suffix}`,
-    { signal },
-  );
-}
-
-export function getPagesResponse(
-  provider: string,
-  chapterId: string,
-  signal?: AbortSignal,
-  options: ActionRequestOptions = {},
-): Promise<PagesResponse> {
-  const query = new URLSearchParams();
-  appendActionOptions(query, options);
-  const suffix = query.toString() ? `?${query.toString()}` : "";
-  return request<PagesResponse>(
-    `/api/pages/${encodeURIComponent(provider)}/${encodeURIComponent(chapterId)}${suffix}`,
-    { signal },
-  );
-}
-
-export async function getPages(
-  provider: string,
-  chapterId: string,
-  signal?: AbortSignal,
-): Promise<PageSource[]> {
-  const response = await getPagesResponse(provider, chapterId, signal);
-  return response.pages;
+  query.set("imdb_id", options.imdbId);
+  query.set("type", options.mediaType);
+  if (options.mediaType !== "movie") {
+    if (options.season && options.season > 0) {
+      query.set("season", String(Math.round(options.season)));
+    }
+    if (options.episode && options.episode > 0) {
+      query.set("episode", String(Math.round(options.episode)));
+    }
+  }
+  const response = await request<SubtitlesResponse>(`/api/subtitles?${query.toString()}`, {
+    signal: options.signal,
+  });
+  const baseUrl = await resolveApiBaseUrl();
+  const sessionToken = await resolveSessionToken();
+  return response.subtitles.map((track) => {
+    const isLocalConverted = track.url.startsWith("/api/subtitles/file");
+    const absolute = track.url.startsWith("/") ? `${baseUrl}${track.url}` : track.url;
+    return {
+      ...track,
+      url: track.url.startsWith("/") ? withSessionTokenParam(absolute, sessionToken) : absolute,
+      direct: track.direct ?? isLocalConverted,
+    };
+  });
 }
 
 /* ------------------------------------------------------------------------- */
@@ -638,7 +765,7 @@ export async function getPages(
 /* ------------------------------------------------------------------------- */
 
 /**
- * Itens para "Continuar Assistindo/Lendo".
+ * Itens para "Continuar assistindo".
  *
  * O backend retorna `{ items, continue_consuming }`; este helper expõe a lista
  * já filtrada de itens não concluídos, ordenada do mais recente para o mais
@@ -671,11 +798,15 @@ export function saveProgress(
 }
 
 /* ------------------------------------------------------------------------- */
-/* Downloads offline + progresso do leitor de livros                         */
+/* Downloads offline                                                         */
 /* ------------------------------------------------------------------------- */
 
+export function getDownloadsResponse(signal?: AbortSignal): Promise<DownloadsResponse> {
+  return request<DownloadsResponse>("/api/downloads", { signal, cache: "no-store" });
+}
+
 export async function getDownloads(signal?: AbortSignal): Promise<DownloadRecord[]> {
-  const response = await request<DownloadsResponse>("/api/downloads", { signal });
+  const response = await getDownloadsResponse(signal);
   return response.downloads;
 }
 
@@ -695,26 +826,11 @@ export function deleteDownload(id: string, removeFile = true): Promise<void> {
 
 export async function getDownloadFileUrl(id: string): Promise<string> {
   const baseUrl = await resolveApiBaseUrl();
-  return `${baseUrl}/api/downloads/${encodeURIComponent(id)}/file`;
-}
-
-export async function getBookProgress(
-  itemId: string,
-  signal?: AbortSignal,
-): Promise<BookProgress | null> {
-  const encoded = encodeURIComponent(itemId);
-  return request<BookProgress | null>(`/api/books/progress/${encoded}`, { signal });
-}
-
-export function saveBookProgress(
-  progress: BookProgress,
-  options: { keepalive?: boolean } = {},
-): Promise<BookProgress> {
-  return request<BookProgress>("/api/books/progress", {
-    method: "POST",
-    body: JSON.stringify(progress),
-    keepalive: options.keepalive ?? false,
-  });
+  const sessionToken = await resolveSessionToken();
+  return withSessionTokenParam(
+    `${baseUrl}/api/downloads/${encodeURIComponent(id)}/file`,
+    sessionToken,
+  );
 }
 
 /* ------------------------------------------------------------------------- */
@@ -722,7 +838,7 @@ export function saveBookProgress(
 /* ------------------------------------------------------------------------- */
 
 export async function getFavorites(): Promise<MediaItem[]> {
-  const response = await request<FavoritesResponse>("/api/favorites");
+  const response = await request<FavoritesResponse>("/api/favorites", { cache: "no-store" });
   return response.items;
 }
 
@@ -795,7 +911,7 @@ export interface DiagnosePluginPayload {
 
 /**
  * Testa um plugin de ponta a ponta via `POST /api/plugins/{id}/test`:
- * busca → detalhes → episódios/streams (ou capítulos/páginas) → proxy.
+ * busca → detalhes → episódios → streams → proxy.
  * O resultado detalha cada etapa, status HTTP e onde falhou.
  */
 export function diagnosePlugin(
@@ -903,9 +1019,8 @@ export function getSettings(signal?: AbortSignal): Promise<SettingsResponse> {
 export function updateSettings(payload: {
   tmdb_api_key?: string | null;
   clear_tmdb_api_key?: boolean;
-  google_books_api_key?: string | null;
-  clear_google_books_api_key?: boolean;
   downloads_dir?: string | null;
+  default_provider?: string | null;
 }): Promise<SettingsResponse> {
   return request<SettingsResponse>("/api/settings", {
     method: "PUT",
@@ -926,13 +1041,13 @@ export function testTmdbConnection(apiKey?: string): Promise<TmdbTestResponse> {
 /* ------------------------------------------------------------------------- */
 
 /**
- * Converte uma fonte com URL + headers (`StreamSource`, página de imagem etc.)
- * na URL do proxy local do Mythra.
+ * Converte uma fonte com URL + headers (`StreamSource`) na URL do proxy local
+ * do Mythra.
  *
  * O formato é sempre:
  * `{baseUrl}/proxy?url=<encoded>&headers=<encoded json>`, onde `baseUrl` vem de
  * `resolveApiBaseUrl()` — por isso a função é assíncrona e deve ser aguardada
- * antes de atribuir a URL ao `<video>`, ao `hls.js` ou a um `<img>`.
+ * antes de atribuir a URL ao `<video>` ou ao `hls.js`.
  * Headers vazios são enviados como `{}` (nunca `undefined`), pois o backend
  * espera um objeto JSON quando o parâmetro `headers` está presente.
  */
@@ -941,94 +1056,21 @@ export async function buildProxyUrl(source: {
   headers?: Record<string, string>;
 }): Promise<string> {
   const baseUrl = await resolveApiBaseUrl();
+  const sessionToken = await resolveSessionToken();
   const headers = source.headers ?? {};
   const encodedUrl = encodeURIComponent(source.url);
   const encodedHeaders = encodeURIComponent(JSON.stringify(headers));
-  return `${baseUrl}/proxy?url=${encodedUrl}&headers=${encodedHeaders}`;
-}
-
-/** Asset de página resolvido para renderização direta no leitor. */
-export type ResolvedPageAsset =
-  | { kind: "html"; html: string }
-  | { kind: "text"; text: string }
-  | { kind: "image"; src: string };
-
-function decodeDataTextUri(uri: string): { mime: string; text: string } | null {
-  const comma = uri.indexOf(",");
-  if (comma < 0) {
-    return null;
-  }
-
-  const meta = uri.slice(5, comma); // remove "data:"
-  const payload = uri.slice(comma + 1);
-  const mime = (meta.split(";")[0]?.trim().toLowerCase() || "text/plain") as string;
-  const isBase64 = /;base64/i.test(meta);
-
-  try {
-    if (isBase64) {
-      const binary = atob(payload);
-      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-      return { mime, text: new TextDecoder("utf-8").decode(bytes) };
-    }
-    return { mime, text: decodeURIComponent(payload) };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Resolve uma `PageSource` para algo que o leitor sabe renderizar:
- *
- * 1. `page.content` presente → HTML sanitizado usado diretamente;
- * 2. `image_url` começando com `http(s)` → passa pelo `/proxy` com `page.headers`
- *    (aguardando `resolveApiBaseUrl()` para descobrir a porta do backend);
- * 3. `image_url` `data:` → usado direto (imagens); `data:text/html` e
- *    `data:text/plain` são decodificados para HTML/texto.
- */
-export async function resolvePageAsset(page: PageSource): Promise<ResolvedPageAsset> {
-  if (typeof page.content === "string") {
-    return { kind: "html", html: page.content };
-  }
-
-  const imageUrl = (page.image_url ?? "").trim();
-
-  if (/^https?:\/\//i.test(imageUrl)) {
-    return {
-      kind: "image",
-      src: await buildProxyUrl({ url: imageUrl, headers: page.headers ?? {} }),
-    };
-  }
-
-  if (/^data:/i.test(imageUrl)) {
-    if (/^data:text\/html/i.test(imageUrl)) {
-      const decoded = decodeDataTextUri(imageUrl);
-      if (decoded) {
-        return { kind: "html", html: decoded.text };
-      }
-    }
-    if (/^data:text\/plain/i.test(imageUrl)) {
-      const decoded = decodeDataTextUri(imageUrl);
-      if (decoded) {
-        return { kind: "text", text: decoded.text };
-      }
-    }
-    return { kind: "image", src: imageUrl };
-  }
-
-  if (!imageUrl) {
-    return { kind: "text", text: "" };
-  }
-
-  return { kind: "image", src: imageUrl };
+  const url = `${baseUrl}/proxy?url=${encodedUrl}&headers=${encodedHeaders}`;
+  return withSessionTokenParam(url, sessionToken);
 }
 
 /* ------------------------------------------------------------------------- */
-/* Preferência de provedor de reprodução/leitura                             */
+/* Preferência de provedor de reprodução                                     */
 /* ------------------------------------------------------------------------- */
 
 const PREFERRED_SOURCE_STORAGE_KEY = "mythra:preferred-source-provider";
 
-/** Último provedor de stream/reader escolhido manualmente pelo usuário. */
+/** Último provedor de stream escolhido manualmente pelo usuário. */
 export function readPreferredSourceProvider(): string | null {
   try {
     const value = window.localStorage.getItem(PREFERRED_SOURCE_STORAGE_KEY)?.trim();

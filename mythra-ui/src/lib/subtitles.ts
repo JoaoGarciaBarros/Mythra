@@ -18,3 +18,69 @@ export function srtToVtt(input: string): string {
 
   return `WEBVTT\n\n${withVttTimestamps.trimStart()}`;
 }
+
+const PREFERRED_SUBTITLE_LANGUAGE_KEY = "mythra:preferred-subtitle-lang";
+
+/** Código do último idioma de legenda escolhido (`off` = desativada). */
+export function readPreferredSubtitleLanguage(): string | null {
+  try {
+    const stored = window.localStorage.getItem(PREFERRED_SUBTITLE_LANGUAGE_KEY)?.trim();
+    return stored || null;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberPreferredSubtitleLanguage(lang: string): void {
+  const normalized = lang.trim();
+  if (!normalized) {
+    return;
+  }
+  try {
+    window.localStorage.setItem(PREFERRED_SUBTITLE_LANGUAGE_KEY, normalized);
+  } catch {
+    // localStorage indisponível: a preferência vale apenas nesta sessão.
+  }
+}
+
+export function subtitleLanguageLabel(lang: string): string {
+  switch (lang) {
+    case "pt-BR":
+      return "Português (BR)";
+    case "en":
+      return "Inglês";
+    case "es":
+      return "Espanhol";
+    case "ja":
+      return "Japonês";
+    case "fr":
+      return "Francês";
+    case "de":
+      return "Alemão";
+    case "it":
+      return "Italiano";
+    case "ru":
+      return "Russo";
+    case "ar":
+      return "Árabe";
+    case "zh":
+      return "Chinês";
+    case "ko":
+      return "Coreano";
+    default:
+      return lang.trim() ? lang.trim().toUpperCase() : "Idioma";
+  }
+}
+
+export function subtitleLanguagePriority(lang: string): number {
+  switch (lang) {
+    case "pt-BR":
+      return 0;
+    case "en":
+      return 1;
+    case "es":
+      return 2;
+    default:
+      return 3;
+  }
+}

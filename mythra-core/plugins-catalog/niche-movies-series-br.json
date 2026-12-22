@@ -71,7 +71,8 @@
         }
       },
       "last_error": "DNS/Conexão recusada",
-      "note": "Documentação oficial verificada em https://superflixapi.boats/doc: GET /filme/{id} (TMDB/IMDb) e GET /serie/{id}/{temporada}/{episodio} (unificado para séries/animes/doramas). Teste real com fallback DoH: superflixapi.boats falhou no handshake TLS nesta rede; desativado para não falhar a cada busca."
+      "note": "Documentação oficial verificada em https://superflixapi.boats/doc: GET /filme/{id} (TMDB/IMDb) e GET /serie/{id}/{temporada}/{episodio} (unificado para séries/animes/doramas). Teste real com fallback DoH: superflixapi.boats falhou no handshake TLS nesta rede; desativado para não falhar a cada busca.",
+      "allow_unsandboxed": true
     },
     {
       "id": "pomfy",
@@ -121,7 +122,8 @@
         }
       },
       "last_error": "HTTP 403",
-      "note": "Documentação oficial verificada em https://api.pomfy.stream/: base HTTPS/JSON, GET /filme/{tmdb_id} e GET /serie/{tmdb_id}/{temporada}/{episodio} (iframe/webview). Teste real com DoH: api.pomfy.stream retornou HTTP 403; desativado."
+      "note": "Documentação oficial verificada em https://api.pomfy.stream/: base HTTPS/JSON, GET /filme/{tmdb_id} e GET /serie/{tmdb_id}/{temporada}/{episodio} (iframe/webview). Teste real com DoH: api.pomfy.stream retornou HTTP 403; desativado.",
+      "allow_unsandboxed": true
     },
     {
       "id": "superflixapi-lat",
@@ -173,7 +175,8 @@
           ]
         }
       },
-      "last_error": "DNS/Conexão recusada"
+      "last_error": "DNS/Conexão recusada",
+      "allow_unsandboxed": true
     },
     {
       "id": "coruja",
@@ -224,7 +227,8 @@
             }
           ]
         }
-      }
+      },
+      "allow_unsandboxed": false
     },
     {
       "id": "zephyr",
@@ -260,7 +264,8 @@
             }
           ]
         }
-      }
+      },
+      "allow_unsandboxed": true
     },
     {
       "id": "kairou",
@@ -312,7 +317,8 @@
       "last_validated_at": "2026-12-17T14:45:34.376Z",
       "headers": {
         "Referer": "https://www.kairou.space/"
-      }
+      },
+      "allow_unsandboxed": true
     }
   ]
 }

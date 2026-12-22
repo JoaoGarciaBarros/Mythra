@@ -1,0 +1,6 @@
+# Segredos de assinatura Android (nunca versionar)
+src-tauri/gen/android/key.properties
+src-tauri/gen/android/keystore.properties
+src-tauri/gen/android/**/key.properties
+*.jks
+*.keystore

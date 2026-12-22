@@ -1,44 +1,46 @@
 {
-  "id": "sample-openlibrary",
-  "name": "Open Library (Exemplo)",
+  "id": "sample-tvmaze",
+  "name": "TVMaze (Exemplo)",
   "version": "1.0.0",
   "author": "Mythra",
-  "description": "Plugin de exemplo somente de metadados que consulta a API pública da Open Library via JSONPath. Instale-o pela tela Extensões, busque por 'alice' e desinstale-o depois.",
+  "description": "Plugin de exemplo somente de metadados que consulta a API pública do TVMaze via JSONPath. Instale-o pela tela Extensões, busque por 'frieren' e desinstale-o depois.",
   "capabilities": [
     "metadata"
   ],
-  "default_media_type": "book",
+  "default_media_type": "series",
   "media_types": [
-    "book"
+    "series"
   ],
-  "base_url": "https://openlibrary.org",
+  "base_url": "https://api.tvmaze.com",
   "default_headers": {
     "Accept": "application/json"
   },
   "endpoints": {
     "search": {
-      "url_template": "https://openlibrary.org/search.json?q={query}&limit=10",
+      "url_template": "https://api.tvmaze.com/search/shows?q={query}",
       "method": "GET",
       "extractor": {
         "type": "json_path",
-        "root_path": "/docs",
+        "root_path": "",
         "fields": {
-          "id": "key",
-          "title": "title",
-          "external_ids.openlibrary": "key"
+          "id": "show.id",
+          "title": "show.name",
+          "synopsis": "show.summary",
+          "poster_url": "show.image.medium"
         }
       }
     },
     "details": {
-      "url_template": "https://openlibrary.org/search.json?q={id}&limit=1",
+      "url_template": "https://api.tvmaze.com/shows/{id}",
       "method": "GET",
       "extractor": {
         "type": "json_path",
-        "root_path": "/docs",
+        "root_path": "",
         "fields": {
-          "id": "key",
-          "title": "title",
-          "external_ids.openlibrary": "key"
+          "id": "id",
+          "title": "name",
+          "synopsis": "summary",
+          "poster_url": "image.medium"
         }
       }
     }

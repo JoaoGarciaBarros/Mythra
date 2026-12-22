@@ -28,8 +28,10 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::error::{MythraError, Result};
-use crate::models::{ContentUnit, MediaItem, MediaType};
-use crate::traits::MetadataProvider;
+use crate::models::{
+    genre_matches, normalize_genre_key, title_match_rank, ContentUnit, MediaItem, MediaType,
+};
+use crate::traits::{MetadataProvider, RequestOptions};
 
 /// Identificador do provedor no registro e em `MediaItem.provider_id`.
 pub const PROVIDER_ID: &str = "tmdb";
@@ -71,10 +73,11 @@ fn clean_optional(value: Option<String>) -> Option<String> {
 
 fn parse_year(date: Option<&str>) -> Option<u32> {
     let raw = date?.trim();
-    if raw.len() < 4 {
+    let prefix: String = raw.chars().take(4).collect();
+    if prefix.len() != 4 {
         return None;
     }
-    raw[..4].parse::<u32>().ok()
+    prefix.parse::<u32>().ok()
 }
 
 fn image_url(path: Option<&str>, size: &str) -> Option<String> {
@@ -280,12 +283,110 @@ impl TmdbProvider {
         Ok(())
     }
 
-    async fn search_kind(&self, query: &str, kind: &str) -> Result<Vec<MediaItem>> {
+    async fn search_kind_in_language(
+        &self,
+        query: &str,
+        kind: &str,
+        page: usize,
+        language: &str,
+    ) -> Result<Vec<MediaItem>> {
         let mut url = self.endpoint(&format!("search/{kind}"))?;
         url.query_pairs_mut()
             .append_pair("query", query)
-            .append_pair("language", DEFAULT_LANGUAGE)
-            .append_pair("include_adult", "false");
+            .append_pair("language", language)
+            .append_pair("include_adult", "false")
+            .append_pair("page", &page.max(1).to_string());
+        if kind == "movie" {
+            let response: SearchMovieResponse = self.fetch_json(url, None).await?;
+            let mut results = response.results;
+            sort_movie_dtos(query, &mut results);
+            Ok(results.into_iter().filter_map(map_search_movie).collect())
+        } else {
+            let response: SearchTvResponse = self.fetch_json(url, None).await?;
+            let mut results = response.results;
+            sort_tv_dtos(query, &mut results);
+            Ok(results.into_iter().filter_map(map_search_tv).collect())
+        }
+    }
+
+    async fn search_kind_multilingual(
+        &self,
+        query: &str,
+        kind: &str,
+        page: usize,
+        requested_language: Option<&str>,
+    ) -> Result<Vec<MediaItem>> {
+        let mut languages: Vec<&str> = vec!["pt-BR", "en-US"];
+        if let Some(language) = requested_language {
+            if !languages.iter().any(|existing| *existing == language) {
+                languages.push(language);
+            }
+        }
+        let results = join_all(
+            languages
+                .iter()
+                .map(|language| self.search_kind_in_language(query, kind, page, language)),
+        )
+        .await;
+
+        let mut items: Vec<MediaItem> = Vec::new();
+        let mut index_by_id: HashMap<String, usize> = HashMap::new();
+        let mut succeeded = 0usize;
+        let mut first_error = None;
+        for result in results {
+            match result {
+                Ok(found) => {
+                    succeeded += 1;
+                    for item in found {
+                        if let Some(index) = index_by_id.get(&item.id).copied() {
+                            merge_search_variant(&mut items[index], item);
+                        } else {
+                            index_by_id.insert(item.id.clone(), items.len());
+                            items.push(item);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if succeeded == 0 {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+        }
+        items.sort_by_key(|item| title_rank_any(query, item));
+        Ok(items)
+    }
+
+    async fn discover_kind(
+        &self,
+        kind: &str,
+        page: usize,
+        genre_ids: &[u32],
+    ) -> Result<Vec<MediaItem>> {
+        let mut url = self.endpoint(&format!("discover/{kind}"))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("language", DEFAULT_LANGUAGE)
+                .append_pair("sort_by", "popularity.desc")
+                .append_pair("include_adult", "false")
+                .append_pair("include_video", "false")
+                .append_pair("vote_count.gte", if kind == "movie" { "50" } else { "20" })
+                .append_pair("page", &page.max(1).to_string());
+            if !genre_ids.is_empty() {
+                let joined = genre_ids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|");
+                query.append_pair("with_genres", &joined);
+            }
+        }
         if kind == "movie" {
             let response: SearchMovieResponse = self.fetch_json(url, None).await?;
             Ok(response
@@ -356,22 +457,20 @@ impl TmdbProvider {
                 }
             })
             .collect();
-        units.sort_by(|left, right| match (left, right) {
-            (
-                ContentUnit::Episode {
-                    season: left_season,
-                    number: left_number,
-                    ..
-                },
-                ContentUnit::Episode {
-                    season: right_season,
-                    number: right_number,
-                    ..
-                },
-            ) => left_season
+        units.sort_by(|left, right| {
+            let ContentUnit::Episode {
+                season: left_season,
+                number: left_number,
+                ..
+            } = left;
+            let ContentUnit::Episode {
+                season: right_season,
+                number: right_number,
+                ..
+            } = right;
+            left_season
                 .cmp(right_season)
-                .then_with(|| left_number.total_cmp(right_number)),
-            _ => std::cmp::Ordering::Equal,
+                .then_with(|| left_number.total_cmp(right_number))
         });
         Ok(units)
     }
@@ -395,6 +494,16 @@ impl MetadataProvider for TmdbProvider {
     }
 
     async fn search(&self, query: &str, media_type: Option<MediaType>) -> Result<Vec<MediaItem>> {
+        self.search_with_options(query, media_type, &RequestOptions::default())
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &str,
+        media_type: Option<MediaType>,
+        options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
         let query = query.trim();
         if query.is_empty() {
             return Err(MythraError::InvalidInput(
@@ -412,8 +521,24 @@ impl MetadataProvider for TmdbProvider {
                 )));
             }
         };
+        let page = options.page();
+        let language = match options
+            .language_code()
+            .and_then(crate::models::normalize_language_code)
+            .as_deref()
+        {
+            Some("en") => "en-US",
+            Some("es") => "es-ES",
+            Some("ja") => "ja-JP",
+            _ => DEFAULT_LANGUAGE,
+        };
 
-        let results = join_all(kinds.iter().map(|kind| self.search_kind(query, kind))).await;
+        let results = join_all(
+            kinds.iter().map(|kind| {
+                self.search_kind_multilingual(query, kind, page, Some(language))
+            }),
+        )
+        .await;
         let mut items = Vec::new();
         let mut succeeded = 0usize;
         let mut first_error = None;
@@ -442,6 +567,54 @@ impl MetadataProvider for TmdbProvider {
             }
         }
         Ok(items)
+    }
+
+    async fn discover(&self, media_type: MediaType, page: usize) -> Result<Vec<MediaItem>> {
+        let kind = match media_type {
+            MediaType::Movie => "movie",
+            MediaType::Series => "tv",
+            MediaType::Anime => {
+                return Err(MythraError::UnsupportedMediaType(
+                    "TMDB não fornece metadados para 'anime'".to_owned(),
+                ));
+            }
+        };
+        self.discover_kind(kind, page, &[]).await
+    }
+
+    fn supports_genre_discover(&self) -> bool {
+        true
+    }
+
+    async fn discover_with_options(
+        &self,
+        media_type: MediaType,
+        page: usize,
+        options: &RequestOptions,
+    ) -> Result<Vec<MediaItem>> {
+        let kind = match media_type {
+            MediaType::Movie => "movie",
+            MediaType::Series => "tv",
+            MediaType::Anime => {
+                return Err(MythraError::UnsupportedMediaType(
+                    "TMDB não fornece metadados para 'anime'".to_owned(),
+                ));
+            }
+        };
+        let Some(genre) = options.genre() else {
+            return self.discover_kind(kind, page, &[]).await;
+        };
+        let genre_ids = tmdb_genre_ids_for_label(kind, genre);
+        if genre_ids.is_empty() {
+            // Gênero sem ID direto no TMDB para este tipo: busca a página geral
+            // e filtra localmente para nunca misturar gêneros na fileira.
+            let items = self.discover_kind(kind, page, &[]).await?;
+            return Ok(items
+                .into_iter()
+                .filter(|item| genre_matches(&item.genres, genre))
+                .collect());
+        }
+        self.discover_kind(kind, page, &genre_ids).await
     }
 
     async fn get_details(&self, id: &str) -> Result<MediaItem> {
@@ -597,6 +770,12 @@ struct SearchMovieDto {
     release_date: Option<String>,
     #[serde(default)]
     vote_average: Option<f64>,
+    #[serde(default)]
+    vote_count: Option<u64>,
+    #[serde(default)]
+    popularity: Option<f64>,
+    #[serde(default)]
+    genre_ids: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,6 +802,12 @@ struct SearchTvDto {
     first_air_date: Option<String>,
     #[serde(default)]
     vote_average: Option<f64>,
+    #[serde(default)]
+    vote_count: Option<u64>,
+    #[serde(default)]
+    popularity: Option<f64>,
+    #[serde(default)]
+    genre_ids: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -650,6 +835,12 @@ struct TvAlternativeTitlesDto {
 }
 
 #[derive(Debug, Deserialize)]
+struct GenreDto {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct MovieDetailsDto {
     #[serde(default)]
     id: u64,
@@ -673,6 +864,8 @@ struct MovieDetailsDto {
     external_ids: Option<ExternalIdsDto>,
     #[serde(default)]
     alternative_titles: Option<MovieAlternativeTitlesDto>,
+    #[serde(default)]
+    genres: Vec<GenreDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -704,6 +897,8 @@ struct TvDetailsDto {
     #[serde(default)]
     alternative_titles: Option<TvAlternativeTitlesDto>,
     #[serde(default)]
+    genres: Vec<GenreDto>,
+    #[serde(default)]
     seasons: Vec<SeasonSummaryDto>,
 }
 
@@ -733,6 +928,251 @@ fn rating_from(value: Option<f64>) -> Option<f64> {
     value.filter(|rating| rating.is_finite())
 }
 
+fn title_rank_any(query: &str, item: &MediaItem) -> u8 {
+    item.alternative_titles
+        .iter()
+        .map(String::as_str)
+        .chain(item.romaji_title.iter().map(String::as_str))
+        .chain(item.native_title.iter().map(String::as_str))
+        .chain(std::iter::once(item.title.as_str()))
+        .map(|candidate| title_match_rank(query, candidate))
+        .min()
+        .unwrap_or(3)
+}
+
+fn merge_search_variant(target: &mut MediaItem, other: MediaItem) {
+    if target.synopsis.is_none() {
+        target.synopsis = other.synopsis;
+    }
+    if target.poster_url.is_none() {
+        target.poster_url = other.poster_url;
+    }
+    if target.banner_url.is_none() {
+        target.banner_url = other.banner_url;
+    }
+    if target.year.is_none() {
+        target.year = other.year;
+    }
+    if target.rating.is_none() {
+        target.rating = other.rating;
+    }
+    if target.language.is_none() {
+        target.language = other.language;
+    }
+    for genre in other.genres {
+        if !target
+            .genres
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&genre))
+        {
+            target.genres.push(genre);
+        }
+    }
+    let mut candidates = vec![other.title];
+    candidates.extend(other.alternative_titles);
+    for candidate in candidates {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(&target.title) {
+            continue;
+        }
+        if !target
+            .alternative_titles
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            target.alternative_titles.push(trimmed.to_owned());
+        }
+    }
+    target.alternative_titles.sort();
+    target.alternative_titles.dedup();
+}
+
+fn tmdb_genre_name(id: u32) -> Option<&'static str> {
+    match id {
+        28 => Some("Ação"),
+        12 => Some("Aventura"),
+        16 => Some("Animação"),
+        35 => Some("Comédia"),
+        80 => Some("Crime"),
+        99 => Some("Documentário"),
+        18 => Some("Drama"),
+        10751 => Some("Família"),
+        14 => Some("Fantasia"),
+        36 => Some("História"),
+        27 => Some("Terror"),
+        10402 => Some("Música"),
+        9648 => Some("Mistério"),
+        10749 => Some("Romance"),
+        878 => Some("Ficção Científica"),
+        10770 => Some("Cinema TV"),
+        53 => Some("Suspense"),
+        10752 => Some("Guerra"),
+        37 => Some("Faroeste"),
+        10759 => Some("Ação e Aventura"),
+        10762 => Some("Kids"),
+        10763 => Some("Notícias"),
+        10764 => Some("Reality"),
+        10765 => Some("Ficção Científica"),
+        10766 => Some("Novela"),
+        10767 => Some("Talk Show"),
+        10768 => Some("Guerra e Política"),
+        _ => None,
+    }
+}
+
+/// Mapeia o rótulo normalizado (PT/EN) para os `genre_ids` do TMDB conforme o
+/// tipo de catálogo (`movie`/`tv`). Retorna vazio quando o TMDB não possui um
+/// gênero direto equivalente para aquele tipo.
+fn tmdb_genre_ids_for_label(kind: &str, genre: &str) -> Vec<u32> {
+    let key = normalize_genre_key(genre);
+    let ids: &[u32] = match (kind, key.as_str()) {
+        ("movie", "terror") => &[27],
+        ("movie", "familia") => &[10751],
+        ("tv", "familia") => &[10751, 10762],
+        ("movie", "acao") => &[28],
+        ("tv", "acao") => &[10759],
+        ("movie", "aventura") => &[12],
+        ("tv", "aventura") => &[10759],
+        ("movie", "animacao") | ("tv", "animacao") => &[16],
+        ("movie", "comedia") | ("tv", "comedia") => &[35],
+        ("movie", "crime") | ("tv", "crime") => &[80],
+        ("movie", "documentario") | ("tv", "documentario") => &[99],
+        ("movie", "drama") | ("tv", "drama") => &[18],
+        ("movie", "fantasia") => &[14],
+        ("tv", "fantasia") => &[10765],
+        ("movie", "ficcao cientifica") => &[878],
+        ("tv", "ficcao cientifica") => &[10765],
+        ("movie", "guerra") => &[10752],
+        ("tv", "guerra") => &[10768],
+        ("movie", "misterio") | ("tv", "misterio") => &[9648],
+        ("movie", "musica") => &[10402],
+        ("movie", "romance") => &[10749],
+        ("movie", "suspense") => &[53],
+        ("movie", "faroeste") | ("tv", "faroeste") => &[37],
+        ("movie", "historia") => &[36],
+        _ => &[],
+    };
+    ids.to_vec()
+}
+
+fn tmdb_genre_names(ids: &[u32]) -> Vec<String> {
+    let mut genres = Vec::new();
+    for id in ids {
+        if let Some(name) = tmdb_genre_name(*id) {
+            if !genres.iter().any(|existing: &String| existing == name) {
+                genres.push(name.to_owned());
+            }
+        }
+    }
+    genres
+}
+
+fn detail_genre_names(genres: Vec<GenreDto>) -> Vec<String> {
+    let mut names: Vec<String> = genres
+        .into_iter()
+        .filter_map(|genre| clean_optional(genre.name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn title_or_alt_rank(
+    query: &str,
+    title: Option<&str>,
+    original: Option<&str>,
+    vote_count: Option<u64>,
+    popularity: Option<f64>,
+) -> u8 {
+    let rank = [title, original]
+        .into_iter()
+        .flatten()
+        .map(|candidate| title_match_rank(query, candidate))
+        .min()
+        .unwrap_or(3);
+    let established = vote_count.unwrap_or(0) >= 200 || popularity.unwrap_or(0.0) >= 5.0;
+    if !established && rank <= 1 {
+        // Evita títulos obscuros/sem tração dominando os primeiros lugares.
+        rank + 1
+    } else {
+        rank
+    }
+}
+
+fn sort_movie_dtos(query: &str, items: &mut [SearchMovieDto]) {
+    items.sort_by(|left, right| {
+        title_or_alt_rank(
+            query,
+            left.title.as_deref(),
+            left.original_title.as_deref(),
+            left.vote_count,
+            left.popularity,
+        )
+        .cmp(&title_or_alt_rank(
+            query,
+            right.title.as_deref(),
+            right.original_title.as_deref(),
+            right.vote_count,
+            right.popularity,
+        ))
+        .then_with(|| {
+            right
+                .vote_count
+                .unwrap_or(0)
+                .cmp(&left.vote_count.unwrap_or(0))
+        })
+        .then_with(|| {
+            right
+                .popularity
+                .unwrap_or(0.0)
+                .total_cmp(&left.popularity.unwrap_or(0.0))
+        })
+        .then_with(|| {
+            right
+                .vote_average
+                .unwrap_or(0.0)
+                .total_cmp(&left.vote_average.unwrap_or(0.0))
+        })
+    });
+}
+
+fn sort_tv_dtos(query: &str, items: &mut [SearchTvDto]) {
+    items.sort_by(|left, right| {
+        title_or_alt_rank(
+            query,
+            left.name.as_deref(),
+            left.original_name.as_deref(),
+            left.vote_count,
+            left.popularity,
+        )
+        .cmp(&title_or_alt_rank(
+            query,
+            right.name.as_deref(),
+            right.original_name.as_deref(),
+            right.vote_count,
+            right.popularity,
+        ))
+        .then_with(|| {
+            right
+                .vote_count
+                .unwrap_or(0)
+                .cmp(&left.vote_count.unwrap_or(0))
+        })
+        .then_with(|| {
+            right
+                .popularity
+                .unwrap_or(0.0)
+                .total_cmp(&left.popularity.unwrap_or(0.0))
+        })
+        .then_with(|| {
+            right
+                .vote_average
+                .unwrap_or(0.0)
+                .total_cmp(&left.vote_average.unwrap_or(0.0))
+        })
+    });
+}
+
 fn map_search_movie(dto: SearchMovieDto) -> Option<MediaItem> {
     if dto.id == 0 {
         return None;
@@ -742,6 +1182,7 @@ fn map_search_movie(dto: SearchMovieDto) -> Option<MediaItem> {
         .or_else(|| original.clone())
         .unwrap_or_else(|| format!("Filme TMDB #{}", dto.id));
     let tmdb_id = dto.id.to_string();
+    let genres = tmdb_genre_names(&dto.genre_ids);
     let mut alternative_titles = Vec::new();
     push_alternative(&mut alternative_titles, original, &title);
     let mut item = MediaItem {
@@ -759,6 +1200,11 @@ fn map_search_movie(dto: SearchMovieDto) -> Option<MediaItem> {
         rating: rating_from(dto.vote_average),
         language: None,
         cache_warning: None,
+        romaji_title: None,
+        native_title: None,
+        episodes_count: None,
+        format: None,
+        genres,
         media_type: MediaType::Movie,
         provider_id: PROVIDER_ID.to_owned(),
     };
@@ -775,6 +1221,7 @@ fn map_search_tv(dto: SearchTvDto) -> Option<MediaItem> {
         .or_else(|| original.clone())
         .unwrap_or_else(|| format!("Série TMDB #{}", dto.id));
     let tmdb_id = dto.id.to_string();
+    let genres = tmdb_genre_names(&dto.genre_ids);
     let mut alternative_titles = Vec::new();
     push_alternative(&mut alternative_titles, original, &title);
     let mut item = MediaItem {
@@ -792,6 +1239,11 @@ fn map_search_tv(dto: SearchTvDto) -> Option<MediaItem> {
         rating: rating_from(dto.vote_average),
         language: None,
         cache_warning: None,
+        romaji_title: None,
+        native_title: None,
+        episodes_count: None,
+        format: None,
+        genres,
         media_type: MediaType::Series,
         provider_id: PROVIDER_ID.to_owned(),
     };
@@ -825,6 +1277,7 @@ fn map_movie_details(dto: MovieDetailsDto, requested_id: u64) -> Result<MediaIte
             push_alternative(&mut alternative_titles, entry.title, &title);
         }
     }
+    let genres = detail_genre_names(dto.genres);
     let mut item = MediaItem {
         id: format!("tmdb:{id}"),
         external_ids: HashMap::new(),
@@ -840,6 +1293,11 @@ fn map_movie_details(dto: MovieDetailsDto, requested_id: u64) -> Result<MediaIte
         rating: rating_from(dto.vote_average),
         language: None,
         cache_warning: None,
+        romaji_title: None,
+        native_title: None,
+        episodes_count: None,
+        format: None,
+        genres,
         media_type: MediaType::Movie,
         provider_id: PROVIDER_ID.to_owned(),
     };
@@ -866,6 +1324,7 @@ fn map_tv_details(dto: TvDetailsDto, requested_id: u64) -> Result<MediaItem> {
             push_alternative(&mut alternative_titles, entry.title, &title);
         }
     }
+    let genres = detail_genre_names(dto.genres);
     let mut item = MediaItem {
         id: format!("tmdb:tv:{id}"),
         external_ids: HashMap::new(),
@@ -881,6 +1340,11 @@ fn map_tv_details(dto: TvDetailsDto, requested_id: u64) -> Result<MediaItem> {
         rating: rating_from(dto.vote_average),
         language: None,
         cache_warning: None,
+        romaji_title: None,
+        native_title: None,
+        episodes_count: None,
+        format: None,
+        genres,
         media_type: MediaType::Series,
         provider_id: PROVIDER_ID.to_owned(),
     };
@@ -952,7 +1416,34 @@ mod tests {
             "/configuration" => {
                 Json(json!({"images": {"base_url": "http://image"}})).into_response()
             }
-            "/search/movie" => Json(json!({
+            "/search/movie" => {
+                let requested_query = query
+                    .get("query")
+                    .map(String::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase();
+                if requested_query == "a cabana" || requested_query == "the shack" {
+                    let language = query.get("language").map(String::as_str).unwrap_or_default();
+                    let title = if language == "pt-BR" { "A Cabana" } else { "The Shack" };
+                    return Json(json!({
+                        "results": [{
+                            "id": 5000,
+                            "title": title,
+                            "original_title": "The Shack",
+                            "overview": "Um homem encontra esperança em uma cabana.",
+                            "poster_path": "/shack.jpg",
+                            "backdrop_path": "/shack-b.jpg",
+                            "release_date": "2017-03-03",
+                            "vote_average": 8.1,
+                            "vote_count": 4200,
+                            "popularity": 55.0,
+                            "genre_ids": [18]
+                        }]
+                    }))
+                    .into_response();
+                }
+                Json(json!({
                 "results": [{
                     "id": 550,
                     "title": "Clube da Luta",
@@ -961,10 +1452,13 @@ mod tests {
                     "poster_path": "/p.jpg",
                     "backdrop_path": "/b.jpg",
                     "release_date": "1999-10-15",
-                    "vote_average": 8.4
+                    "vote_average": 8.4,
+                    "vote_count": 28000,
+                    "popularity": 70.5
                 }]
             }))
-            .into_response(),
+            .into_response()
+            }
             "/search/tv" => Json(json!({
                 "results": [{
                     "id": 1399,
@@ -974,7 +1468,39 @@ mod tests {
                     "poster_path": "/tv.jpg",
                     "backdrop_path": "/tv-b.jpg",
                     "first_air_date": "2011-04-17",
-                    "vote_average": 8.2
+                    "vote_average": 8.2,
+                    "vote_count": 23000,
+                    "popularity": 80.0
+                }]
+            }))
+            .into_response(),
+            "/discover/movie" => Json(json!({
+                "results": [{
+                    "id": 603,
+                    "title": "Matrix",
+                    "original_title": "The Matrix",
+                    "overview": "Um hacker descobre a verdade.",
+                    "poster_path": "/matrix.jpg",
+                    "backdrop_path": "/matrix-b.jpg",
+                    "release_date": "1999-03-31",
+                    "vote_average": 8.2,
+                    "vote_count": 25000,
+                    "popularity": 95.0
+                }]
+            }))
+            .into_response(),
+            "/discover/tv" => Json(json!({
+                "results": [{
+                    "id": 66732,
+                    "name": "Stranger Things",
+                    "original_name": "Stranger Things",
+                    "overview": "Crianças enfrentam o sobrenatural.",
+                    "poster_path": "/st.jpg",
+                    "backdrop_path": "/st-b.jpg",
+                    "first_air_date": "2016-07-15",
+                    "vote_average": 8.6,
+                    "vote_count": 17000,
+                    "popularity": 120.0
                 }]
             }))
             .into_response(),
@@ -1051,6 +1577,107 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{address}"), state, handle)
+    }
+
+    #[test]
+    fn search_ranking_prioritizes_exact_title_then_popularity() {
+        let dto = |id: u64, title: &str, votes: u64, popularity: f64| SearchMovieDto {
+            id,
+            title: Some(title.to_owned()),
+            original_title: None,
+            overview: None,
+            poster_path: None,
+            backdrop_path: None,
+            release_date: None,
+            vote_average: Some(7.5),
+            vote_count: Some(votes),
+            popularity: Some(popularity),
+            genre_ids: Vec::new(),
+        };
+        let mut results = vec![
+            dto(1, "Matrix Reloaded", 9000, 60.0),
+            dto(2, "Matrix", 15000, 30.0),
+            dto(3, "The Matrix", 25000, 80.0),
+            dto(4, "Matrix Resurrections", 5000, 40.0),
+            dto(5, "Matrix", 100, 1.0),
+        ];
+        sort_movie_dtos("Matrix", &mut results);
+        let ids: Vec<u64> = results.iter().map(|item| item.id).collect();
+        assert_eq!(ids[0], 3);
+        assert_eq!(ids[1], 2);
+        assert_eq!(ids[2], 1);
+        assert_eq!(ids[3], 4);
+        assert_eq!(ids[4], 5);
+    }
+
+    #[tokio::test]
+    async fn discover_uses_popular_catalog_with_pagination_against_mock() {
+        let (base, state, server) = spawn_mock().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let provider =
+            TmdbProvider::with_base_url_and_credential(client, &base, Some("v3-key".into()))
+                .unwrap();
+
+        let movies = provider.discover(MediaType::Movie, 2).await.unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].id, "tmdb:603");
+        assert_eq!(movies[0].media_type, MediaType::Movie);
+        let series = provider.discover(MediaType::Series, 1).await.unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].id, "tmdb:tv:66732");
+        assert_eq!(series[0].media_type, MediaType::Series);
+        assert!(matches!(
+            provider.discover(MediaType::Anime, 1).await,
+            Err(MythraError::UnsupportedMediaType(_))
+        ));
+
+        let logged = state.requests.lock().unwrap().clone();
+        assert!(logged
+            .iter()
+            .any(|entry| { entry.starts_with("/discover/movie?") && entry.contains("page=2") }));
+        assert!(logged
+            .iter()
+            .any(|entry| { entry.starts_with("/discover/tv?") && entry.contains("page=1") }));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_filters_by_genre_ids_and_page_against_mock() {
+        let (base, state, server) = spawn_mock().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let provider =
+            TmdbProvider::with_base_url_and_credential(client, &base, Some("v3-key".into()))
+                .unwrap();
+
+        let movie_options = RequestOptions::default().with_page(3).with_genre("Terror");
+        let movies = provider
+            .discover_with_options(MediaType::Movie, 3, &movie_options)
+            .await
+            .unwrap();
+        assert_eq!(movies.len(), 1);
+
+        let series_options = RequestOptions::default()
+            .with_page(2)
+            .with_genre("Para a Família");
+        let series = provider
+            .discover_with_options(MediaType::Series, 2, &series_options)
+            .await
+            .unwrap();
+        assert_eq!(series.len(), 1);
+
+        let logged = state.requests.lock().unwrap().clone();
+        assert!(logged.iter().any(|entry| {
+            entry.starts_with("/discover/movie?")
+                && entry.contains("page=3")
+                && entry.contains("with_genres=27")
+        }));
+        assert!(logged.iter().any(|entry| {
+            entry.starts_with("/discover/tv?")
+                && entry.contains("page=2")
+                && entry.contains("10751")
+                && entry.contains("10762")
+        }));
+        server.abort();
     }
 
     #[tokio::test]
@@ -1144,7 +1771,6 @@ mod tests {
                     Some("https://image.tmdb.org/t/p/w300/still1.jpg")
                 );
             }
-            other => panic!("esperava episódio, recebeu {other:?}"),
         }
 
         provider.test_connection().await.unwrap();
@@ -1165,6 +1791,44 @@ mod tests {
                 && (entry.contains("append_to_response=external_ids%2Calternative_titles")
                     || entry.contains("append_to_response=external_ids,alternative_titles"))
         }));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn search_merges_pt_br_and_en_us_variants_by_tmdb_id() {
+        let (base, _state, server) = spawn_mock().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let provider = TmdbProvider::with_base_url_and_credential(
+            client,
+            &base,
+            Some("v3-key".into()),
+        )
+        .unwrap();
+
+        let pt = provider
+            .search("A Cabana", Some(MediaType::Movie))
+            .await
+            .unwrap();
+        assert_eq!(pt.len(), 1);
+        assert_eq!(pt[0].id, "tmdb:5000");
+        assert_eq!(pt[0].title, "A Cabana");
+        assert!(pt[0]
+            .alternative_titles
+            .iter()
+            .any(|title| title == "The Shack"));
+        assert!(pt[0].genres.iter().any(|genre| genre == "Drama"));
+
+        let en = provider
+            .search("The Shack", Some(MediaType::Movie))
+            .await
+            .unwrap();
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].id, pt[0].id);
+        assert_eq!(en[0].title, "A Cabana");
+        assert!(en[0]
+            .alternative_titles
+            .iter()
+            .any(|title| title == "The Shack"));
         server.abort();
     }
 
